@@ -1,8 +1,9 @@
 [Desktop Entry]
 Name=Janjinha
 Comment=Compartilhe a tela e o áudio do PC
-Exec=janjinha
+Exec=janjinha %u
 Icon=janjinha
 Type=Application
 Terminal=false
 Categories=AudioVideo;Video;
+MimeType=x-scheme-handler/janjinha;

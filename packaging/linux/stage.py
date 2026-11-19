@@ -18,12 +18,14 @@ PLUGINS = (
 )
 # Audio/video servers and the display belong to the desktop session. Their
 # client libraries stay with the host to match the system's own configuration.
+# libgio and libmount come from Debian and need libselinux, even if the host
+# distribution builds its own libraries without SELinux support.
 HOST_LIBRARIES = {
     "ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0",
     "librt.so.1", "libresolv.so.2", "libgcc_s.so.1", "libstdc++.so.6", "libpulse.so.0",
     "libpipewire-0.3.so.0", "libX11.so.6", "libXext.so.6", "libXdamage.so.1",
     "libXfixes.so.3", "libxcb.so.1", "libXau.so.6", "libXdmcp.so.6",
-    "libudev.so.1", "libsystemd.so.0", "libselinux.so.1", "libdbus-1.so.3",
+    "libudev.so.1", "libsystemd.so.0", "libdbus-1.so.3",
     "libva.so.2", "libva-drm.so.2", "libdrm.so.2",
 }
 

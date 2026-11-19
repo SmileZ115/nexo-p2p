@@ -1,5 +1,8 @@
 #[cfg(target_os = "linux")]
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::{
+    os::fd::{AsRawFd, OwnedFd},
+    sync::Arc,
+};
 
 #[cfg(target_os = "linux")]
 use anyhow::Context;
@@ -16,7 +19,45 @@ pub struct Capture {
     portal: Option<Portal>,
 }
 
+pub struct CaptureSource {
+    display: Display,
+    #[cfg(target_os = "linux")]
+    portal: Option<(Arc<PortalSession>, u32)>,
+}
+
+impl CaptureSource {
+    pub async fn reopen(self) -> Result<Capture> {
+        let capture = Capture {
+            display: self.display,
+            #[cfg(target_os = "linux")]
+            portal: match self.portal {
+                Some((session, node_id)) => {
+                    let fd = session.open_remote().await?;
+                    Some(Portal {
+                        session,
+                        fd,
+                        node_id,
+                    })
+                }
+                None => None,
+            },
+        };
+        Ok(capture)
+    }
+}
+
 impl Capture {
+    pub fn source(&self) -> CaptureSource {
+        CaptureSource {
+            display: self.display.clone(),
+            #[cfg(target_os = "linux")]
+            portal: self
+                .portal
+                .as_ref()
+                .map(|portal| (portal.session.clone(), portal.node_id)),
+        }
+    }
+
     pub async fn prepare(display: Display, log: &Diagnostics) -> Result<Self> {
         let capture = Self {
             display,
@@ -93,12 +134,7 @@ impl Capture {
             portal.fd = portal
                 .session
                 .runtime
-                .block_on(
-                    portal
-                        .proxy
-                        .open_pipe_wire_remote(portal.session.session.as_ref().unwrap()),
-                )
-                .context("Não foi possível reabrir a fonte PipeWire.")?;
+                .block_on(portal.session.open_remote())?;
         }
         Ok(())
     }
@@ -117,6 +153,17 @@ struct PortalSession {
     session:
         Option<ashpd::desktop::Session<'static, ashpd::desktop::screencast::Screencast<'static>>>,
     runtime: tokio::runtime::Handle,
+    proxy: ashpd::desktop::screencast::Screencast<'static>,
+}
+
+#[cfg(target_os = "linux")]
+impl PortalSession {
+    async fn open_remote(&self) -> Result<OwnedFd> {
+        self.proxy
+            .open_pipe_wire_remote(self.session.as_ref().unwrap())
+            .await
+            .context("Não foi possível abrir a fonte PipeWire.")
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -132,8 +179,7 @@ impl Drop for PortalSession {
 
 #[cfg(target_os = "linux")]
 struct Portal {
-    session: PortalSession,
-    proxy: ashpd::desktop::screencast::Screencast<'static>,
+    session: Arc<PortalSession>,
     fd: OwnedFd,
     node_id: u32,
 }
@@ -157,7 +203,9 @@ impl Portal {
                     .context("Falha ao abrir a sessão de captura do Wayland.")?,
             ),
             runtime: tokio::runtime::Handle::current(),
+            proxy: screencast,
         };
+        let screencast = &guard.proxy;
         let session = guard.session.as_ref().unwrap();
         let modes = screencast
             .available_cursor_modes()
@@ -208,8 +256,7 @@ impl Portal {
             .context("O portal não conseguiu abrir o PipeWire para a fonte selecionada.")?;
         Ok((
             Self {
-                session: guard,
-                proxy: screencast,
+                session: Arc::new(guard),
                 fd,
                 node_id,
             },

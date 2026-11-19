@@ -231,12 +231,6 @@ impl Viewer {
         ((size >> 32) as u32, size as u32)
     }
 
-    pub fn connected(&self) -> bool {
-        self.rtc
-            .property::<WebRTCPeerConnectionState>("connection-state")
-            == WebRTCPeerConnectionState::Connected
-    }
-
     pub fn state(&self) -> &'static str {
         use WebRTCPeerConnectionState::*;
         match self
@@ -377,7 +371,7 @@ fn attach(
             "rtph264depay ! h264parse ! avdec_h264"
         }
         "H264" => bail!(
-            "Decodificador H.264 indisponível. Use o pacote da Janjinha ou instale o plugin H.264 do GStreamer."
+            "Decodificador H.264 indisponível. Use o pacote do Janjinha ou instale o plugin H.264 do GStreamer."
         ),
         "OPUS" => "rtpopusdepay ! opusdec",
         _ => bail!("O convite trouxe um codec de mídia incompatível."),

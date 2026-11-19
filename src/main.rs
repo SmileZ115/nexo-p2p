@@ -10,6 +10,7 @@ mod metrics;
 mod preferences;
 mod preview;
 mod quality;
+mod room;
 mod signal;
 mod viewer;
 
@@ -32,11 +33,11 @@ use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, sync::watch};
 use uuid::Uuid;
 
-use capture::Capture;
+use capture::{Capture, CaptureSource};
 use diagnostics::Diagnostics;
 use media::{Broadcast, BroadcastOptions, PRESETS};
-use preferences::Preferences;
-use quality::Quality;
+use preferences::{OpusSettings, Preferences, VideoEncoder};
+use quality::{Quality, VideoProfile, ViewQuality};
 use signal::{Kind, Signal};
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
@@ -45,6 +46,7 @@ struct Options {
     lan: bool,
     test_pattern: bool,
     no_browser: bool,
+    room_invite: Option<String>,
 }
 
 struct Host {
@@ -67,6 +69,7 @@ struct Session {
 
 struct Starting {
     id: Uuid,
+    stream: Uuid,
     _cancel: watch::Sender<()>,
 }
 
@@ -86,8 +89,38 @@ struct Start {
     target: Option<display::Target>,
     #[serde(default)]
     preview: bool,
+    #[serde(default)]
+    custom: Option<VideoProfile>,
+    #[serde(default)]
+    adaptive: bool,
+    #[serde(default)]
+    encoder: VideoEncoder,
+    #[serde(default)]
+    opus: OpusSettings,
+    #[serde(default)]
+    change: Option<SourceChange>,
     #[serde(skip)]
     audio: audio::Source,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+enum SourceChange {
+    Audio { id: Uuid },
+    Video { id: Uuid },
+}
+
+impl SourceChange {
+    fn id(self) -> Uuid {
+        match self {
+            Self::Audio { id } | Self::Video { id } => id,
+        }
+    }
+}
+
+enum CapturePlan {
+    Select(display::Display),
+    Reopen(CaptureSource),
 }
 
 #[derive(Deserialize)]
@@ -108,6 +141,8 @@ struct Remove {
 #[derive(Deserialize)]
 struct StreamSelection {
     stream: Option<Uuid>,
+    #[serde(default)]
+    quality: ViewQuality,
 }
 
 #[derive(Serialize)]
@@ -152,17 +187,26 @@ impl IntoResponse for ApiError {
 impl Options {
     fn parse() -> Result<Self> {
         let args: Vec<_> = std::env::args().skip(1).collect();
-        for arg in &args {
-            ensure!(
-                matches!(arg.as_str(), "--lan" | "--test-pattern" | "--no-browser"),
-                "Opção desconhecida: {arg}"
-            );
+        let mut options = Self {
+            lan: false,
+            test_pattern: false,
+            no_browser: false,
+            room_invite: None,
+        };
+        for arg in args {
+            match arg.as_str() {
+                "--lan" => options.lan = true,
+                "--test-pattern" => options.test_pattern = true,
+                "--no-browser" => options.no_browser = true,
+                link if link.starts_with(room::LINK_PREFIX) && options.room_invite.is_none() => {
+                    options.room_invite = Some(arg);
+                }
+                _ => bail!(
+                    "Opção desconhecida. Use um link de sala ou uma opção indicada no README."
+                ),
+            }
         }
-        Ok(Self {
-            lan: args.iter().any(|arg| arg == "--lan"),
-            test_pattern: args.iter().any(|arg| arg == "--test-pattern"),
-            no_browser: args.iter().any(|arg| arg == "--no-browser"),
-        })
+        Ok(options)
     }
 }
 
@@ -395,7 +439,8 @@ async fn start(State(host): State<Arc<Host>>, Json(start): Json<Start>) -> ApiRe
 }
 
 async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
-    let (display, quality, id, parallel, title, mut cancel) =
+    let change = start.change;
+    let (plan, options, audio, ticket, mut cancel) =
         with_session(host.clone(), move |session, host| {
             session.poll();
             ensure!(!*host.exit.borrow(), "O aplicativo está sendo encerrado.");
@@ -403,81 +448,122 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
                 session.starting.is_none(),
                 "Aguarde a seleção da captura em andamento."
             );
-            let display = display::list(host.options.test_pattern)
-                .into_iter()
-                .find(|display| {
-                    start.target.map_or(display.id == start.display, |target| {
-                        display.target == target
+            let select = || -> Result<CapturePlan> {
+                display::list(host.options.test_pattern)
+                    .into_iter()
+                    .find(|display| {
+                        start.target.map_or(display.id == start.display, |target| {
+                            display.target == target
+                        })
                     })
-                })
-                .context("Essa fonte não está disponível. Atualize a lista.")?;
-            let quality = Quality::select(&start.preset, start.upload_kbps)?;
-            let id = Uuid::new_v4();
-            session.next_capture += 1;
-            let title = signal::stream_title(&start.title)
-                .unwrap_or_else(|| format!("Captura {}", session.next_capture));
+                    .map(CapturePlan::Select)
+                    .context("Essa fonte não está disponível. Atualize a lista.")
+            };
+            let (plan, options, audio) = if let Some(change) = change {
+                let (options, source, old_audio) =
+                    session.active(Some(change.id()))?.replacement()?;
+                match change {
+                    SourceChange::Audio { .. } => {
+                        (CapturePlan::Reopen(source), options, start.audio)
+                    }
+                    SourceChange::Video { .. } => (select()?, options, old_audio),
+                }
+            } else {
+                ensure!(
+                    session.broadcasts.len() < room::MAX_STREAMS_PER_MEMBER,
+                    "O limite de capturas simultâneas foi alcançado."
+                );
+                let quality = match start.custom {
+                    Some(custom) => Quality::Custom {
+                        preset: custom.preset(),
+                        adaptive: start.adaptive,
+                        upload_kbps: start.upload_kbps,
+                    },
+                    None => Quality::select(&start.preset, start.upload_kbps)?,
+                };
+                session.next_capture += 1;
+                let title = signal::stream_title(&start.title)
+                    .unwrap_or_else(|| format!("Captura {}", session.next_capture));
+                let nick = signal::nickname(&start.nick).unwrap_or_else(|| "Janjinha".into());
+                let options = BroadcastOptions {
+                    id: Uuid::new_v4(),
+                    title,
+                    nick,
+                    quality,
+                    lan: host.options.lan,
+                    hardware: start.hardware.unwrap_or(true),
+                    encoder: start.encoder,
+                    opus: start.opus,
+                    revision: 0,
+                    preview: start.preview,
+                    parallel: session.broadcasts.len() + 1,
+                };
+                (select()?, options, start.audio)
+            };
+            let ticket = Uuid::new_v4();
             let (sender, cancel) = watch::channel(());
             session.error = None;
             session.starting = Some(Starting {
-                id,
+                id: ticket,
+                stream: options.id,
                 _cancel: sender,
             });
-            host.log.for_stream(id).info(
+            let stage = if change.is_some() {
+                "Preparando troca de fonte"
+            } else {
+                "Preparando captura"
+            };
+            host.log.for_stream(options.id).info(
                 "captura",
-                format_args!(
-                    "Preparando captura · {} · qualidade={}",
-                    display.target.name(),
-                    quality.label()
-                ),
+                format_args!("{stage} · qualidade={}", options.quality.label()),
             );
-            Ok((
-                display,
-                quality,
-                id,
-                session.broadcasts.len() + 1,
-                title,
-                cancel,
-            ))
+            Ok((plan, options, audio, ticket, cancel))
         })
         .await?;
 
+    let id = options.id;
     let log = host.log.for_stream(id);
+    let prepare = async {
+        match plan {
+            CapturePlan::Select(display) => Capture::prepare(display, &log).await,
+            CapturePlan::Reopen(source) => source.reopen().await,
+        }
+    };
     let capture = tokio::select! {
-        prepared = tokio::time::timeout(Duration::from_secs(120), Capture::prepare(display, &log)) => {
-            prepared.context("O seletor de captura demorou para responder. Tente novamente.").and_then(|result| result)
+        prepared = tokio::time::timeout(Duration::from_secs(120), prepare) => {
+            prepared.context("A seleção da captura demorou para responder.").and_then(|result| result)
         }
         _ = cancel.changed() => Err(anyhow::anyhow!("A preparação da captura foi cancelada.")),
     };
     let result = match capture {
         Ok(capture) => {
             let log = log.clone();
-            let lan = host.options.lan;
-            let nick = signal::nickname(&start.nick).unwrap_or_else(|| "Janjinha".into());
-            let options = BroadcastOptions {
-                id,
-                title,
-                nick,
-                quality,
-                lan,
-                hardware: start.hardware.unwrap_or(true),
-                preview: start.preview,
-                parallel,
-            };
-            tokio::task::spawn_blocking(move || {
-                Broadcast::start(capture, start.audio, options, log)
-            })
-            .await
-            .context("Falha interna ao abrir a captura.")
-            .and_then(|result| result)
+            tokio::task::spawn_blocking(move || Broadcast::start(capture, audio, options, log))
+                .await
+                .context("Falha interna ao abrir a captura.")
+                .and_then(|result| result)
         }
         Err(error) => Err(error),
     };
     with_session(host, move |session, _| {
-        if session.starting.as_ref().map(|starting| starting.id) != Some(id) {
-            bail!("A preparação da captura foi cancelada.");
-        }
+        ensure!(
+            session
+                .starting
+                .as_ref()
+                .is_some_and(|starting| starting.id == ticket),
+            "A preparação da captura foi cancelada."
+        );
         session.starting = None;
         match result {
+            Ok(broadcast) if change.is_some() => {
+                let old = session
+                    .broadcasts
+                    .iter_mut()
+                    .find(|item| item.id() == id)
+                    .context("A transmissão foi encerrada durante a troca de fonte.")?;
+                *old = broadcast;
+                log.info("captura", "Fonte alterada.");
+            }
             Ok(broadcast) => session.broadcasts.push(broadcast),
             Err(error) => {
                 log.warn("captura", format_args!("{error:#}"));
@@ -494,7 +580,7 @@ async fn stop(State(host): State<Arc<Host>>) -> ApiResult<()> {
     operation(host, |session, host| {
         if let Some(starting) = session.starting.take() {
             host.log
-                .for_stream(starting.id)
+                .for_stream(starting.stream)
                 .info("captura", "Preparação cancelada.");
         }
         *session = Session::default();
@@ -518,7 +604,7 @@ async fn cancel_capture(host: Arc<Host>) -> Result<()> {
     with_session(host, |session, host| {
         if let Some(starting) = session.starting.take() {
             host.log
-                .for_stream(starting.id)
+                .for_stream(starting.stream)
                 .info("captura", "Preparação cancelada.");
         }
         Ok(())
@@ -538,12 +624,20 @@ async fn invite(
     State(host): State<Arc<Host>>,
     selection: Option<Json<StreamSelection>>,
 ) -> ApiResult<Invitation> {
-    invite_stream(host, selection.and_then(|value| value.stream)).await
+    let selection = selection.map(|value| value.0).unwrap_or(StreamSelection {
+        stream: None,
+        quality: ViewQuality::Original,
+    });
+    invite_stream(host, selection.stream, selection.quality).await
 }
 
-async fn invite_stream(host: Arc<Host>, stream: Option<Uuid>) -> ApiResult<Invitation> {
+async fn invite_stream(
+    host: Arc<Host>,
+    stream: Option<Uuid>,
+    quality: ViewQuality,
+) -> ApiResult<Invitation> {
     operation(host, move |session, host| {
-        let (id, code) = session.active(stream)?.invite().inspect_err(|_| {
+        let (id, code) = session.active(stream)?.invite(quality).inspect_err(|_| {
             host.log.warn(
                 "webrtc",
                 "Falha ao gerar um convite. Verifique o estado da captura e a rede.",
@@ -607,7 +701,7 @@ async fn with_session<T: Send + 'static>(
         let mut session = host
             .session
             .lock()
-            .map_err(|_| anyhow::anyhow!("Reabra a Janjinha."))?;
+            .map_err(|_| anyhow::anyhow!("Reabra o Janjinha."))?;
         action(&mut session, &host)
     })
     .await

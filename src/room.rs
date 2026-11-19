@@ -1,0 +1,653 @@
+use std::{collections::BTreeMap, time::Duration};
+
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use iroh::{
+    Endpoint, EndpointAddr, RelayMode,
+    endpoint::{Incoming, QuicTransportConfig, RecvStream, SendStream, presets},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use subtle::ConstantTimeEq;
+use tokio::{
+    runtime::Handle,
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
+use uuid::Uuid;
+
+use crate::{diagnostics::Diagnostics, quality::ViewQuality, signal};
+
+pub const LINK_PREFIX: &str = "janjinha://sala/1/";
+const ALPN: &[u8] = b"janjinha/sala/1";
+const MAX_LINK: usize = 8192;
+const MAX_FRAME: usize = 192 * 1024;
+const MAX_MEMBERS: usize = 24;
+pub const MAX_STREAMS_PER_MEMBER: usize = 24;
+const QUEUE: usize = 96;
+const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LiveStream {
+    pub id: Uuid,
+    #[serde(default)]
+    pub revision: u64,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Member {
+    pub id: Uuid,
+    pub nick: String,
+    pub streams: Vec<LiveStream>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct StreamKey {
+    pub owner: Uuid,
+    pub stream: Uuid,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PeerMessage {
+    Watch {
+        stream: Uuid,
+        request: Uuid,
+        #[serde(default)]
+        quality: ViewQuality,
+    },
+    Offer {
+        stream: Uuid,
+        request: Uuid,
+        code: String,
+    },
+    Answer {
+        stream: Uuid,
+        request: Uuid,
+        code: String,
+    },
+    Unwatch {
+        stream: Uuid,
+        request: Uuid,
+    },
+    Failed {
+        stream: Uuid,
+        request: Uuid,
+        message: String,
+    },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RoomEvent {
+    Welcome { id: Uuid, title: String },
+    State { members: Vec<Member> },
+    Peer { from: Uuid, message: PeerMessage },
+    Denied { message: String },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum Command {
+    Publish { streams: Vec<LiveStream> },
+    Route { to: Uuid, message: PeerMessage },
+}
+
+#[derive(Deserialize, Serialize)]
+struct Join {
+    access: Uuid,
+    nick: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Invite {
+    host: EndpointAddr,
+    access: Uuid,
+    lan: bool,
+}
+
+impl Invite {
+    fn parse(input: &str) -> Result<Self> {
+        let input = input.trim();
+        ensure!(input.len() <= MAX_LINK, "O convite é grande demais.");
+        let encoded = input
+            .strip_prefix(LINK_PREFIX)
+            .context("Cole um link de sala do Janjinha.")?;
+        let data = URL_SAFE_NO_PAD
+            .decode(encoded)
+            .context("O link da sala está incompleto.")?;
+        let invite: Self = serde_json::from_slice(&data).context("Link de sala inválido.")?;
+        ensure!(
+            !invite.access.is_nil() && !invite.host.addrs.is_empty(),
+            "Link de sala inválido."
+        );
+        Ok(invite)
+    }
+
+    fn link(&self) -> Result<String> {
+        Ok(format!(
+            "{LINK_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)
+        ))
+    }
+}
+
+pub struct Room {
+    pub id: Uuid,
+    pub title: String,
+    pub creator: bool,
+    pub members: Vec<Member>,
+    tx: mpsc::Sender<Command>,
+    rx: mpsc::Receiver<RoomEvent>,
+    announced: Vec<LiveStream>,
+    invite: Invite,
+    endpoint: Endpoint,
+    runner: JoinHandle<()>,
+    runtime: Handle,
+}
+
+impl Room {
+    pub async fn create(title: String, nick: String, lan: bool, log: Diagnostics) -> Result<Self> {
+        let title = signal::stream_title(&title).unwrap_or_else(|| format!("Sala de {nick}"));
+        let endpoint = bind(lan, true).await?;
+        if !lan
+            && timeout(Duration::from_secs(7), endpoint.online())
+                .await
+                .is_err()
+        {
+            log.warn("sala", "O relay público ainda está indisponível. O convite usa os endereços diretos disponíveis.");
+        }
+        ensure!(
+            !endpoint.addr().addrs.is_empty(),
+            "A interface de rede ainda está indisponível."
+        );
+        let invite = Invite {
+            host: endpoint.addr(),
+            access: Uuid::new_v4(),
+            lan,
+        };
+        let id = Uuid::new_v4();
+        let local = Member {
+            id,
+            nick,
+            streams: Vec::new(),
+        };
+        let (tx, inbox) = mpsc::channel(QUEUE);
+        let (outbox, rx) = mpsc::channel(QUEUE);
+        let runner = tokio::spawn(serve(
+            endpoint.clone(),
+            invite.access,
+            title.clone(),
+            local.clone(),
+            inbox,
+            outbox,
+            log.clone(),
+        ));
+        log.info("sala", "Sala criada.");
+        Ok(Self {
+            id,
+            title,
+            creator: true,
+            members: vec![local],
+            tx,
+            rx,
+            announced: Vec::new(),
+            invite,
+            endpoint,
+            runner,
+            runtime: Handle::current(),
+        })
+    }
+
+    pub async fn join(input: String, nick: String, lan: bool, log: Diagnostics) -> Result<Self> {
+        let invite = Invite::parse(&input)?;
+        let endpoint = bind(lan || invite.lan, false).await?;
+        let (connection, mut send, mut recv, id, title) = timeout(JOIN_TIMEOUT, async {
+            let connection = endpoint
+                .connect(invite.host.clone(), ALPN)
+                .await
+                .context("Não foi possível localizar a sala. Confira se o criador está online.")?;
+            let (mut send, mut recv) = connection.open_bi().await?;
+            write_frame(
+                &mut send,
+                &Join {
+                    access: invite.access,
+                    nick,
+                },
+            )
+            .await?;
+            match read_frame(&mut recv).await? {
+                RoomEvent::Welcome { id, title } => Ok((connection, send, recv, id, title)),
+                RoomEvent::Denied { message } => bail!("{message}"),
+                _ => bail!("A sala respondeu com um protocolo inesperado."),
+            }
+        })
+        .await
+        .context("A sala demorou para responder. Confira a conexão e tente entrar novamente.")??;
+        let (tx, mut inbox) = mpsc::channel(QUEUE);
+        let (outbox, rx) = mpsc::channel(QUEUE);
+        let runner = tokio::spawn(async move {
+            let write = async {
+                while let Some(command) = inbox.recv().await {
+                    write_frame(&mut send, &command).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let read = async {
+                loop {
+                    let packet: RoomEvent = read_frame(&mut recv).await?;
+                    if outbox.send(packet).await.is_err() {
+                        return Ok(());
+                    }
+                }
+            };
+            let result = tokio::select! { result = write => result, result = read => result };
+            if result.is_err() {
+                log.warn("sala", "A conexão com a sala foi encerrada.");
+            }
+            connection.close(0u32.into(), b"");
+        });
+        Ok(Self {
+            id,
+            title,
+            creator: false,
+            members: Vec::new(),
+            tx,
+            rx,
+            announced: Vec::new(),
+            invite,
+            endpoint,
+            runner,
+            runtime: Handle::current(),
+        })
+    }
+
+    pub fn invite_link(&self) -> Result<String> {
+        if self.creator {
+            Invite {
+                host: self.endpoint.addr(),
+                access: self.invite.access,
+                lan: self.invite.lan,
+            }
+            .link()
+        } else {
+            self.invite.link()
+        }
+    }
+
+    pub fn publish(&mut self, streams: Vec<LiveStream>) {
+        if streams != self.announced
+            && self
+                .tx
+                .try_send(Command::Publish {
+                    streams: streams.clone(),
+                })
+                .is_ok()
+        {
+            self.announced = streams;
+        }
+    }
+
+    pub fn route(&self, to: Uuid, message: PeerMessage) -> Result<()> {
+        self.tx
+            .try_send(Command::Route { to, message })
+            .map_err(|_| anyhow::anyhow!("A conexão com a sala está indisponível."))
+    }
+
+    pub fn event(&mut self) -> Option<RoomEvent> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn disconnected(&self) -> bool {
+        self.rx.is_closed()
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        self.runner.abort();
+        let endpoint = self.endpoint.clone();
+        self.runtime.spawn(async move { endpoint.close().await });
+    }
+}
+
+async fn bind(lan: bool, serve: bool) -> Result<Endpoint> {
+    let transport = QuicTransportConfig::builder()
+        .keep_alive_interval(Duration::from_secs(10))
+        .build();
+    let mut builder = Endpoint::builder(presets::Minimal)
+        .transport_config(transport)
+        .relay_mode(if lan {
+            RelayMode::Disabled
+        } else {
+            RelayMode::Default
+        });
+    if !lan {
+        builder = builder.proxy_from_env();
+    }
+    if serve {
+        builder = builder.alpns(vec![ALPN.to_vec()]);
+    }
+    builder
+        .bind()
+        .await
+        .context("Não foi possível abrir a conexão da sala.")
+}
+
+struct Participant {
+    member: Member,
+    outbox: mpsc::Sender<RoomEvent>,
+}
+
+enum Remote {
+    Join {
+        id: Uuid,
+        nick: String,
+        outbox: mpsc::Sender<RoomEvent>,
+    },
+    Command {
+        id: Uuid,
+        command: Command,
+    },
+}
+
+async fn serve(
+    endpoint: Endpoint,
+    access: Uuid,
+    title: String,
+    local: Member,
+    mut inbox: mpsc::Receiver<Command>,
+    outbox: mpsc::Sender<RoomEvent>,
+    log: Diagnostics,
+) {
+    let local_id = local.id;
+    let mut people = BTreeMap::from([(
+        local_id,
+        Participant {
+            member: local,
+            outbox,
+        },
+    )]);
+    let (events, mut remote) = mpsc::channel(QUEUE);
+    let mut peers = JoinSet::new();
+    loop {
+        let changed = tokio::select! {
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break; };
+                if peers.len() >= MAX_MEMBERS - 1 {
+                    incoming.refuse();
+                } else {
+                    let events = events.clone();
+                    peers.spawn(async move {
+                        let id = Uuid::new_v4();
+                        let _ = serve_peer(incoming, id, access, events).await;
+                        id
+                    });
+                }
+                false
+            }
+            result = peers.join_next(), if !peers.is_empty() => {
+                if let Some(Ok(id)) = result {
+                    let removed = people.remove(&id).is_some();
+                    if removed { log.info("sala", "Um participante saiu."); }
+                    removed
+                } else { false }
+            }
+            event = remote.recv() => {
+                match event {
+                    Some(Remote::Join { id, nick, outbox }) => {
+                        if outbox.try_send(RoomEvent::Welcome { id, title: title.clone() }).is_ok() {
+                            people.insert(id, Participant { member: Member { id, nick, streams: Vec::new() }, outbox });
+                            log.info("sala", "Um participante entrou.");
+                            true
+                        } else { false }
+                    }
+                    Some(Remote::Command { id, command }) => apply(&mut people, id, command),
+                    None => break,
+                }
+            }
+            command = inbox.recv() => {
+                let Some(command) = command else { break; };
+                apply(&mut people, local_id, command)
+            }
+        };
+        if changed {
+            while !publish_members(&mut people) {}
+            if !people.contains_key(&local_id) {
+                break;
+            }
+        }
+    }
+}
+
+fn apply(people: &mut BTreeMap<Uuid, Participant>, sender: Uuid, command: Command) -> bool {
+    if !people.contains_key(&sender) {
+        return false;
+    }
+    match command {
+        Command::Publish { mut streams } => {
+            streams.truncate(MAX_STREAMS_PER_MEMBER);
+            for stream in &mut streams {
+                stream.title =
+                    signal::stream_title(&stream.title).unwrap_or_else(|| "Transmissão".into());
+            }
+            streams.sort_unstable_by_key(|stream| stream.id);
+            streams.dedup_by_key(|stream| stream.id);
+            let participant = people.get_mut(&sender).unwrap();
+            if participant.member.streams == streams {
+                return false;
+            }
+            participant.member.streams = streams;
+            true
+        }
+        Command::Route { to, message } if sender != to => {
+            let Some(destination) = people.get(&to) else {
+                return false;
+            };
+            if destination
+                .outbox
+                .try_send(RoomEvent::Peer {
+                    from: sender,
+                    message,
+                })
+                .is_err()
+            {
+                people.remove(&to);
+                return true;
+            }
+            false
+        }
+        Command::Route { .. } => false,
+    }
+}
+
+fn publish_members(people: &mut BTreeMap<Uuid, Participant>) -> bool {
+    let members: Vec<_> = people.values().map(|peer| peer.member.clone()).collect();
+    people.retain(|_, peer| {
+        peer.outbox
+            .try_send(RoomEvent::State {
+                members: members.clone(),
+            })
+            .is_ok()
+    });
+    people.len() == members.len()
+}
+
+async fn serve_peer(
+    incoming: Incoming,
+    id: Uuid,
+    access: Uuid,
+    events: mpsc::Sender<Remote>,
+) -> Result<()> {
+    let (connection, mut send, mut recv, join) = timeout(JOIN_TIMEOUT, async {
+        let connection = incoming.await?;
+        let (send, mut recv) = connection.accept_bi().await?;
+        let join: Join = read_frame(&mut recv).await?;
+        Ok::<_, anyhow::Error>((connection, send, recv, join))
+    })
+    .await??;
+    if !bool::from(access.as_bytes().ct_eq(join.access.as_bytes())) {
+        write_frame(
+            &mut send,
+            &RoomEvent::Denied {
+                message: "O convite não corresponde a esta sala.".into(),
+            },
+        )
+        .await?;
+        send.finish()?;
+        let _ = timeout(Duration::from_secs(2), send.stopped()).await;
+        return Ok(());
+    }
+    let nick = signal::nickname(&join.nick).unwrap_or_else(|| "Janjinha".into());
+    let (outbox, mut outbound) = mpsc::channel(QUEUE);
+    events.send(Remote::Join { id, nick, outbox }).await?;
+    let write = async {
+        while let Some(event) = outbound.recv().await {
+            write_frame(&mut send, &event).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let read = async {
+        loop {
+            let command = read_frame(&mut recv).await?;
+            events.send(Remote::Command { id, command }).await?;
+        }
+    };
+    let result = tokio::select! { result = write => result, result = read => result };
+    connection.close(0u32.into(), b"");
+    result
+}
+
+async fn write_frame(send: &mut SendStream, message: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(message)?;
+    ensure!(bytes.len() <= MAX_FRAME, "Mensagem da sala grande demais.");
+    send.write_all(&(bytes.len() as u32).to_be_bytes()).await?;
+    send.write_all(&bytes).await?;
+    Ok(())
+}
+
+async fn read_frame<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
+    let mut header = [0; 4];
+    recv.read_exact(&mut header).await?;
+    let size = u32::from_be_bytes(header) as usize;
+    ensure!(
+        (1..=MAX_FRAME).contains(&size),
+        "Mensagem da sala com tamanho inválido."
+    );
+    let mut bytes = vec![0; size];
+    recv.read_exact(&mut bytes).await?;
+    serde_json::from_slice(&bytes).context("Mensagem da sala inválida.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::Watcher;
+    use tokio::time::sleep;
+
+    async fn next(room: &mut Room, predicate: impl Fn(&RoomEvent) -> bool) -> RoomEvent {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(event) = room.event() {
+                    if predicate(&event) {
+                        return event;
+                    }
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("expected room event")
+    }
+
+    #[tokio::test]
+    async fn one_link_shows_existing_and_new_broadcasts_and_routes_only_to_the_target() -> Result<()>
+    {
+        let log = Diagnostics::default();
+        let mut host = Room::create("Jogo".into(), "Lia".into(), true, log.clone()).await?;
+        let link = host.invite_link()?;
+        let first = LiveStream {
+            id: Uuid::new_v4(),
+            title: "Tela".into(),
+            revision: 0,
+        };
+        host.publish(vec![first.clone()]);
+        next(&mut host, |packet| matches!(packet, RoomEvent::State { members } if members[0].streams.contains(&first))).await;
+        let mut ana = Room::join(link.clone(), "Ana".into(), true, log.clone()).await?;
+        let mut bia = Room::join(link, "Bia".into(), true, log).await?;
+        next(&mut bia, |packet| matches!(packet, RoomEvent::State { members } if members.len() == 3 && members.iter().any(|item| item.streams.contains(&first)))).await;
+
+        let second = LiveStream {
+            id: Uuid::new_v4(),
+            title: "Filme".into(),
+            revision: 0,
+        };
+        ana.publish(vec![second.clone()]);
+        next(&mut bia, |packet| matches!(packet, RoomEvent::State { members } if members.iter().any(|item| item.id == ana.id && item.streams.contains(&second)))).await;
+
+        let request = Uuid::new_v4();
+        bia.route(
+            ana.id,
+            PeerMessage::Watch {
+                stream: second.id,
+                request,
+                quality: ViewQuality::Original,
+            },
+        )?;
+        next(&mut ana, |packet| matches!(packet, RoomEvent::Peer { from, message: PeerMessage::Watch { stream, request: id, .. } }
+            if *from == bia.id && *stream == second.id && *id == request)).await;
+        assert!(
+            !std::iter::from_fn(|| host.event())
+                .any(|event| matches!(event, RoomEvent::Peer { .. }))
+        );
+        let departed = ana.id;
+        drop(ana);
+        next(&mut bia, |packet| matches!(packet, RoomEvent::State { members } if members.len() == 2 && members.iter().all(|item| item.id != departed))).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_room_requires_its_invitation_secret() -> Result<()> {
+        let log = Diagnostics::default();
+        let room = Room::create("Jogo".into(), "Lia".into(), true, log.clone()).await?;
+        let mut invalid = Invite::parse(&room.invite_link()?)?;
+        invalid.access = Uuid::new_v4();
+        let error = Room::join(invalid.link()?, "Visitante".into(), true, log)
+            .await
+            .err()
+            .expect("the invalid secret was accepted");
+        assert!(error.to_string().contains("O convite não corresponde"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "uses the public relay over the internet"]
+    async fn joins_with_a_relay_address_only() -> Result<()> {
+        let log = Diagnostics::default();
+        let host = Room::create("Relay".into(), "Lia".into(), false, log.clone()).await?;
+        if timeout(JOIN_TIMEOUT, host.endpoint.online()).await.is_err() {
+            let failures: Vec<_> = host
+                .endpoint
+                .home_relay_status()
+                .get()
+                .into_iter()
+                .filter_map(|relay| relay.last_error().map(|error| format!("{error:#}")))
+                .collect();
+            bail!(
+                "O relay público não ficou disponível · {}",
+                failures.join(" / ")
+            );
+        }
+        let mut invite = Invite::parse(&host.invite_link()?)?;
+        invite.host.addrs.retain(|address| address.is_relay());
+        assert!(!invite.host.addrs.is_empty());
+        let mut guest = Room::join(invite.link()?, "Bia".into(), false, log).await?;
+        next(
+            &mut guest,
+            |packet| matches!(packet, RoomEvent::State { members } if members.len() == 2),
+        )
+        .await;
+        Ok(())
+    }
+}

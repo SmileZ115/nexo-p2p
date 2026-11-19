@@ -225,7 +225,7 @@ ui.exit.addEventListener("click", () => perform(async () => {
   leaving = true;
   status = { broadcast: null, error: null };
   notice("");
-}, "Encerrando a Janjinha…"));
+}, "Encerrando o Janjinha…"));
 
 async function updateDiagnostics() {
   try {
@@ -261,7 +261,7 @@ async function init() {
     ));
     if (!displays.length) {
       ui.display.add(new Option("Nenhuma tela disponível", ""));
-      notice("Nenhuma tela disponível. Abra a Janjinha a partir da sua sessão gráfica.", true);
+      notice("Nenhuma tela disponível. Abra o Janjinha a partir da sua sessão gráfica.", true);
     }
     ui.preset.replaceChildren(...presets.map((preset) =>
       new Option(`Até ${preset.height}p · ${preset.fps} fps`, preset.id)

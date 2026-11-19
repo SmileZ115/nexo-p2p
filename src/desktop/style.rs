@@ -1,31 +1,109 @@
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 
-pub const ACCENT: Color32 = Color32::from_rgb(203, 166, 247);
-pub const BACKGROUND: Color32 = Color32::from_rgb(30, 30, 46);
-pub const SURFACE: Color32 = Color32::from_rgb(49, 50, 68);
-pub const BORDER: Color32 = Color32::from_rgb(69, 71, 90);
-pub const MANTLE: Color32 = Color32::from_rgb(24, 24, 37);
-pub const CRUST: Color32 = Color32::from_rgb(17, 17, 27);
-const TEXT: Color32 = Color32::from_rgb(205, 214, 244);
-pub const SUBTEXT: Color32 = Color32::from_rgb(166, 173, 200);
-const BLUE: Color32 = Color32::from_rgb(137, 180, 250);
-const RED: Color32 = Color32::from_rgb(243, 139, 168);
-const YELLOW: Color32 = Color32::from_rgb(249, 226, 175);
+use crate::preferences::Theme;
 
-pub fn install(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BACKGROUND;
-    visuals.window_fill = BACKGROUND;
+pub struct Palette {
+    pub accent: Color32,
+    pub background: Color32,
+    pub surface: Color32,
+    pub border: Color32,
+    pub mantle: Color32,
+    pub crust: Color32,
+    pub text: Color32,
+    pub subtext: Color32,
+    pub primary_text: Color32,
+    blue: Color32,
+    red: Color32,
+    yellow: Color32,
+}
+
+fn rgb(value: u32) -> Color32 {
+    Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8)
+}
+
+pub fn palette(ctx: &egui::Context) -> Palette {
+    colors(
+        ctx.data(|data| data.get_temp::<Theme>(egui::Id::new("janjinha-theme")))
+            .unwrap_or_default(),
+    )
+}
+
+fn colors(theme: Theme) -> Palette {
+    let values = match theme {
+        Theme::Mocha => [
+            0xcba6f7, 0x1e1e2e, 0x313244, 0x45475a, 0x181825, 0x11111b, 0xcdd6f4, 0xa6adc8,
+            0x89b4fa, 0xf38ba8, 0xf9e2af,
+        ],
+        Theme::Latte => [
+            0x7525cb, 0xeff1f5, 0xe6e9ef, 0xacb0be, 0xe6e9ef, 0xdce0e8, 0x3d4156, 0x5c5f77,
+            0x1e66f5, 0xb51b42, 0x92500d,
+        ],
+        Theme::Frappe => [
+            0xca9ee6, 0x303446, 0x414559, 0x51576d, 0x292c3c, 0x232634, 0xc6d0f5, 0xa5adce,
+            0x8caaee, 0xe78284, 0xe5c890,
+        ],
+        Theme::Macchiato => [
+            0xc6a0f6, 0x24273a, 0x363a4f, 0x494d64, 0x1e2030, 0x181926, 0xcad3f5, 0xa5adcb,
+            0x8aadf4, 0xed8796, 0xeed49f,
+        ],
+        Theme::Graphite => [
+            0x82d4c7, 0x1d2127, 0x2d333b, 0x444b56, 0x181b20, 0x12151a, 0xe6edf3, 0xa8b3bf,
+            0x8ab4f8, 0xf698a4, 0xf0c477,
+        ],
+    };
+    let [
+        accent,
+        background,
+        surface,
+        border,
+        mantle,
+        crust,
+        text,
+        subtext,
+        blue,
+        red,
+        yellow,
+    ] = values.map(rgb);
+    Palette {
+        accent,
+        background,
+        surface,
+        border,
+        mantle,
+        crust,
+        text,
+        subtext,
+        blue,
+        red,
+        yellow,
+        primary_text: if theme == Theme::Latte {
+            Color32::WHITE
+        } else {
+            crust
+        },
+    }
+}
+
+pub fn install(ctx: &egui::Context, theme: Theme) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("janjinha-theme"), theme));
+    let p = colors(theme);
+    let mut visuals = if theme == Theme::Latte {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    visuals.panel_fill = p.background;
+    visuals.window_fill = p.background;
     visuals.window_corner_radius = egui::CornerRadius::same(10);
-    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    visuals.extreme_bg_color = CRUST;
-    visuals.faint_bg_color = MANTLE;
-    visuals.code_bg_color = CRUST;
-    visuals.hyperlink_color = BLUE;
-    visuals.warn_fg_color = YELLOW;
-    visuals.error_fg_color = RED;
-    visuals.selection.bg_fill = BORDER;
-    visuals.selection.stroke.color = ACCENT;
+    visuals.window_stroke = Stroke::new(1.0_f32, p.border);
+    visuals.extreme_bg_color = p.crust;
+    visuals.faint_bg_color = p.mantle;
+    visuals.code_bg_color = p.crust;
+    visuals.hyperlink_color = p.blue;
+    visuals.warn_fg_color = p.yellow;
+    visuals.error_fg_color = p.red;
+    visuals.selection.bg_fill = p.border;
+    visuals.selection.stroke.color = p.accent;
     for widgets in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -33,14 +111,14 @@ pub fn install(ctx: &egui::Context) {
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
-        widgets.fg_stroke.color = TEXT;
-        widgets.bg_fill = SURFACE;
-        widgets.weak_bg_fill = SURFACE;
-        widgets.bg_stroke.color = BORDER;
+        widgets.fg_stroke.color = p.text;
+        widgets.bg_fill = p.surface;
+        widgets.weak_bg_fill = p.surface;
+        widgets.bg_stroke.color = p.border;
     }
-    visuals.widgets.hovered.weak_bg_fill = BORDER;
-    visuals.widgets.active.weak_bg_fill = BORDER;
-    visuals.widgets.active.fg_stroke.color = ACCENT;
+    visuals.widgets.hovered.weak_bg_fill = p.border;
+    visuals.widgets.active.weak_bg_fill = p.border;
+    visuals.widgets.active.fg_stroke.color = p.accent;
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
     style
@@ -66,9 +144,9 @@ pub fn install(ctx: &egui::Context) {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Broadcast,
-    Join,
+    Room,
     Settings,
-    Folder,
+    Quality,
     Pip,
     Focus,
     Grid,
@@ -84,10 +162,11 @@ pub enum Icon {
 pub fn icon(ui: &mut egui::Ui, shape: Icon, label: &str, highlighted: bool) -> egui::Response {
     let response = ui.add_sized(Vec2::splat(28.0), egui::Button::new("").frame(false));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    let p = palette(ui.ctx());
     if response.hovered() || highlighted {
-        ui.painter().rect_filled(response.rect, 14.0, SURFACE);
+        ui.painter().rect_filled(response.rect, 14.0, p.surface);
     }
-    let color = if highlighted { ACCENT } else { TEXT };
+    let color = if highlighted { p.accent } else { p.text };
     paint(
         ui.painter(),
         Rect::from_center_size(response.rect.center(), Vec2::splat(17.0)),
@@ -119,9 +198,18 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             path(&[(8.5, 13.0), (8.5, 15.8)]);
             painter.circle_filled(pos(8.5, 7.5), 2.25, color);
         }
-        Icon::Join => {
-            outline(1.0, 2.0, 15.0, 13.0, 2.0);
-            path(&[(7.0, 5.2), (11.7, 8.5), (7.0, 11.8), (7.0, 5.2)]);
+        Icon::Room => {
+            painter.circle_stroke(pos(6.0, 4.5), 2.6, stroke);
+            painter.circle_stroke(pos(12.4, 5.3), 2.1, stroke);
+            path(&[
+                (1.0, 14.7),
+                (1.5, 11.8),
+                (3.5, 10.0),
+                (8.5, 10.0),
+                (10.5, 11.8),
+                (11.0, 14.7),
+            ]);
+            path(&[(11.7, 10.4), (14.0, 10.4), (15.4, 12.0), (16.0, 14.7)]);
         }
         Icon::Settings => {
             painter.circle_stroke(pos(8.5, 8.5), 5.6, stroke);
@@ -135,17 +223,11 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 );
             }
         }
-        Icon::Folder => {
-            path(&[
-                (1.0, 14.5),
-                (1.0, 3.0),
-                (7.0, 3.0),
-                (9.0, 5.5),
-                (16.0, 5.5),
-                (16.0, 14.5),
-                (1.0, 14.5),
-            ]);
-            path(&[(1.0, 7.5), (16.0, 7.5)]);
+        Icon::Quality => {
+            path(&[(1.0, 12.0), (16.0, 12.0)]);
+            path(&[(5.0, 5.0), (12.0, 5.0)]);
+            path(&[(1.0, 7.0), (1.0, 3.0), (4.0, 3.0)]);
+            path(&[(13.0, 3.0), (16.0, 3.0), (16.0, 7.0)]);
         }
         Icon::Pip => {
             outline(0.5, 2.5, 16.0, 12.0, 2.0);

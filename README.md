@@ -1,6 +1,6 @@
 # Janjinha
 
-Compartilhe a tela e o som do PC com amigos. A Janjinha é um aplicativo desktop em Rust para Windows 11 e Linux x86-64. Os dois lados usam o mesmo aplicativo. O vídeo e o áudio seguem diretamente por WebRTC, com um convite para cada espectador.
+Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop em Rust para Windows 11 e Linux x86-64. Todos entram na mesma sala com um link de convite. O vídeo e o áudio seguem diretamente entre quem transmite e quem assiste por WebRTC.
 
 ## Abrir
 
@@ -8,30 +8,35 @@ Compartilhe a tela e o som do PC com amigos. A Janjinha é um aplicativo desktop
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.4.0-linux-x86_64.AppImage
-./Janjinha-0.4.0-linux-x86_64.AppImage
+chmod +x Janjinha-0.5.0-linux-x86_64.AppImage
+./Janjinha-0.5.0-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
 
-## Compartilhar e assistir
+## Sala, transmissões e convidados
 
-1. Escolha o nick que seus amigos verão. Na barra inferior, clique no ícone **Transmitir** para escolher a fonte de vídeo, a qualidade e o áudio. Dê um nome à captura se quiser. Ao iniciar no Wayland, escolha a fonte no seletor do sistema.
-2. Selecione a captura, clique em **Novo convite** e em **Copiar convite**. Envie o código pelo chat de vocês.
-3. Seu amigo usa o ícone **Assistir**, cola o convite, gera a resposta e a copia na grade. Ele devolve esse código para você.
-4. Cole a resposta na captura correspondente e clique em **Conectar amigo**. Cada convite serve para um espectador, dura dez minutos e contém os endereços usados na negociação. Compartilhe-o em conversa privada.
+1. Escolha seu nick e clique em **Criar sala**. Use **Copiar convite** e envie o mesmo link pelo chat para todas as pessoas que quiser convidar.
+2. Seus amigos colam o link em **Entrar em uma sala**. A lista **Ao vivo** mostra as transmissões em andamento, inclusive as que começaram antes de entrarem.
+3. Qualquer participante pode abrir **Transmitir** na barra inferior e escolher a fonte de vídeo, a qualidade e o áudio. No Wayland, escolha a tela ou janela no seletor do sistema.
+4. Clique no nome de uma transmissão para assistir. Se ativar **Entrar automaticamente** em **Configurações → Geral**, as transmissões disponíveis entram na grade assim que aparecem. Se sair de uma delas manualmente, você pode voltar pela lista **Ao vivo**.
+
+A sala funciona enquanto o criador estiver conectado. O link dá acesso à sala e é reutilizável enquanto ela estiver aberta. Compartilhe-o com quem você quer convidar. Todos precisam do Janjinha 0.5 ou posterior para entrar pelo link. Em um desktop Linux com a associação `janjinha://` registrada, o link também abre o aplicativo.
 
 ### Várias capturas e a grade
 
-Use **+ Nova captura** para transmitir outras telas ou janelas ao mesmo tempo. Cada captura tem seus convites, áudio e controles de encerramento. O portal Wayland determina quais fontes estão disponíveis. Para compartilhar abas diferentes do navegador, abra cada aba em uma janela própria e selecione essas janelas em capturas separadas.
+Use **+ Nova captura** para transmitir outras telas ou janelas ao mesmo tempo. Cada captura aparece na sala com seu áudio e seus controles de encerramento. O portal Wayland determina quais fontes estão disponíveis. Para compartilhar abas diferentes do navegador, abra cada aba em uma janela própria e selecione essas janelas em capturas separadas.
+
+Abra a captura ativa em **Transmitir** e escolha **Trocar vídeo** ou **Trocar áudio**. O Janjinha prepara a fonte e reconecta automaticamente quem já está assistindo. A troca pode interromper o vídeo por alguns segundos.
 
 A grade pode receber até oito transmissões de amigos. Uma transmissão ocupa a área principal e duas dividem o espaço. A grade se reorganiza conforme surgem mais transmissões. Arraste a alça de um cartão para mudar a ordem. Ative **Mostrar minha transmissão na grade** para adicionar uma prévia local silenciosa. Ocultar essa prévia mantém os espectadores conectados.
 
 - **Maximizar** destaca um vídeo. Use **Voltar à grade** para ver os demais e **Tela cheia** para ocupar o monitor. `Esc` sai da tela cheia.
-- **Mutar**, **Ativar som** e **Volume** afetam apenas a transmissão escolhida. O volume vai de 0% a 150%.
+- **Mutar**, **Ativar som** e **Volume** afetam a transmissão escolhida. O ícone de som na barra do aplicativo silencia todas e preserva o mute e o volume individuais.
+- **Qualidade** permite escolher **Original** ou **Econômica**. A opção econômica reduz a resolução e o bitrate enviados para você. A mudança reconecta apenas o seu vídeo.
 - **Abrir PiP** coloca o vídeo em uma janela separada e redimensionável. No Wayland, o compositor controla se ela fica sobre as demais janelas.
 - **Estatísticas** abre um painel compacto com medições disponíveis e opção para copiá-las.
-- **Sair** encerra a recepção daquele vídeo e áudio. Para voltar, peça um novo convite e use **Entrar em transmissão**.
+- **Sair** encerra a recepção daquele vídeo e áudio. Para voltar, selecione a transmissão novamente na sala.
 
 ### Escolher o áudio
 
@@ -44,9 +49,9 @@ Se o filme e o Discord estiverem misturados no mesmo fluxo de áudio ou no mesmo
 
 ## Qualidade e conexão
 
-Em **Automático**, a Janjinha escolhe a resolução e o FPS iniciais com base no orçamento de upload, nos núcleos disponíveis por captura e no codificador. Durante a transmissão, ajusta o bitrate conforme a quantidade total de conexões, a perda de pacotes e a taxa real de codificação.
+Na janela **Transmitir**, ajuste resolução, FPS e bitrate separadamente. **Usar recomendação** preenche os três campos. Com **Ajustar bitrate automaticamente**, o Janjinha adapta o bitrate conforme o orçamento de upload, a quantidade de conexões, a perda de pacotes e a taxa real de codificação.
 
-Você pode informar o upload disponível ou clicar em **Medir upload**. O botão usa o teste público da Cloudflare e envia até 3 MB de dados sintéticos. Em zero, o modo automático usa um orçamento inicial conservador e os sinais disponíveis da transmissão. [Teste de velocidade da Cloudflare](https://speed.cloudflare.com/)
+Em **Configurações → Desempenho**, **Testar desempenho** mede a codificação de vídeo em 1080p e o upload. O teste público de upload envia até 3 MB de dados sintéticos. Salve o resultado para aplicar a recomendação às novas capturas. [Teste de velocidade da Cloudflare](https://speed.cloudflare.com/)
 
 | Perfil | Vídeo até | Upload nominal por amigo |
 | --- | --- | --- |
@@ -54,20 +59,22 @@ Você pode informar o upload disponível ou clicar em **Medir upload**. O botão
 | 1080p30 | 1920 × 1080 a 30 fps | 5,1 Mb/s |
 | 1080p60 | 1920 × 1080 a 60 fps | 8,1 Mb/s |
 
-O áudio é Opus estéreo a 128 kb/s. A Janjinha codifica cada captura uma vez e envia por uma conexão por espectador. Em **Configurações**, você pode ativar a codificação por hardware. A Janjinha tenta H.264 por VA-API no Linux e Media Foundation no Windows quando há um codificador compatível. VP8 na CPU é usado quando a opção está desativada ou a GPU não inicia.
+Em **Configurações → Áudio**, escolha o perfil Opus, o bitrate, mono ou estéreo, correção de perdas (FEC) e economia durante o silêncio (DTX). Em **Vídeo**, escolha VP8, OpenH264 ou Automático. O modo automático tenta H.264 por VA-API no Linux e Media Foundation no Windows quando há um codificador compatível.
 
-O STUN público auxilia a conexão direta. O aplicativo dispensa VPN, conta, domínio e hospedagem. Alguns NATs, CGNATs ou firewalls podem impedir a conexão direta. Use `--lan` para testar dentro da mesma rede sem consultar STUN.
+Cada captura usa um codificador principal e uma conexão por espectador. Quando alguém escolhe **Econômica**, o Janjinha ativa um único codificador adicional compartilhado entre esses espectadores. Em **Interface**, escolha um dos temas claros ou escuros.
+
+Os relays comunitários do Iroh conectam os participantes à sala quando necessário. A comunicação da sala é criptografada e transporta presença, catálogo e negociação. O vídeo e o áudio usam a conexão direta WebRTC com auxílio de STUN. O aplicativo dispensa VPN, conta, domínio e hospedagem própria. Alguns NATs, CGNATs ou firewalls podem impedir a conexão direta de mídia. Use `--lan` para montar uma sala na mesma rede e testar sem consultar os serviços externos. [Iroh](https://www.iroh.computer/)
 
 ## Logs e estatísticas
 
-A Janjinha grava automaticamente os eventos de captura, conexão e mídia durante a sessão. Veja ou copie a pasta de logs em **Configurações** ou pelo ícone de pasta da barra inferior. Abra **Estatísticas** no cartão da grade ou nas opções de uma captura ativa para consultar os dados da transmissão. Os horários do log usam UTC. Os códigos de convite e o conteúdo transmitido ficam fora do log.
+O Janjinha grava automaticamente os eventos de captura, conexão e mídia durante a sessão. Veja ou copie a pasta de logs em **Configurações → Geral**. Abra **Estatísticas** no cartão da grade ou nas opções de uma captura ativa para consultar os dados da transmissão. Os horários do log usam UTC. Os códigos de convite e o conteúdo transmitido ficam fora do log.
 
 | Sintoma | Verificação |
 | --- | --- |
 | Wayland autoriza a tela e não aparece vídeo | Procure o nó PipeWire em `[portal]` e o primeiro erro em `[gstreamer]`. Confira o backend ScreenCast da sessão gráfica e a tela escolhida. |
 | Imagem travando | Compare o FPS de captura, codificação e recepção. Confira as perdas e o upload disponível. |
 | Áudio ausente | Veja o pico de áudio do transmissor e se o espectador recebe buffers. Em **Um aplicativo**, confirme se o som está tocando no fluxo selecionado. |
-| Conexão falha | Compare os tipos de candidatos e os estados ICE nos dois logs. |
+| Conexão falha | Se a sala não abrir, confira os eventos `[sala]`. Se ela abrir e o vídeo falhar, compare os candidatos e os estados ICE nos dois logs. |
 
 Os arquivos ficam em `${XDG_STATE_HOME:-~/.local/state}/janjinha/` no Linux e em `%LOCALAPPDATA%\Janjinha\Logs\` no Windows. Em **Configurações**, você pode salvar outro caminho absoluto, além de escolher a fonte de áudio e o volume iniciais. `JANJINHA_LOG_DIR` também permite definir um caminho padrão.
 
@@ -75,19 +82,19 @@ Os arquivos ficam em `${XDG_STATE_HOME:-~/.local/state}/janjinha/` no Linux e em
 
 - `src/desktop.rs` e `src/desktop/` contêm a interface, a grade e os controles. `src/viewer.rs` apresenta vídeo e áudio de outras pessoas e `src/preview.rs` exibe a prévia local.
 - `src/capture.rs` e `src/display.rs` selecionam a fonte de vídeo. `src/audio/` contém o isolamento de áudio por plataforma.
-- `src/media.rs` contém codificação e WebRTC. `src/signal.rs` codifica os convites e respostas.
+- `src/room.rs` conecta os participantes e distribui o catálogo de transmissões. `src/media.rs` e `src/signal.rs` controlam a codificação e a negociação WebRTC.
 - `src/diagnostics.rs` e `src/metrics.rs` registram os diagnósticos.
 
 ### Compilar e testar
 
-No Linux, use Rust 1.85 ou posterior, `pkg-config`, `libpulse-dev`, `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev` e `libgstreamer-plugins-bad1.0-dev`. O runtime usa os plugins GStreamer base, good, bad, nice, X11 e PipeWire, além do decodificador OpenH264 para assistir a transmissões H.264.
+No Linux, use Rust 1.91 ou posterior, `pkg-config`, `libpulse-dev`, `libgstreamer1.0-dev`, `libgstreamer-plugins-base1.0-dev` e `libgstreamer-plugins-bad1.0-dev`. O runtime usa os plugins GStreamer base, good, bad, nice, X11 e PipeWire, além do decodificador OpenH264 para assistir a transmissões H.264.
 
 ```sh
 cargo build --release --locked
 ./target/release/janjinha --test-pattern --lan
 ```
 
-Abra duas instâncias com `--test-pattern --lan` para conferir a troca de convites com vídeo e áudio sintéticos. `--no-browser` inicia apenas o servidor local de diagnóstico utilizado pelos testes da versão anterior.
+Abra duas instâncias com `--test-pattern --lan` para conferir o convite de sala com vídeo e áudio sintéticos. `--no-browser` mantém o servidor local de testes utilizado pelas versões anteriores.
 
 No Windows, use Rust estável, as ferramentas C++ do Visual Studio e o runtime e SDK **MSVC x86-64** do GStreamer 1.26 ou posterior com WASAPI2, D3D11, Media Foundation, RTP, VP8, OpenH264 e Opus.
 
@@ -104,7 +111,7 @@ Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os 
 
 ```sh
 python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-root /caminho/do/pipewire
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.4.0-linux-x86_64.AppImage
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.5.0-linux-x86_64.AppImage
 ```
 
 Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O script usa `objdump` para incluir as dependências DLL e os plugins usados.

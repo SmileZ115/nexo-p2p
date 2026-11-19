@@ -1,5 +1,9 @@
 use std::{
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -15,21 +19,21 @@ use uuid::Uuid;
 
 use crate::{
     audio,
-    capture::{self, Capture},
+    capture::{self, Capture, CaptureSource},
     diagnostics::Diagnostics,
     display::Target,
     metrics::{self, Metrics, Sample},
+    preferences::{OpusMode, OpusSettings, VideoEncoder},
     preview::Preview,
-    quality::{Adaptive, Quality},
+    quality::{self, Adaptive, Performance, Quality, ViewQuality},
     signal::{Kind, Signal},
 };
 
 pub const STUN: &str = "stun://stun.l.google.com:19302";
-const MAX_PEERS: usize = 8;
+pub const MAX_PEERS: usize = 8;
 const INVITE_LIFETIME: Duration = Duration::from_secs(600);
 const ENCODER_TIMEOUT: Duration = Duration::from_secs(4);
 const ICE_TIMEOUT: Duration = Duration::from_secs(9);
-const AUDIO_KBPS: u32 = 128;
 
 #[derive(Clone, Copy, Serialize)]
 pub struct Preset {
@@ -67,14 +71,16 @@ pub const PRESETS: &[Preset] = &[
 #[derive(Clone, Copy)]
 enum Codec {
     Vp8,
-    H264,
+    H264Gpu,
+    OpenH264,
 }
 
 impl Codec {
     fn label(self) -> &'static str {
         match self {
             Self::Vp8 => "VP8 · CPU",
-            Self::H264 => "H.264 · GPU",
+            Self::H264Gpu => "H.264 · GPU",
+            Self::OpenH264 => "OpenH264 · CPU",
         }
     }
 
@@ -83,7 +89,7 @@ impl Codec {
             Self::Vp8 => {
                 "rtpvp8pay pt=96 mtu=1200 picture-id-mode=15-bit !                 application/x-rtp,media=video,encoding-name=VP8,clock-rate=90000,payload=96"
             }
-            Self::H264 => {
+            Self::H264Gpu | Self::OpenH264 => {
                 "rtph264pay pt=96 mtu=1200 config-interval=-1 aggregate-mode=zero-latency !                 application/x-rtp,media=video,encoding-name=H264,clock-rate=90000,payload=96,packetization-mode=(string)1,level-asymmetry-allowed=(string)1"
             }
         }
@@ -96,6 +102,10 @@ pub struct Broadcast {
     pipeline: gst::Pipeline,
     video: gst::Element,
     audio: gst::Element,
+    economy_video: gst::Element,
+    economy_gate: gst::Element,
+    setup: BroadcastOptions,
+    captured_audio: audio::Source,
     codec: Codec,
     preset: Preset,
     display: usize,
@@ -114,6 +124,7 @@ pub struct Broadcast {
     preview: Preview,
 }
 
+#[derive(Clone)]
 pub struct BroadcastOptions {
     pub id: Uuid,
     pub title: String,
@@ -121,6 +132,9 @@ pub struct BroadcastOptions {
     pub quality: Quality,
     pub lan: bool,
     pub hardware: bool,
+    pub encoder: VideoEncoder,
+    pub opus: OpusSettings,
+    pub revision: u64,
     pub preview: bool,
     pub parallel: usize,
 }
@@ -129,6 +143,7 @@ pub struct BroadcastOptions {
 pub struct BroadcastStatus {
     pub id: Uuid,
     pub title: String,
+    pub revision: u64,
     pub codec: &'static str,
     display: usize,
     pub preset: Preset,
@@ -153,6 +168,7 @@ pub struct PeerStatus {
     #[serde(skip)]
     pub network: metrics::Network,
     pub nick: Option<String>,
+    pub quality: ViewQuality,
 }
 
 struct Peer {
@@ -168,6 +184,7 @@ struct Peer {
     answered_at: Option<Instant>,
     last_state: &'static str,
     last_ice_state: Option<WebRTCICEConnectionState>,
+    quality: ViewQuality,
     last_stats: Instant,
     slow_connection_reported: bool,
     ended_at: Option<Instant>,
@@ -222,7 +239,10 @@ impl Broadcast {
         let test = matches!(capture.display.target, Target::Test);
         let threads =
             (thread::available_parallelism().map_or(2, usize::from) / options.parallel).max(1);
-        let gpu = !test && options.hardware && h264_encoder(PRESETS[1]).is_some();
+        let gpu = !test
+            && options.encoder == VideoEncoder::Automatic
+            && options.hardware
+            && h264_encoder(PRESETS[1]).is_some();
         let preset = |capture: &Capture, gpu| {
             fit(
                 options.quality.initial(gpu, threads),
@@ -240,10 +260,7 @@ impl Broadcast {
         let audio_label = if test { "tom de teste" } else { audio.label() };
         let open = |capture: &Capture, codec, preset| {
             let video = video_source(capture, preset, codec)?;
-            let encoder = match codec {
-                Codec::Vp8 => vp8_encoder(preset, threads),
-                Codec::H264 => h264_encoder(preset).context("Codificador H.264 indisponível.")?,
-            };
+            let encoder = encoder_pipeline(codec, preset, threads)?;
             Self::open(
                 &video,
                 &encoder,
@@ -259,7 +276,7 @@ impl Broadcast {
         };
         let mut accelerated = None;
         if gpu {
-            match open(&capture, Codec::H264, preset(&capture, true)) {
+            match open(&capture, Codec::H264Gpu, preset(&capture, true)) {
                 Ok(broadcast) => accelerated = Some(broadcast),
                 Err(error) => {
                     log.warn(
@@ -273,9 +290,14 @@ impl Broadcast {
                 }
             }
         }
+        let codec = if options.encoder == VideoEncoder::OpenH264 {
+            Codec::OpenH264
+        } else {
+            Codec::Vp8
+        };
         let mut broadcast = match accelerated {
             Some(broadcast) => broadcast,
-            None => open(&capture, Codec::Vp8, preset(&capture, false))?,
+            None => open(&capture, codec, preset(&capture, false))?,
         };
         let preset = broadcast.preset;
         broadcast.adaptive = Adaptive::new(options.quality, preset.kbps);
@@ -290,14 +312,19 @@ impl Broadcast {
         log.info(
             "captura",
             format_args!(
-                "Captura iniciada · fonte={} · {}×{} a {} fps · {} · áudio={} · Opus estéreo {} kb/s",
+                "Captura iniciada · fonte={} · {}×{} a {} fps · {} · áudio={} · Opus {} {} kb/s",
                 capture.display.target.name(),
                 preset.width,
                 preset.height,
                 preset.fps,
                 broadcast.codec.label(),
                 audio_label,
-                AUDIO_KBPS
+                if options.opus.stereo {
+                    "estéreo"
+                } else {
+                    "mono"
+                },
+                options.opus.kbps
             ),
         );
         broadcast._capture = Some(capture);
@@ -316,11 +343,43 @@ impl Broadcast {
         options: &BroadcastOptions,
         log: Diagnostics,
     ) -> Result<Self> {
-        let download = if cfg!(windows) && matches!(codec, Codec::H264) {
+        let download = if cfg!(windows) && matches!(codec, Codec::H264Gpu) {
             "d3d11download ! "
         } else {
             ""
         };
+        let bound = if preset.height <= 480 {
+            (640, 360)
+        } else {
+            (854, 480)
+        };
+        let mut economy = fit(
+            Preset {
+                id: "econômica",
+                width: bound.0,
+                height: bound.1,
+                fps: preset.fps.min(24),
+                kbps: (preset.kbps * 45 / 100).clamp(180, 1200),
+            },
+            preset.width,
+            preset.height,
+        );
+        if economy.width < 2 || economy.height < 2 {
+            economy.width = preset.width;
+            economy.height = preset.height;
+        }
+        let eco_encoder =
+            vp8_encoder(economy, 2).replace("name=video_encoder", "name=economy_encoder");
+        let opus = options.opus;
+        let channels = if opus.stereo { 2 } else { 1 };
+        let opus_mode = if opus.mode == OpusMode::Voice {
+            "voice"
+        } else {
+            "generic"
+        };
+        let fec = opus.fec;
+        let dtx = opus.dtx;
+        let loss = if fec { 5 } else { 0 };
         let description = format!(
             "{video} ! tee name=raw_video ! \
              {encoder} ! tee name=video allow-not-linked=true ! \
@@ -329,12 +388,19 @@ impl Broadcast {
              valve name=preview_gate drop=true drop-mode=forward-sticky-events ! \
              {download}videoconvertscale ! video/x-raw,format=RGBA,width=(int)[1,960],pixel-aspect-ratio=1/1 ! \
              appsink name=preview_frames max-buffers=1 drop=true sync=false async=false enable-last-sample=false wait-on-eos=false \
+             raw_video. ! queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+             valve name=economy_gate drop=true drop-mode=forward-sticky-events ! {download} \
+             videorate max-rate={} drop-only=true ! videoconvertscale ! video/x-raw,format=I420,width={},height={},pixel-aspect-ratio=1/1 ! \
+             {eco_encoder} ! tee name=economy_video allow-not-linked=true \
              {audio_pipeline} ! audioconvert ! audioresample ! \
-             capsfilter name=audio_pcm caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 ! \
-             opusenc audio-type=generic bitrate={} inband-fec=true packet-loss-percentage=5 ! \
+             capsfilter name=audio_pcm caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels={channels} ! \
+             opusenc audio-type={opus_mode} bitrate={} inband-fec={fec} dtx={dtx} packet-loss-percentage={loss} ! \
              tee name=audio allow-not-linked=true ! \
              queue max-size-buffers=4 leaky=downstream ! fakesink sync=false async=false",
-            AUDIO_KBPS * 1000,
+            economy.fps,
+            economy.width,
+            economy.height,
+            opus.kbps * 1000,
         );
         let pipeline = gst::parse::launch(&description)?
             .downcast::<gst::Pipeline>()
@@ -378,6 +444,14 @@ impl Broadcast {
             title: options.title.clone(),
             video,
             audio: pipeline.by_name("audio").context("Áudio indisponível.")?,
+            economy_video: pipeline
+                .by_name("economy_video")
+                .context("Vídeo econômico indisponível.")?,
+            economy_gate: pipeline
+                .by_name("economy_gate")
+                .context("Controle do vídeo econômico indisponível.")?,
+            setup: options.clone(),
+            captured_audio: audio.clone(),
             pipeline,
             codec,
             preset,
@@ -546,8 +620,11 @@ impl Broadcast {
                         Codec::Vp8 => {
                             encoder.set_property("target-bitrate", (target * 1000) as i32)
                         }
-                        Codec::H264 => {
+                        Codec::H264Gpu => {
                             encoder.set_property_from_str("bitrate", &target.to_string())
+                        }
+                        Codec::OpenH264 => {
+                            encoder.set_property_from_str("bitrate", &(target * 1000).to_string())
                         }
                     }
                     self.log.info(
@@ -563,6 +640,7 @@ impl Broadcast {
         BroadcastStatus {
             id: self.id,
             title: self.title.clone(),
+            revision: self.setup.revision,
             codec: self.codec.label(),
             display: self.display,
             preset: self.preset,
@@ -586,18 +664,43 @@ impl Broadcast {
         }
     }
 
-    pub fn invite(&mut self) -> Result<(Uuid, String)> {
+    pub fn replacement(&self) -> Result<(BroadcastOptions, CaptureSource, audio::Source)> {
+        let mut options = self.setup.clone();
+        options.revision += 1;
+        options.preview = self.preview.enabled();
+        let capture = self._capture.as_ref().context("A captura terminou.")?;
+        Ok((options, capture.source(), self.captured_audio.clone()))
+    }
+
+    pub fn invite(&mut self, quality: ViewQuality) -> Result<(Uuid, String)> {
         self.expire_invites();
         ensure!(
             self.peers.len() < MAX_PEERS,
             "A transmissão aceita até {MAX_PEERS} conexões."
         );
-        let mut peer = Peer::add(self)?;
-        let code = peer.create_offer(self.lan, &self.nick, &self.title, &self.log)?;
-        peer.offer = Some(code.clone());
-        let id = peer.id;
-        self.peers.push(peer);
-        Ok((id, code))
+        if quality == ViewQuality::Economy {
+            self.economy_gate.set_property("drop", false);
+        }
+        let result = (|| {
+            let mut peer = Peer::add(self, quality)?;
+            let code = peer.create_offer(self.lan, &self.nick, &self.title, &self.log)?;
+            peer.offer = Some(code.clone());
+            let id = peer.id;
+            self.peers.push(peer);
+            Ok((id, code))
+        })();
+        self.update_economy();
+        result
+    }
+
+    fn update_economy(&self) {
+        let enabled = self
+            .peers
+            .iter()
+            .any(|peer| peer.quality == ViewQuality::Economy);
+        if self.economy_gate.property::<bool>("drop") == enabled {
+            self.economy_gate.set_property("drop", !enabled);
+        }
     }
 
     pub fn answer(&mut self, answer: Signal) -> Result<()> {
@@ -619,6 +722,7 @@ impl Broadcast {
                 .info("webrtc", format_args!("amigo={} removido", peer.label()));
             false
         });
+        self.update_economy();
     }
 
     fn expire_invites(&mut self) {
@@ -640,6 +744,7 @@ impl Broadcast {
             }
             active
         });
+        self.update_economy();
     }
 }
 
@@ -662,7 +767,11 @@ impl Drop for Broadcast {
 }
 
 impl Peer {
-    fn add(broadcast: &Broadcast) -> Result<Self> {
+    fn add(broadcast: &Broadcast, quality: ViewQuality) -> Result<Self> {
+        let (video, codec) = match quality {
+            ViewQuality::Original => (&broadcast.video, broadcast.codec),
+            ViewQuality::Economy => (&broadcast.economy_video, Codec::Vp8),
+        };
         let stun = if broadcast.lan {
             String::new()
         } else {
@@ -672,7 +781,7 @@ impl Peer {
             "queue max-size-time=180000000 max-size-bytes=0 max-size-buffers=0 leaky=downstream";
         let description = format!(
             "webrtcbin name=rtc bundle-policy=max-bundle latency=80{stun}              {queue} name=video_in ! {} ! rtc.              {queue} name=audio_in ! rtpopuspay pt=111 mtu=1200 !              application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=111 ! rtc.",
-            broadcast.codec.rtp_pipeline(),
+            codec.rtp_pipeline(),
         );
         let bin = gst::parse::bin_from_description(&description, false)?;
         let rtc = bin.by_name("rtc").context("WebRTC indisponível.")?;
@@ -689,6 +798,7 @@ impl Peer {
             answered_at: None,
             last_state: "pending",
             last_ice_state: None,
+            quality,
             last_stats: Instant::now(),
             slow_connection_reported: false,
             ended_at: None,
@@ -715,10 +825,7 @@ impl Peer {
             peer.bin.add_pad(&input)?;
         }
         peer.bin.sync_state_with_parent()?;
-        for (name, tee) in [
-            ("video_in", &broadcast.video),
-            ("audio_in", &broadcast.audio),
-        ] {
+        for (name, tee) in [("video_in", video), ("audio_in", &broadcast.audio)] {
             let input = peer
                 .bin
                 .static_pad(name)
@@ -883,6 +990,7 @@ impl Peer {
             invite: self.offer.clone(),
             network: *self.network.lock().unwrap(),
             nick: self.nick.clone(),
+            quality: self.quality,
         }
     }
 }
@@ -969,6 +1077,113 @@ fn vp8_encoder(preset: Preset, threads: usize) -> String {
     )
 }
 
+fn encoder_pipeline(codec: Codec, preset: Preset, threads: usize) -> Result<String> {
+    match codec {
+        Codec::Vp8 => Ok(vp8_encoder(preset, threads)),
+        Codec::H264Gpu => {
+            h264_encoder(preset).context("Codificador H.264 por hardware indisponível.")
+        }
+        Codec::OpenH264 => {
+            capture::require("openh264enc")?;
+            Ok(format!(
+                "openh264enc name=video_encoder usage-type=screen complexity=low rate-control=bitrate bitrate={} gop-size={} multi-thread={} ! \
+                 h264parse config-interval=-1 ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au",
+                preset.kbps * 1000,
+                preset.fps,
+                threads.clamp(1, 4),
+            ))
+        }
+    }
+}
+
+pub fn test_performance(
+    encoder: VideoEncoder,
+    hardware: bool,
+) -> Result<(Performance, Option<String>)> {
+    let upload = quality::measure_upload();
+    let threads = thread::available_parallelism().map_or(2, usize::from);
+    let (codec, encoder_fps) = match encoder {
+        VideoEncoder::OpenH264 => (Codec::OpenH264, benchmark(Codec::OpenH264, threads)?),
+        VideoEncoder::Automatic if hardware && h264_encoder(PRESETS[1]).is_some() => {
+            match benchmark(Codec::H264Gpu, threads) {
+                Ok(fps) => (Codec::H264Gpu, fps),
+                Err(_) => (Codec::Vp8, benchmark(Codec::Vp8, threads)?),
+            }
+        }
+        _ => (Codec::Vp8, benchmark(Codec::Vp8, threads)?),
+    };
+    let (upload_kbps, error) = match upload {
+        Ok(kbps) => (Some(kbps), None),
+        Err(error) => (None, Some(format!("Upload indisponível · {error:#}"))),
+    };
+    Ok((
+        Performance {
+            upload_kbps,
+            threads,
+            encoder: codec.label().into(),
+            encoder_fps,
+        },
+        error,
+    ))
+}
+
+fn benchmark(codec: Codec, threads: usize) -> Result<u32> {
+    let preset = PRESETS[1];
+    let encoder = encoder_pipeline(codec, preset, threads)?;
+    let (format, upload) = if matches!(codec, Codec::H264Gpu) {
+        let upload = if cfg!(windows) {
+            "d3d11upload ! video/x-raw(memory:D3D11Memory),format=NV12 ! "
+        } else {
+            ""
+        };
+        ("NV12", upload)
+    } else {
+        ("I420", "")
+    };
+    let description = format!(
+        "videotestsrc num-buffers=90 pattern=ball ! \
+        video/x-raw,format={format},width=1920,height=1080,framerate=60/1 ! {upload}{encoder} ! fakesink name=measurement sync=false"
+    );
+    let pipeline = gst::parse::launch(&description)?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("Falha ao montar o teste de vídeo."))?;
+    let bus = pipeline.bus().context("Teste de vídeo indisponível.")?;
+    let frames = Arc::new(AtomicU32::new(0));
+    let counter = frames.clone();
+    pipeline
+        .by_name("measurement")
+        .and_then(|sink| sink.static_pad("sink"))
+        .context("Medição de vídeo indisponível.")?
+        .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            gst::PadProbeReturn::Ok
+        });
+    let start = Instant::now();
+    let result = pipeline
+        .set_state(gst::State::Playing)
+        .context("O codificador não iniciou.")
+        .and_then(|_| {
+            if let Some(message) = bus.timed_pop_filtered(
+                gst::ClockTime::from_seconds(7),
+                &[gst::MessageType::Error, gst::MessageType::Eos],
+            ) {
+                if let gst::MessageView::Error(error) = message.view() {
+                    bail!("{}", error.error());
+                }
+            }
+            Ok(())
+        });
+    let elapsed = start.elapsed().as_secs_f64().max(0.01);
+    let _ = pipeline.set_state(gst::State::Null);
+    result?;
+    let count = frames.load(Ordering::Relaxed);
+    ensure!(
+        count > 0,
+        "O codificador não produziu quadros durante o teste."
+    );
+    Ok((f64::from(count) / elapsed).round() as u32)
+}
+
 fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<String> {
     let Preset {
         width, height, fps, ..
@@ -985,7 +1200,7 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
             } else {
                 format!("capture-api=dxgi monitor-handle={handle}")
             };
-            let download = if matches!(codec, Codec::Vp8) {
+            let download = if !matches!(codec, Codec::H264Gpu) {
                 " ! d3d11download ! videoconvert ! video/x-raw,format=I420"
             } else {
                 ""
@@ -1007,7 +1222,7 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
             } else {
                 (format!("video/x-raw,framerate={fps}/1"), String::new())
             };
-            let format = if matches!(codec, Codec::H264) {
+            let format = if matches!(codec, Codec::H264Gpu) {
                 "NV12"
             } else {
                 "I420"
