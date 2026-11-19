@@ -27,7 +27,10 @@ use libpulse_binding::{
 };
 
 use super::{App, Source};
-use crate::{capture::require, diagnostics::Diagnostics};
+use crate::{
+    capture::require,
+    diagnostics::{Diagnostics, label},
+};
 
 const PULSE_TIMEOUT: Duration = Duration::from_secs(3);
 const BYTES_PER_SECOND: u32 = 48_000 * 2 * 2;
@@ -49,6 +52,36 @@ impl From<&SinkInputInfo<'_>> for Target {
             client: input.client,
             process: input.proplist.get_str(properties::APPLICATION_PROCESS_ID),
         }
+    }
+}
+
+pub fn record_environment(log: &Diagnostics) {
+    let inspect = || -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let mut pulse = Pulse::connect(&stop)?;
+        let info = Rc::new(RefCell::new(None));
+        let reply = info.clone();
+        let _request = pulse.context.introspect().get_server_info(move |server| {
+            *reply.borrow_mut() = Some(format!(
+                "Servidor={} · versão={} · áudio padrão={} Hz, {} canais",
+                label(server.server_name.as_deref().unwrap_or_default()),
+                label(server.server_version.as_deref().unwrap_or_default()),
+                server.sample_spec.rate,
+                server.sample_spec.channels,
+            ));
+        });
+        pulse.wait(
+            &stop,
+            "O servidor de áudio não informou a versão.",
+            |_| info.borrow().is_some(),
+        )?;
+        if let Some(info) = info.take() {
+            log.environment("áudio", info);
+        }
+        Ok(())
+    };
+    if let Err(error) = inspect() {
+        log.warn("áudio", format_args!("Sondagem do servidor · {error:#}"));
     }
 }
 

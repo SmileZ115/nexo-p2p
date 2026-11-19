@@ -104,6 +104,21 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
         "Janjinha",
         options,
         Box::new(move |cc| {
+            if let Some(gl) = &cc.gl {
+                use eframe::glow::{self, HasContext};
+
+                // eframe makes the OpenGL context current before this callback.
+                let renderer = unsafe { gl.get_parameter_string(glow::RENDERER) };
+                let version = unsafe { gl.get_parameter_string(glow::VERSION) };
+                host.log.environment(
+                    "interface",
+                    format_args!(
+                        "OpenGL · GPU={} · versão={}",
+                        crate::diagnostics::label(&renderer),
+                        crate::diagnostics::label(&version),
+                    ),
+                );
+            }
             style::install(&cc.egui_ctx, preferences.theme);
             let (tx, rx) = mpsc::channel();
             let watch = watch::WatchGrid::new(runtime.clone(), host.log.clone());

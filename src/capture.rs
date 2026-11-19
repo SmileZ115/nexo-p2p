@@ -82,18 +82,11 @@ impl Capture {
             Target::Wayland => {
                 require("pipewiresrc")?;
                 log.info("portal", "Solicitando uma fonte pelo seletor do sistema.");
-                let (portal, size) = Portal::open().await?;
+                let (portal, size) = Portal::open(log).await?;
                 if let Some((width, height)) = size {
                     capture.display.width = width;
                     capture.display.height = height;
                 }
-                log.info(
-                    "portal",
-                    format_args!(
-                        "Fonte selecionada · nó PipeWire={} · esperando primeiro quadro",
-                        portal.node_id,
-                    ),
-                );
                 capture.portal = Some(portal);
             }
         }
@@ -118,8 +111,10 @@ impl Capture {
                     .portal
                     .as_ref()
                     .context("A sessão de captura do Wayland terminou.")?;
+                // KWin offers 2–4 buffers. Keep the minimum below that range
+                // and return buffers promptly by copying captured frames.
                 Ok(format!(
-                    "pipewiresrc fd={} path={} client-name=Janjinha do-timestamp=true always-copy=true keepalive-time=1000",
+                    "pipewiresrc fd={} path={} client-name=Janjinha do-timestamp=true always-copy=true min-buffers=1 keepalive-time=1000",
                     portal.fd.as_raw_fd(),
                     portal.node_id,
                 ))
@@ -186,7 +181,7 @@ struct Portal {
 
 #[cfg(target_os = "linux")]
 impl Portal {
-    async fn open() -> Result<(Self, Option<(u32, u32)>)> {
+    async fn open(log: &Diagnostics) -> Result<(Self, Option<(u32, u32)>)> {
         use ashpd::desktop::{
             PersistMode, ResponseError,
             screencast::{CursorMode, Screencast, SourceType},
@@ -221,6 +216,14 @@ impl Portal {
             .await
             .unwrap_or_else(|_| SourceType::Monitor.into())
             & (SourceType::Monitor | SourceType::Window);
+        let version = screencast.get_property::<u32>("version").await;
+        log.info(
+            "portal",
+            format_args!(
+                "ScreenCast v{} · fontes={sources:?} · cursor={cursor:?}",
+                version.map_or_else(|_| "indisponível".into(), |value| value.to_string()),
+            ),
+        );
         ensure!(
             !sources.is_empty(),
             "O portal não oferece captura de telas ou janelas."
@@ -254,6 +257,14 @@ impl Portal {
             .open_pipe_wire_remote(session)
             .await
             .context("O portal não conseguiu abrir o PipeWire para a fonte selecionada.")?;
+        log.info(
+            "portal",
+            format_args!(
+                "Fonte selecionada · tipo={:?} · tamanho anunciado={} · nó PipeWire={node_id}",
+                stream.source_type(),
+                size.map_or_else(|| "indisponível".into(), |(w, h)| format!("{w}×{h}")),
+            ),
+        );
         Ok((
             Self {
                 session: Arc::new(guard),

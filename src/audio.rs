@@ -8,7 +8,7 @@ mod platform;
 use anyhow::Result;
 
 #[cfg(target_os = "linux")]
-pub use platform::AppCapture;
+pub use platform::{AppCapture, record_environment};
 
 #[derive(Clone)]
 pub struct App {

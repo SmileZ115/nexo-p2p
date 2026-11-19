@@ -207,6 +207,13 @@ fn number(mut displays: Vec<Display>) -> Vec<Display> {
 }
 
 #[cfg(target_os = "linux")]
+pub fn is_wayland() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty())
+        || std::env::var("XDG_SESSION_TYPE")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("wayland"))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_displays() -> Vec<Display> {
     use x11rb::{
         connection::Connection,
@@ -216,10 +223,7 @@ fn linux_displays() -> Vec<Display> {
         },
     };
 
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty())
-        || std::env::var("XDG_SESSION_TYPE")
-            .is_ok_and(|value| value.eq_ignore_ascii_case("wayland"));
-    if wayland {
+    if is_wayland() {
         return vec![Display {
             id: 0,
             width: 0,

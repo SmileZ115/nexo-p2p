@@ -216,7 +216,7 @@ fn main() {
     if let Err(error) = run(log.clone(), preferences) {
         log.warn(
             "app",
-            "O aplicativo não conseguiu iniciar. Consulte também a mensagem no terminal.",
+            format_args!("Falha ao iniciar o Janjinha · {error:#}"),
         );
         if let Some(path) = log.view().path {
             eprintln!("Log: {path}");
@@ -253,7 +253,7 @@ fn run(log: Diagnostics, preferences: Preferences) -> Result<()> {
     }
     gst::init().context("Falha ao iniciar o GStreamer")?;
     let (major, minor, micro, _) = gst::version();
-    log.info(
+    log.environment(
         "ambiente",
         format_args!(
             "GStreamer {major}.{minor}.{micro} · rede={} · mídia={}",
@@ -265,11 +265,17 @@ fn run(log: Diagnostics, preferences: Preferences) -> Result<()> {
             },
         ),
     );
+    media::record_runtime(&log);
     media::check_runtime(options.test_pattern)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
+    #[cfg(target_os = "linux")]
+    if !options.test_pattern {
+        let log = log.clone();
+        runtime.spawn_blocking(move || audio::record_environment(&log));
+    }
     if options.no_browser {
         return runtime.block_on(serve(options, log));
     }

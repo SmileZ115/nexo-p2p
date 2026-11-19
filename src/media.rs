@@ -192,6 +192,44 @@ struct Peer {
     nick: Option<String>,
 }
 
+pub fn record_runtime(log: &Diagnostics) {
+    let record = |kind, elements: &[&str]| {
+        let entries: Vec<_> = elements
+            .iter()
+            .map(|name| {
+                let version = gst::ElementFactory::find(name)
+                    .and_then(|factory| factory.plugin())
+                    .map_or_else(|| "indisponível".into(), |plugin| plugin.version());
+                format!("{name}={version}")
+            })
+            .collect();
+        log.environment("plugins", format_args!("{kind} · {}", entries.join(" · ")));
+    };
+    #[cfg(target_os = "linux")]
+    record("Captura", &["pipewiresrc", "ximagesrc", "pulsesrc"]);
+    #[cfg(windows)]
+    record(
+        "Captura",
+        &["d3d11screencapturesrc", "wasapi2src", "wasapisrc"],
+    );
+    #[cfg(target_os = "linux")]
+    record("Aceleração", &["vah264enc", "vah264lpenc"]);
+    #[cfg(windows)]
+    record("Aceleração", &["mfh264enc", "d3d11convert"]);
+    record("Rede", &["webrtcbin", "nicesrc"]);
+    record(
+        "Codecs",
+        &[
+            "vp8enc",
+            "vp8dec",
+            "openh264enc",
+            "openh264dec",
+            "opusenc",
+            "opusdec",
+        ],
+    );
+}
+
 pub fn check_runtime(test_pattern: bool) -> Result<()> {
     let mut needed = vec![
         "webrtcbin",
@@ -405,11 +443,40 @@ impl Broadcast {
         let pipeline = gst::parse::launch(&description)?
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow!("Falha ao montar a captura."))?;
+        let factory = |name| {
+            pipeline
+                .by_name(name)
+                .and_then(|element| element.factory())
+                .map_or_else(|| "indisponível".into(), |factory| factory.name())
+        };
+        log.info(
+            "pipeline",
+            format_args!(
+                "Fonte={} ({}) · vídeo={}×{} a {} fps, {} kb/s · encoder={} · áudio={} ({})",
+                capture.display.target.name(),
+                factory("capture_video"),
+                preset.width,
+                preset.height,
+                preset.fps,
+                preset.kbps,
+                factory("video_encoder"),
+                audio_source,
+                factory("capture_audio"),
+            ),
+        );
         #[cfg(target_os = "linux")]
         if capture.display.target.uses_picker() {
             let source = pipeline
                 .by_name("capture_video")
                 .context("Fonte PipeWire indisponível.")?;
+            log.info(
+                "pipewire",
+                format_args!(
+                    "Negociando buffers · mínimo solicitado={} · cópia dos quadros={}",
+                    source.property::<i32>("min-buffers"),
+                    source.property::<bool>("always-copy"),
+                ),
+            );
             let pad = source
                 .static_pad("src")
                 .context("Saída PipeWire indisponível.")?;
@@ -491,6 +558,18 @@ impl Broadcast {
             }
             ready = broadcast.metrics.started();
             if ready == (true, true) {
+                for (event, name) in [("vídeo", "capture_video"), ("áudio", "capture_audio")] {
+                    if let Some(caps) = broadcast
+                        .pipeline
+                        .by_name(name)
+                        .and_then(|element| element.static_pad("src"))
+                        .and_then(|pad| pad.current_caps())
+                    {
+                        broadcast
+                            .log
+                            .info(event, format_args!("Formato negociado · {caps}"));
+                    }
+                }
                 return Ok(broadcast);
             }
             thread::sleep(Duration::from_millis(20));

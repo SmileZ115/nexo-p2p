@@ -10,6 +10,8 @@ use std::{
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
+mod system;
+
 const FILE_LIMIT: u64 = 512 * 1024;
 const RECENT_LIMIT: usize = 512;
 
@@ -20,6 +22,7 @@ pub struct Diagnostics(Arc<Mutex<Log>>, Option<Arc<str>>);
 struct Log {
     recent: VecDeque<String>,
     disk: Option<DiskLog>,
+    environment: Vec<String>,
 }
 
 struct DiskLog {
@@ -38,13 +41,9 @@ impl Diagnostics {
     pub fn open(directory: Option<&Path>) -> Self {
         let log = Self::default();
         let result = log.change_directory(directory);
-        log.info(
+        log.environment(
             "app",
-            format_args!(
-                "Janjinha {} · {}",
-                env!("CARGO_PKG_VERSION"),
-                std::env::consts::OS
-            ),
+            format_args!("Janjinha {}", env!("CARGO_PKG_VERSION")),
         );
         if let Err(error) = result {
             log.warn(
@@ -52,6 +51,7 @@ impl Diagnostics {
                 format_args!("Gravação em arquivo indisponível · {error}"),
             );
         }
+        system::record(&log);
         log
     }
 
@@ -89,21 +89,30 @@ impl Diagnostics {
             now.format("%Y%m%d-%H%M%S-%3f"),
             std::process::id()
         );
-        let disk = DiskLog::open(&path, &name)?;
-        self.0.lock().unwrap().disk = Some(disk);
+        let mut disk = DiskLog::open(&path, &name)?;
+        let mut log = self.0.lock().unwrap();
+        for entry in &log.environment {
+            disk.write(entry)?;
+        }
+        log.disk = Some(disk);
+        drop(log);
         self.info("app", "Registro da sessão em arquivo iniciado.");
         Ok(())
     }
 
+    pub fn environment(&self, event: &'static str, detail: impl std::fmt::Display) {
+        self.write("INFO", event, detail, true);
+    }
+
     pub fn info(&self, event: &'static str, detail: impl std::fmt::Display) {
-        self.write("INFO", event, detail);
+        self.write("INFO", event, detail, false);
     }
 
     pub fn warn(&self, event: &'static str, detail: impl std::fmt::Display) {
-        self.write("AVISO", event, detail);
+        self.write("AVISO", event, detail, false);
     }
 
-    fn write(&self, level: &str, event: &str, detail: impl std::fmt::Display) {
+    fn write(&self, level: &str, event: &str, detail: impl std::fmt::Display, environment: bool) {
         let time =
             DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true);
         let entry = match &self.1 {
@@ -111,6 +120,9 @@ impl Diagnostics {
             None => format!("{time} {level} [{event}] {detail}"),
         };
         let mut log = self.0.lock().unwrap();
+        if environment {
+            log.environment.push(entry.clone());
+        }
         if log.recent.len() >= RECENT_LIMIT {
             log.recent.pop_front();
         }
@@ -150,6 +162,22 @@ impl Diagnostics {
             }
         }
         log.recent.iter().map(|line| format!("{line}\n")).collect()
+    }
+}
+
+pub fn label(value: &str) -> String {
+    let value = value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(180)
+        .collect::<String>();
+    if value.is_empty() {
+        "indisponível".into()
+    } else {
+        value
     }
 }
 
