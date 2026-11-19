@@ -16,6 +16,7 @@ pub fn install(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BACKGROUND;
     visuals.window_fill = BACKGROUND;
+    visuals.window_corner_radius = egui::CornerRadius::same(10);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.extreme_bg_color = CRUST;
     visuals.faint_bg_color = MANTLE;
@@ -58,14 +59,18 @@ pub fn install(ctx: &egui::Context) {
         .unwrap()
         .size = 23.0;
     style.spacing.item_spacing.y = 6.0;
+    style.spacing.window_margin = egui::Margin::same(12);
     ctx.set_style(style);
 }
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Broadcast,
+    Join,
+    Settings,
+    Folder,
     Pip,
     Focus,
-    Minimize,
     Grid,
     Fullscreen,
     Audio,
@@ -108,6 +113,40 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         );
     };
     match icon {
+        Icon::Broadcast => {
+            outline(1.0, 2.0, 15.0, 11.0, 2.0);
+            path(&[(5.0, 16.0), (12.0, 16.0)]);
+            path(&[(8.5, 13.0), (8.5, 15.8)]);
+            painter.circle_filled(pos(8.5, 7.5), 2.25, color);
+        }
+        Icon::Join => {
+            outline(1.0, 2.0, 15.0, 13.0, 2.0);
+            path(&[(7.0, 5.2), (11.7, 8.5), (7.0, 11.8), (7.0, 5.2)]);
+        }
+        Icon::Settings => {
+            painter.circle_stroke(pos(8.5, 8.5), 5.6, stroke);
+            painter.circle_stroke(pos(8.5, 8.5), 2.2, stroke);
+            for step in 0..8 {
+                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
+                let radial = Vec2::new(angle.cos(), angle.sin());
+                painter.line_segment(
+                    [pos(8.5, 8.5) + radial * 5.6, pos(8.5, 8.5) + radial * 8.0],
+                    stroke,
+                );
+            }
+        }
+        Icon::Folder => {
+            path(&[
+                (1.0, 14.5),
+                (1.0, 3.0),
+                (7.0, 3.0),
+                (9.0, 5.5),
+                (16.0, 5.5),
+                (16.0, 14.5),
+                (1.0, 14.5),
+            ]);
+            path(&[(1.0, 7.5), (16.0, 7.5)]);
+        }
         Icon::Pip => {
             outline(0.5, 2.5, 16.0, 12.0, 2.0);
             painter.rect_filled(
@@ -124,10 +163,6 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             if matches!(icon, Icon::Focus) {
                 outline(5.0, 5.0, 7.0, 7.0, 1.8);
             }
-        }
-        Icon::Minimize => {
-            outline(1.0, 2.0, 15.0, 13.0, 2.0);
-            path(&[(4.0, 11.5), (13.0, 11.5)]);
         }
         Icon::Grid => {
             for (x, y) in [(1.0, 1.0), (9.0, 1.0), (1.0, 9.0), (9.0, 9.0)] {

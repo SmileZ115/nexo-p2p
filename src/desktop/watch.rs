@@ -1,18 +1,19 @@
 use std::sync::mpsc;
 
 use anyhow::{Result, anyhow};
-use eframe::egui::{self, Align, Color32, Key, Layout, RichText, Vec2};
+use eframe::egui::{self, Color32, Key, Layout, RichText, Vec2};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
 use crate::{
     diagnostics::Diagnostics,
+    media::BroadcastStatus,
     signal::{Kind, Signal},
     viewer::Viewer,
 };
 
 use super::{
-    ACCENT, card, code_edit, primary_button,
+    ACCENT, broadcast_stats, card, code_edit, primary_button,
     style::{CRUST, Icon, SUBTEXT, bandwidth, icon, popup, stats_header},
 };
 
@@ -29,7 +30,6 @@ pub struct WatchGrid {
     log: Diagnostics,
     tx: mpsc::Sender<Connection>,
     rx: mpsc::Receiver<Connection>,
-    columns: usize,
     focused: Option<Uuid>,
     fullscreen: bool,
     pip: Option<Uuid>,
@@ -39,18 +39,18 @@ pub struct WatchGrid {
     form_error: Option<String>,
 }
 
-pub struct Stream {
-    pub id: Uuid,
-    peer: Uuid,
-    pub name: String,
+struct Stream {
+    id: Uuid,
+    peer: Option<Uuid>,
+    name: String,
     connection: State,
     texture: Option<egui::TextureHandle>,
-    minimized: bool,
     volume: u32,
     muted: bool,
 }
 
 enum State {
+    Local(Box<BroadcastStatus>),
     Joining,
     Watching { viewer: Box<Viewer>, answer: String },
     Failed(String),
@@ -61,14 +61,12 @@ enum LayoutMode {
     Grid,
     Focus,
     Fullscreen,
-    Minimized,
     Pip,
 }
 
 enum Action {
     Maximize(Uuid),
     Grid,
-    ToggleMinimize(Uuid),
     Fullscreen(bool),
     Pip(Uuid),
     Reorder { from: Uuid, to: Uuid },
@@ -85,7 +83,6 @@ impl WatchGrid {
             log,
             tx,
             rx,
-            columns: 0,
             focused: None,
             fullscreen: false,
             pip: None,
@@ -96,15 +93,57 @@ impl WatchGrid {
         }
     }
 
-    pub fn streams(&self) -> &[Stream] {
-        &self.streams
+    pub fn sync_local(&mut self, ctx: &egui::Context, broadcasts: &[BroadcastStatus]) {
+        self.streams.retain_mut(|stream| {
+            let State::Local(status) = &mut stream.connection else {
+                return true;
+            };
+            if let Some(current) = broadcasts
+                .iter()
+                .find(|item| item.id == stream.id && item.preview.enabled())
+            {
+                **status = current.clone();
+                true
+            } else {
+                status.preview.set_target(None);
+                false
+            }
+        });
+        for item in broadcasts.iter().filter(|item| item.preview.enabled()) {
+            if self.streams.iter().all(|stream| stream.id != item.id) {
+                self.streams.push(Stream {
+                    id: item.id,
+                    peer: None,
+                    name: format!("{} · {}", item.nick, item.title),
+                    connection: State::Local(Box::new(item.clone())),
+                    texture: None,
+                    volume: 0,
+                    muted: true,
+                });
+            }
+        }
+        if self
+            .focused
+            .is_some_and(|id| self.streams.iter().all(|stream| stream.id != id))
+        {
+            self.focused = None;
+            if self.fullscreen {
+                self.set_fullscreen(ctx, false);
+            }
+        }
+        if self
+            .pip
+            .is_some_and(|id| self.streams.iter().all(|stream| stream.id != id))
+        {
+            self.pip = None;
+        }
     }
 
     pub fn fullscreen(&self) -> bool {
         self.fullscreen
     }
 
-    pub fn update(&mut self, ctx: &egui::Context, showing: bool) {
+    pub fn update(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.rx.try_recv() {
             match message.result {
                 Ok((viewer, answer)) => {
@@ -140,15 +179,21 @@ impl WatchGrid {
         }
         for stream in &mut self.streams {
             let in_pip = self.pip == Some(stream.id);
-            let visible = in_pip
-                || (showing && !stream.minimized && self.focused.is_none_or(|id| id == stream.id));
-            if let Some(viewer) = stream.viewer() {
-                viewer.set_viewport(if in_pip {
-                    pip_viewport()
-                } else {
-                    egui::ViewportId::ROOT
-                });
-                viewer.set_visible(visible);
+            let visible = in_pip || self.focused.is_none_or(|id| id == stream.id);
+            let viewport = if in_pip {
+                pip_viewport()
+            } else {
+                egui::ViewportId::ROOT
+            };
+            match &stream.connection {
+                State::Watching { viewer, .. } => {
+                    viewer.set_viewport(viewport);
+                    viewer.set_visible(visible);
+                }
+                State::Local(status) => status
+                    .preview
+                    .set_target(visible.then(|| (ctx.clone(), viewport))),
+                _ => {}
             }
             if !visible {
                 stream.texture = None;
@@ -179,20 +224,20 @@ impl WatchGrid {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, nick: &str) {
+    pub fn show(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
         if let Some(id) = self.focused {
             if let Some(stream) = self.streams.iter_mut().find(|stream| stream.id == id) {
                 let floating = self.pip == Some(id);
                 if !self.fullscreen {
-                    ui.heading(&stream.name);
+                    ui.horizontal(|ui| stream.heading(ui));
                 }
                 let mode = if self.fullscreen {
                     LayoutMode::Fullscreen
                 } else {
                     LayoutMode::Focus
                 };
-                let height = (ui.available_height() - 42.0).max(100.0);
+                let height = (ui.available_height() - 42.0 - stream.extra_height()).max(90.0);
                 if stream
                     .video(ui, Vec2::new(ui.available_width(), height), floating)
                     .double_clicked()
@@ -204,46 +249,24 @@ impl WatchGrid {
                     action = Some(control);
                 }
             }
+        } else if self.streams.is_empty() {
+            ui.with_layout(
+                Layout::centered_and_justified(egui::Direction::TopDown),
+                |ui| {
+                    ui.label(
+                        RichText::new("Inicie uma captura ou abra um convite pela barra inferior.")
+                            .color(SUBTEXT),
+                    );
+                },
+            );
         } else {
-            ui.horizontal(|ui| {
-                ui.heading("Assistir");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            self.streams.len() < MAX_STREAMS,
-                            primary_button("Entrar em transmissão"),
-                        )
-                        .clicked()
-                    {
-                        self.open_join(String::new());
-                    }
-                });
-            });
-            ui.add_space(12.0);
-            if self.streams.is_empty() {
-                card().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.weak("Use o convite de quem está transmitindo para abrir o vídeo e o áudio aqui.");
-                });
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Colunas");
-                    ui.selectable_value(&mut self.columns, 0, "Auto");
-                    for columns in 1..=3 {
-                        ui.selectable_value(&mut self.columns, columns, columns.to_string());
-                    }
-                });
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    action = self.grid(ui);
-                });
-            }
+            let height = ui.available_height();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| action = self.grid(ui, height));
         }
         if let Some(action) = action {
             self.apply(ui.ctx(), action);
-        }
-        if self.dialog {
-            self.join_dialog(ui.ctx(), nick);
         }
     }
 
@@ -291,31 +314,32 @@ impl WatchGrid {
         }
     }
 
-    fn grid(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        let active: Vec<_> = self
-            .streams
-            .iter()
-            .enumerate()
-            .filter(|(_, stream)| !stream.minimized)
-            .map(|(index, _)| index)
-            .collect();
-        let fit = ((ui.available_width() / 285.0) as usize).clamp(1, 3);
-        let columns = if self.columns == 0 {
-            fit
-        } else {
-            self.columns.min(fit)
-        }
-        .min(active.len().max(1));
+    fn grid(&mut self, ui: &mut egui::Ui, height: f32) -> Option<Action> {
+        let total = self.streams.len();
+        let fitted = ((ui.available_width() / 276.0) as usize).clamp(1, 4);
+        let balanced = match total {
+            1 => 1,
+            2..=4 => 2,
+            5..=9 => 3,
+            _ => 4,
+        };
+        let columns = fitted.min(balanced);
+        let rows = total.div_ceil(columns);
+        let gap = 9.0;
+        let row_height = ((height - gap * (rows - 1) as f32) / rows as f32).max(190.0);
         let mut action = None;
-        for row in active.chunks(columns) {
+        for (row_index, row) in self.streams.chunks_mut(columns).enumerate() {
+            if row_index > 0 {
+                ui.add_space(gap);
+            }
             ui.columns(columns, |cells| {
-                for (&index, cell) in row.iter().zip(cells) {
-                    let stream = &mut self.streams[index];
+                for (stream, cell) in row.iter_mut().zip(cells) {
                     let id = stream.id;
                     let floating = self.pip == Some(id);
                     cell.push_id(id, |cell| {
                         let (inner, dropped) = cell.dnd_drop_zone::<Uuid, _>(card(), |ui| {
                             ui.set_min_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             ui.horizontal(|ui| {
                                 ui.dnd_drag_source(ui.id().with("drag"), id, |ui| {
                                     let (grip, _) = ui.allocate_exact_size(
@@ -335,12 +359,15 @@ impl WatchGrid {
                                 })
                                 .response
                                 .on_hover_text("Arraste para reorganizar a grade");
-                                ui.label(RichText::new(&stream.name).strong());
+                                stream.heading(ui);
                             });
                             let width = ui.available_width();
                             let video = stream.video(
                                 ui,
-                                Vec2::new(width, (width * 9.0 / 16.0).min(400.0)),
+                                Vec2::new(
+                                    width,
+                                    (row_height - 88.0 - stream.extra_height()).max(85.0),
+                                ),
                                 floating,
                             );
                             if video.double_clicked() {
@@ -359,26 +386,6 @@ impl WatchGrid {
                     });
                 }
             });
-            ui.add_space(10.0);
-        }
-        if self.streams.iter().any(|stream| stream.minimized) {
-            ui.label(RichText::new("Minimizadas").strong());
-        }
-        for stream in self.streams.iter_mut().filter(|stream| stream.minimized) {
-            ui.push_id(stream.id, |ui| {
-                card().show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new(&stream.name).strong());
-                        ui.weak(stream.status());
-                        if let Some(control) =
-                            stream.toolbar(ui, LayoutMode::Minimized, self.pip == Some(stream.id))
-                        {
-                            action = Some(control);
-                        }
-                    });
-                });
-            });
         }
         action
     }
@@ -395,14 +402,6 @@ impl WatchGrid {
                 self.focused = None;
                 if self.fullscreen {
                     self.set_fullscreen(ctx, false);
-                }
-            }
-            Action::ToggleMinimize(id) => {
-                if let Some(stream) = self.streams.iter_mut().find(|stream| stream.id == id) {
-                    stream.minimized = !stream.minimized;
-                }
-                if self.focused == Some(id) {
-                    self.focused = None;
                 }
             }
             Action::Fullscreen(active) => self.set_fullscreen(ctx, active),
@@ -429,11 +428,16 @@ impl WatchGrid {
                 }
                 if let Some(index) = self.streams.iter().position(|stream| stream.id == id) {
                     let stream = self.streams.remove(index);
-                    self.log.info(
-                        "recepção",
-                        format_args!("amigo={} saída solicitada", short_id(stream.peer)),
-                    );
-                    close(&self.runtime, stream.connection);
+                    if let Some(peer) = stream.peer {
+                        self.log.info(
+                            "recepção",
+                            format_args!("amigo={} saída solicitada", short_id(peer)),
+                        );
+                    }
+                    match stream.connection {
+                        State::Local(status) => status.preview.set_enabled(false),
+                        connection => close(&self.runtime, connection),
+                    }
                     if matches!(action, Action::Retry(_)) {
                         self.open_join(stream.name);
                     }
@@ -453,6 +457,22 @@ impl WatchGrid {
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(active));
     }
 
+    pub fn join_open(&self) -> bool {
+        self.dialog
+    }
+
+    pub fn close_join(&mut self) {
+        self.dialog = false;
+    }
+
+    pub fn toggle_join(&mut self) {
+        if self.dialog {
+            self.close_join();
+        } else {
+            self.open_join(String::new());
+        }
+    }
+
     fn open_join(&mut self, name: String) {
         self.label = name;
         self.offer.clear();
@@ -460,7 +480,10 @@ impl WatchGrid {
         self.dialog = true;
     }
 
-    fn join_dialog(&mut self, ctx: &egui::Context, nick: &str) {
+    pub fn join_dialog(&mut self, ctx: &egui::Context, nick: &str, volume: u32) {
+        if !self.dialog {
+            return;
+        }
         let mut open = self.dialog;
         let mut join = false;
         egui::Window::new("Entrar em transmissão")
@@ -497,37 +520,48 @@ impl WatchGrid {
             });
         self.dialog = open;
         if join {
-            if let Err(error) = self.join(ctx, nick) {
+            if let Err(error) = self.join(ctx, nick, volume) {
                 self.form_error = Some(format!("{error:#}"));
             }
         }
     }
 
-    fn join(&mut self, ctx: &egui::Context, nick: &str) -> Result<()> {
+    fn join(&mut self, ctx: &egui::Context, nick: &str, volume: u32) -> Result<()> {
         anyhow::ensure!(
-            self.streams.len() < MAX_STREAMS,
+            self.streams
+                .iter()
+                .filter(|stream| stream.peer.is_some())
+                .count()
+                < MAX_STREAMS,
             "Feche uma transmissão para abrir outra."
         );
         let signal = Signal::decode(&self.offer, Kind::Offer)?;
-        if self.streams.iter().any(|stream| stream.peer == signal.id) {
+        if self
+            .streams
+            .iter()
+            .any(|stream| stream.peer == Some(signal.id))
+        {
             return Err(anyhow!("Esse convite já está aberto na grade."));
         }
         let alias = self.label.trim();
-        let name = match (signal.nick.as_deref(), alias.is_empty()) {
-            (Some(name), false) if name != alias => format!("{name} · {alias}"),
-            (Some(name), _) => name.to_owned(),
-            (None, false) => alias.to_owned(),
-            (None, true) => format!("Transmissão {}", short_id(signal.id)),
+        let title = if alias.is_empty() {
+            signal.title.as_deref()
+        } else {
+            Some(alias)
+        };
+        let name = match (signal.nick.as_deref(), title) {
+            (Some(nick), Some(title)) if nick != title => format!("{nick} · {title}"),
+            (Some(name), _) | (None, Some(name)) => name.to_owned(),
+            (None, None) => format!("Transmissão {}", short_id(signal.id)),
         };
         let tile = Uuid::new_v4();
         self.streams.push(Stream {
             id: tile,
-            peer: signal.id,
+            peer: Some(signal.id),
             name,
             connection: State::Joining,
             texture: None,
-            minimized: false,
-            volume: 100,
+            volume,
             muted: false,
         });
         self.dialog = false;
@@ -547,25 +581,49 @@ impl WatchGrid {
 }
 
 impl Stream {
-    pub fn viewer(&self) -> Option<&Viewer> {
+    fn viewer(&self) -> Option<&Viewer> {
         match &self.connection {
             State::Watching { viewer, .. } => Some(viewer),
             _ => None,
         }
     }
 
-    pub fn status(&self) -> &str {
+    fn status(&self) -> &str {
         match &self.connection {
+            State::Local(_) => "Prévia local",
             State::Joining => "Preparando resposta…",
             State::Watching { viewer, .. } => viewer.state(),
             State::Failed(_) => "Encerrada",
         }
     }
 
+    fn heading(&self, ui: &mut egui::Ui) {
+        if matches!(self.connection, State::Local(_)) {
+            ui.colored_label(ACCENT, "Prévia");
+        }
+        ui.add(egui::Label::new(RichText::new(&self.name).strong()).truncate())
+            .on_hover_text(&self.name);
+    }
+
+    fn extra_height(&self) -> f32 {
+        match &self.connection {
+            State::Watching { viewer, .. } if !viewer.connected() => 26.0,
+            State::Failed(_) => 26.0,
+            _ => 0.0,
+        }
+    }
+
     fn video(&mut self, ui: &mut egui::Ui, size: Vec2, floating: bool) -> egui::Response {
-        if let Some(viewer) = self.viewer().filter(|_| !floating) {
-            viewer.set_render_width(size.x * ui.ctx().pixels_per_point());
-            match viewer.frame() {
+        if !floating {
+            let frame = match &self.connection {
+                State::Local(status) => status.preview.frame(),
+                State::Watching { viewer, .. } => {
+                    viewer.set_render_width(size.x * ui.ctx().pixels_per_point());
+                    viewer.frame()
+                }
+                _ => Ok(None),
+            };
+            match frame {
                 Ok(Some(image)) => {
                     if let Some(texture) = &mut self.texture {
                         texture.set(image, egui::TextureOptions::LINEAR);
@@ -578,9 +636,7 @@ impl Stream {
                     }
                 }
                 Ok(None) => {}
-                Err(_) => {
-                    self.texture = None;
-                }
+                Err(_) => self.texture = None,
             }
         }
         let (rect, response) =
@@ -618,13 +674,22 @@ impl Stream {
                     if ui.button("Copiar resposta").clicked() {
                         ui.ctx().copy_text(answer.clone());
                     }
-                    ui.weak("Envie a resposta a quem transmite.");
                 });
             }
         }
         if let State::Failed(error) = &self.connection {
-            ui.colored_label(ui.visuals().error_fg_color, error);
-            if ui.button("Usar novo convite").clicked() {
+            let retry = ui
+                .horizontal(|ui| {
+                    let retry = ui.button("Usar novo convite").clicked();
+                    ui.add(
+                        egui::Label::new(RichText::new(error).color(ui.visuals().error_fg_color))
+                            .truncate(),
+                    )
+                    .on_hover_text(error);
+                    retry
+                })
+                .inner;
+            if retry {
                 return Some(Action::Retry(self.id));
             }
         }
@@ -677,44 +742,44 @@ impl Stream {
                         }
                         _ => {}
                     }
-                    if matches!(
-                        mode,
-                        LayoutMode::Grid | LayoutMode::Focus | LayoutMode::Minimized
-                    ) {
-                        let (shape, label) = if mode == LayoutMode::Minimized {
-                            (Icon::Focus, "Restaurar vídeo")
-                        } else {
-                            (Icon::Minimize, "Minimizar vídeo")
-                        };
-                        if icon(ui, shape, label, false).clicked() {
-                            action = Some(Action::ToggleMinimize(self.id));
+                    if self.peer.is_some() {
+                        if icon(
+                            ui,
+                            if self.muted { Icon::Muted } else { Icon::Audio },
+                            if self.muted { "Ativar som" } else { "Mutar" },
+                            self.muted,
+                        )
+                        .clicked()
+                        {
+                            self.muted = !self.muted;
+                            self.apply_volume();
                         }
+                        let volume = icon(ui, Icon::Volume, "Ajustar volume", false);
+                        popup(ui, &volume, true, |ui| {
+                            ui.set_min_width(205.0);
+                            ui.label("Volume da transmissão");
+                            if ui
+                                .add(egui::Slider::new(&mut self.volume, 0..=150).suffix("%"))
+                                .changed()
+                            {
+                                self.apply_volume();
+                            }
+                        });
                     }
+                    let stats = icon(ui, Icon::Stats, "Estatísticas da transmissão", false);
+                    popup(ui, &stats, true, |ui| self.stats(ui));
                     if icon(
                         ui,
-                        if self.muted { Icon::Muted } else { Icon::Audio },
-                        if self.muted { "Ativar som" } else { "Mutar" },
-                        self.muted,
+                        Icon::Leave,
+                        if self.peer.is_some() {
+                            "Sair da transmissão"
+                        } else {
+                            "Ocultar minha prévia"
+                        },
+                        false,
                     )
                     .clicked()
                     {
-                        self.muted = !self.muted;
-                        self.apply_volume();
-                    }
-                    let volume = icon(ui, Icon::Volume, "Ajustar volume", false);
-                    popup(ui, &volume, true, |ui| {
-                        ui.set_min_width(205.0);
-                        ui.label("Volume da transmissão");
-                        if ui
-                            .add(egui::Slider::new(&mut self.volume, 0..=150).suffix("%"))
-                            .changed()
-                        {
-                            self.apply_volume();
-                        }
-                    });
-                    let stats = icon(ui, Icon::Stats, "Estatísticas da transmissão", false);
-                    popup(ui, &stats, true, |ui| self.stats(ui));
-                    if icon(ui, Icon::Leave, "Sair da transmissão", false).clicked() {
                         action = Some(Action::Leave(self.id));
                     }
                 });
@@ -729,6 +794,9 @@ impl Stream {
     }
 
     fn stats(&self, ui: &mut egui::Ui) {
+        if let State::Local(status) = &self.connection {
+            return broadcast_stats(ui, status);
+        }
         ui.set_min_width(297.0);
         let mut items = vec![self.status().to_owned()];
         if let Some(viewer) = self.viewer() {

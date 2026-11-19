@@ -489,7 +489,7 @@ fn attach(
     Ok(())
 }
 
-fn image(sample: &gst::Sample) -> Result<egui::ColorImage> {
+pub(crate) fn image(sample: &gst::Sample) -> Result<egui::ColorImage> {
     let caps = sample.caps().context("Formato de vídeo indisponível.")?;
     let info = gst_video::VideoInfo::from_caps(caps)?;
     let buffer = sample.buffer().context("Quadro de vídeo vazio.")?;

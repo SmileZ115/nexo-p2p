@@ -1,16 +1,21 @@
 use serde::Serialize;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Test,
     #[cfg(windows)]
     Windows {
         handle: u64,
+        window: bool,
     },
     #[cfg(target_os = "linux")]
     X11 {
         x: u32,
         y: u32,
+    },
+    #[cfg(target_os = "linux")]
+    X11Window {
+        xid: u32,
     },
     #[cfg(target_os = "linux")]
     Wayland,
@@ -21,9 +26,11 @@ impl Target {
         match self {
             Self::Test => "teste",
             #[cfg(windows)]
+            Self::Windows { window: true, .. } => "Windows · Janela",
+            #[cfg(windows)]
             Self::Windows { .. } => "Windows · DXGI",
             #[cfg(target_os = "linux")]
-            Self::X11 { .. } => "Linux · X11",
+            Self::X11 { .. } | Self::X11Window { .. } => "Linux · X11",
             #[cfg(target_os = "linux")]
             Self::Wayland => "Linux · Wayland/PipeWire",
         }
@@ -35,15 +42,34 @@ impl Target {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Display {
     pub id: usize,
     pub width: u32,
     pub height: u32,
     pub primary: bool,
     pub system_picker: bool,
+    pub title: Option<String>,
     #[serde(skip)]
     pub target: Target,
+}
+
+impl Display {
+    pub fn label(&self) -> String {
+        if self.system_picker {
+            return "Tela ou janela escolhida no sistema".into();
+        }
+        if let Some(title) = &self.title {
+            return format!("Janela · {title}");
+        }
+        let primary = if self.primary { " · principal" } else { "" };
+        format!(
+            "Tela {} · {} × {}{primary}",
+            self.id + 1,
+            self.width,
+            self.height
+        )
+    }
 }
 
 pub fn list(test_pattern: bool) -> Vec<Display> {
@@ -54,6 +80,7 @@ pub fn list(test_pattern: bool) -> Vec<Display> {
             height: 1080,
             primary: true,
             system_picker: false,
+            title: None,
             target: Target::Test,
         }];
     }
@@ -77,7 +104,9 @@ fn platform_displays() -> Vec<Display> {
     use windows_sys::Win32::{
         Foundation::{LPARAM, RECT},
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
-        UI::WindowsAndMessaging::MONITORINFOF_PRIMARY,
+        UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowRect, GetWindowTextW, IsWindowVisible, MONITORINFOF_PRIMARY,
+        },
     };
 
     unsafe extern "system" fn add_monitor(
@@ -99,10 +128,43 @@ fn platform_displays() -> Vec<Display> {
                 height: (info.rcMonitor.bottom - info.rcMonitor.top) as u32,
                 primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
                 system_picker: false,
+                title: None,
                 target: Target::Windows {
                     handle: handle as u64,
+                    window: false,
                 },
             });
+        }
+        1
+    }
+
+    unsafe extern "system" fn add_window(
+        handle: windows_sys::Win32::Foundation::HWND,
+        data: LPARAM,
+    ) -> i32 {
+        let mut rect = RECT::default();
+        let mut text = [0_u16; 384];
+        unsafe {
+            if IsWindowVisible(handle) == 0 || GetWindowRect(handle, &mut rect) == 0 {
+                return 1;
+            }
+            let size = GetWindowTextW(handle, text.as_mut_ptr(), text.len() as i32);
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+            if size > 0 && width > 1 && height > 1 {
+                let displays = &mut *(data as *mut Vec<Display>);
+                displays.push(Display {
+                    id: 0,
+                    width: width as u32,
+                    height: height as u32,
+                    primary: false,
+                    system_picker: false,
+                    title: Some(String::from_utf16_lossy(&text[..size as usize])),
+                    target: Target::Windows {
+                        handle: handle as u64,
+                        window: true,
+                    },
+                });
+            }
         }
         1
     }
@@ -113,6 +175,12 @@ fn platform_displays() -> Vec<Display> {
             null_mut(),
             std::ptr::null(),
             Some(add_monitor),
+            &mut displays as *mut Vec<Display> as LPARAM,
+        )
+    };
+    unsafe {
+        EnumWindows(
+            Some(add_window),
             &mut displays as *mut Vec<Display> as LPARAM,
         )
     };
@@ -140,7 +208,13 @@ fn number(mut displays: Vec<Display>) -> Vec<Display> {
 
 #[cfg(target_os = "linux")]
 fn linux_displays() -> Vec<Display> {
-    use x11rb::{connection::Connection, protocol::randr::ConnectionExt};
+    use x11rb::{
+        connection::Connection,
+        protocol::{
+            randr::ConnectionExt,
+            xproto::{self, ConnectionExt as _},
+        },
+    };
 
     let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|name| !name.is_empty())
         || std::env::var("XDG_SESSION_TYPE")
@@ -152,6 +226,7 @@ fn linux_displays() -> Vec<Display> {
             height: 0,
             primary: true,
             system_picker: true,
+            title: None,
             target: Target::Wayland,
         }];
     }
@@ -181,6 +256,7 @@ fn linux_displays() -> Vec<Display> {
                 height,
                 primary: monitor.primary,
                 system_picker: false,
+                title: None,
                 target: Target::X11 { x, y },
             })
         })
@@ -192,8 +268,76 @@ fn linux_displays() -> Vec<Display> {
             height: root_height,
             primary: true,
             system_picker: false,
+            title: None,
             target: Target::X11 { x: 0, y: 0 },
         });
+    }
+    let atom = |name: &[u8]| {
+        connection
+            .intern_atom(true, name)
+            .ok()
+            .and_then(|request| request.reply().ok())
+            .map(|reply| reply.atom)
+    };
+    let windows = atom(b"_NET_CLIENT_LIST")
+        .and_then(|list| {
+            connection
+                .get_property(false, screen.root, list, xproto::AtomEnum::WINDOW, 0, 4_096)
+                .ok()
+        })
+        .and_then(|request| request.reply().ok())
+        .and_then(|reply| reply.value32().map(Iterator::collect::<Vec<u32>>))
+        .filter(|windows| !windows.is_empty())
+        .or_else(|| {
+            connection
+                .query_tree(screen.root)
+                .ok()
+                .and_then(|request| request.reply().ok())
+                .map(|reply| reply.children)
+        })
+        .unwrap_or_default();
+    let title_atom = atom(b"_NET_WM_NAME").filter(|&atom| atom != 0);
+    for xid in windows {
+        let get = |property| {
+            connection
+                .get_property(false, xid, property, xproto::AtomEnum::ANY, 0, 256)
+                .ok()
+                .and_then(|request| request.reply().ok())
+                .map(|reply| String::from_utf8_lossy(&reply.value).trim().to_owned())
+                .filter(|title| !title.is_empty())
+        };
+        let Some(title) = title_atom
+            .and_then(get)
+            .or_else(|| get(xproto::AtomEnum::WM_NAME.into()))
+        else {
+            continue;
+        };
+        let viewable = connection
+            .get_window_attributes(xid)
+            .ok()
+            .and_then(|request| request.reply().ok())
+            .is_some_and(|attributes| attributes.map_state == xproto::MapState::VIEWABLE);
+        if !viewable {
+            continue;
+        }
+        let Some(geometry) = connection
+            .get_geometry(xid)
+            .ok()
+            .and_then(|request| request.reply().ok())
+        else {
+            continue;
+        };
+        if geometry.width > 1 && geometry.height > 1 {
+            displays.push(Display {
+                id: 0,
+                width: geometry.width.into(),
+                height: geometry.height.into(),
+                primary: false,
+                system_picker: false,
+                title: Some(title),
+                target: Target::X11Window { xid },
+            });
+        }
     }
     number(displays)
 }

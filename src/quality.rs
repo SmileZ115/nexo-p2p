@@ -85,6 +85,7 @@ impl Adaptive {
     pub fn adjust(
         &mut self,
         viewers: usize,
+        total_viewers: usize,
         fraction_lost: f64,
         encoder_slow: bool,
     ) -> Option<(u32, &'static str)> {
@@ -94,7 +95,7 @@ impl Adaptive {
         self.last_update = Instant::now();
         let limit = self
             .initial_kbps
-            .min(video_budget(self.upload_kbps, viewers));
+            .min(video_budget(self.upload_kbps, total_viewers));
         let (target, reason) = if self.target_kbps > limit {
             (limit, "orçamento de upload por espectador")
         } else if viewers > 0 && fraction_lost >= 0.035 {

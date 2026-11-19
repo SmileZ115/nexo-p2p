@@ -14,7 +14,7 @@ NSS_MODULES = ("libsoftokn3.so", "libfreeblpriv3.so", "libfreebl3.so", "libnssdb
 PLUGINS = (
     "app", "audioconvert", "audioresample", "audiotestsrc", "coreelements", "dtls",
     "nice", "openh264", "opus", "pipewire", "pulseaudio", "rtp", "rtpmanager", "sctp", "srtp",
-    "videoconvertscale", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx", "webrtc", "ximagesrc",
+    "va", "videoconvertscale", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx", "webrtc", "ximagesrc",
 )
 # Audio/video servers and the display belong to the desktop session. Their
 # client libraries stay with the host to match the system's own configuration.
@@ -24,6 +24,7 @@ HOST_LIBRARIES = {
     "libpipewire-0.3.so.0", "libX11.so.6", "libXext.so.6", "libXdamage.so.1",
     "libXfixes.so.3", "libxcb.so.1", "libXau.so.6", "libXdmcp.so.6",
     "libudev.so.1", "libsystemd.so.0", "libselinux.so.1", "libdbus-1.so.3",
+    "libva.so.2", "libva-drm.so.2", "libdrm.so.2",
 }
 
 

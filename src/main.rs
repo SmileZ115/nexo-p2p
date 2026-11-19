@@ -7,6 +7,8 @@ mod diagnostics;
 mod display;
 mod media;
 mod metrics;
+mod preferences;
+mod preview;
 mod quality;
 mod signal;
 mod viewer;
@@ -32,7 +34,8 @@ use uuid::Uuid;
 
 use capture::Capture;
 use diagnostics::Diagnostics;
-use media::{Broadcast, PRESETS};
+use media::{Broadcast, BroadcastOptions, PRESETS};
+use preferences::Preferences;
 use quality::Quality;
 use signal::{Kind, Signal};
 
@@ -56,9 +59,10 @@ struct Host {
 
 #[derive(Default)]
 struct Session {
-    broadcast: Option<Broadcast>,
+    broadcasts: Vec<Broadcast>,
     error: Option<String>,
     starting: Option<Starting>,
+    next_capture: u64,
 }
 
 struct Starting {
@@ -74,6 +78,14 @@ struct Start {
     upload_kbps: Option<u32>,
     #[serde(default)]
     nick: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    hardware: Option<bool>,
+    #[serde(skip)]
+    target: Option<display::Target>,
+    #[serde(default)]
+    preview: bool,
     #[serde(skip)]
     audio: audio::Source,
 }
@@ -82,11 +94,20 @@ struct Start {
 struct Answer {
     id: Uuid,
     code: String,
+    #[serde(default)]
+    stream: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
 struct Remove {
     id: Uuid,
+    #[serde(default)]
+    stream: Option<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct StreamSelection {
+    stream: Option<Uuid>,
 }
 
 #[derive(Serialize)]
@@ -102,9 +123,10 @@ struct Configuration {
     audio_source: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct Status {
     broadcast: Option<media::BroadcastStatus>,
+    broadcasts: Vec<media::BroadcastStatus>,
     error: Option<String>,
     starting: bool,
 }
@@ -145,8 +167,9 @@ impl Options {
 }
 
 fn main() {
-    let log = Diagnostics::open();
-    if let Err(error) = run(log.clone()) {
+    let preferences = Preferences::load();
+    let log = Diagnostics::open(preferences.log_directory.as_deref());
+    if let Err(error) = run(log.clone(), preferences) {
         log.warn(
             "app",
             "O aplicativo não conseguiu iniciar. Consulte também a mensagem no terminal.",
@@ -177,7 +200,7 @@ fn main() {
     }
 }
 
-fn run(log: Diagnostics) -> Result<()> {
+fn run(log: Diagnostics, preferences: Preferences) -> Result<()> {
     let options = Options::parse()?;
     #[cfg(windows)]
     {
@@ -208,7 +231,7 @@ fn run(log: Diagnostics) -> Result<()> {
     }
     let host = make_host(options, String::new(), log);
     runtime.spawn(monitor(host.clone()));
-    let result = desktop::run(host.clone(), runtime.handle().clone());
+    let result = desktop::run(host.clone(), runtime.handle().clone(), preferences);
     let _ = host.exit.send(true);
     runtime.block_on(stop(State(host.clone()))).ok();
     host.log.info("app", "Sessão encerrada.");
@@ -242,7 +265,7 @@ async fn serve(options: Options, log: Diagnostics) -> Result<()> {
         .route("/api/diagnostics", get(diagnostics_view))
         .route("/api/diagnostics/download", get(diagnostics_download))
         .route("/api/start", post(start))
-        .route("/api/stop", post(stop))
+        .route("/api/stop", post(stop_capture))
         .route("/api/invite", post(invite))
         .route("/api/answer", post(answer))
         .route("/api/remove", post(remove))
@@ -359,14 +382,7 @@ async fn diagnostics_download(State(host): State<Arc<Host>>) -> Response {
 }
 
 async fn status(State(host): State<Arc<Host>>) -> ApiResult<Status> {
-    operation(host, |session, _| {
-        Ok(Status {
-            broadcast: session.broadcast.as_ref().map(Broadcast::status),
-            error: session.error.clone(),
-            starting: session.starting.is_some(),
-        })
-    })
-    .await
+    operation(host, |session, _| Ok(session.status())).await
 }
 
 async fn start(State(host): State<Arc<Host>>, Json(start): Json<Start>) -> ApiResult<()> {
@@ -374,55 +390,81 @@ async fn start(State(host): State<Arc<Host>>, Json(start): Json<Start>) -> ApiRe
         .await
         .context("Falha interna ao iniciar a transmissão.")
         .and_then(|result| result)
-        .map(Json)
+        .map(|_| Json(()))
         .map_err(ApiError)
 }
 
-async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<()> {
-    let (display, quality, id, mut cancel) = with_session(host.clone(), move |session, host| {
-        session.poll();
-        ensure!(!*host.exit.borrow(), "O aplicativo está sendo encerrado.");
-        ensure!(
-            session.broadcast.is_none() && session.starting.is_none(),
-            "Já existe uma transmissão ativa ou em preparação."
-        );
-        let display = display::list(host.options.test_pattern)
-            .into_iter()
-            .find(|display| display.id == start.display)
-            .context("Essa tela não está disponível. Atualize a lista de telas.")?;
-        let quality = Quality::select(&start.preset, start.upload_kbps)?;
-        let id = Uuid::new_v4();
-        let (sender, cancel) = watch::channel(());
-        session.error = None;
-        session.starting = Some(Starting {
-            id,
-            _cancel: sender,
-        });
-        host.log.info(
-            "captura",
-            format_args!(
-                "Preparando {} · qualidade={}",
-                display.target.name(),
-                quality.label()
-            ),
-        );
-        Ok((display, quality, id, cancel))
-    })
-    .await?;
+async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
+    let (display, quality, id, parallel, title, mut cancel) =
+        with_session(host.clone(), move |session, host| {
+            session.poll();
+            ensure!(!*host.exit.borrow(), "O aplicativo está sendo encerrado.");
+            ensure!(
+                session.starting.is_none(),
+                "Aguarde a seleção da captura em andamento."
+            );
+            let display = display::list(host.options.test_pattern)
+                .into_iter()
+                .find(|display| {
+                    start.target.map_or(display.id == start.display, |target| {
+                        display.target == target
+                    })
+                })
+                .context("Essa fonte não está disponível. Atualize a lista.")?;
+            let quality = Quality::select(&start.preset, start.upload_kbps)?;
+            let id = Uuid::new_v4();
+            session.next_capture += 1;
+            let title = signal::stream_title(&start.title)
+                .unwrap_or_else(|| format!("Captura {}", session.next_capture));
+            let (sender, cancel) = watch::channel(());
+            session.error = None;
+            session.starting = Some(Starting {
+                id,
+                _cancel: sender,
+            });
+            host.log.for_stream(id).info(
+                "captura",
+                format_args!(
+                    "Preparando captura · {} · qualidade={}",
+                    display.target.name(),
+                    quality.label()
+                ),
+            );
+            Ok((
+                display,
+                quality,
+                id,
+                session.broadcasts.len() + 1,
+                title,
+                cancel,
+            ))
+        })
+        .await?;
 
+    let log = host.log.for_stream(id);
     let capture = tokio::select! {
-        prepared = tokio::time::timeout(Duration::from_secs(120), Capture::prepare(display, &host.log)) => {
-            prepared.context("O seletor de tela demorou para responder. Tente novamente.").and_then(|result| result)
+        prepared = tokio::time::timeout(Duration::from_secs(120), Capture::prepare(display, &log)) => {
+            prepared.context("O seletor de captura demorou para responder. Tente novamente.").and_then(|result| result)
         }
         _ = cancel.changed() => Err(anyhow::anyhow!("A preparação da captura foi cancelada.")),
     };
     let result = match capture {
         Ok(capture) => {
-            let log = host.log.clone();
+            let log = log.clone();
             let lan = host.options.lan;
             let nick = signal::nickname(&start.nick).unwrap_or_else(|| "Janjinha".into());
+            let options = BroadcastOptions {
+                id,
+                title,
+                nick,
+                quality,
+                lan,
+                hardware: start.hardware.unwrap_or(true),
+                preview: start.preview,
+                parallel,
+            };
             tokio::task::spawn_blocking(move || {
-                Broadcast::start(capture, start.audio, quality, nick, lan, log)
+                Broadcast::start(capture, start.audio, options, log)
             })
             .await
             .context("Falha interna ao abrir a captura.")
@@ -430,28 +472,30 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<()> {
         }
         Err(error) => Err(error),
     };
-    with_session(host, move |session, host| {
+    with_session(host, move |session, _| {
         if session.starting.as_ref().map(|starting| starting.id) != Some(id) {
             bail!("A preparação da captura foi cancelada.");
         }
         session.starting = None;
         match result {
-            Ok(broadcast) => session.broadcast = Some(broadcast),
+            Ok(broadcast) => session.broadcasts.push(broadcast),
             Err(error) => {
-                host.log.warn("captura", error.to_string());
+                log.warn("captura", format_args!("{error:#}"));
                 session.error = Some(error.to_string());
                 return Err(error);
             }
         }
-        Ok(())
+        Ok(id)
     })
     .await
 }
 
 async fn stop(State(host): State<Arc<Host>>) -> ApiResult<()> {
     operation(host, |session, host| {
-        if session.starting.take().is_some() {
-            host.log.info("captura", "Preparação cancelada.");
+        if let Some(starting) = session.starting.take() {
+            host.log
+                .for_stream(starting.id)
+                .info("captura", "Preparação cancelada.");
         }
         *session = Session::default();
         Ok(())
@@ -459,9 +503,47 @@ async fn stop(State(host): State<Arc<Host>>) -> ApiResult<()> {
     .await
 }
 
-async fn invite(State(host): State<Arc<Host>>) -> ApiResult<Invitation> {
-    operation(host, |session, host| {
-        let (id, code) = session.active()?.invite().inspect_err(|_| {
+async fn stop_capture(
+    State(host): State<Arc<Host>>,
+    selection: Option<Json<StreamSelection>>,
+) -> ApiResult<()> {
+    if let Some(id) = selection.and_then(|selection| selection.stream) {
+        stop_stream(host, id).await.map(Json).map_err(ApiError)
+    } else {
+        stop(State(host)).await
+    }
+}
+
+async fn cancel_capture(host: Arc<Host>) -> Result<()> {
+    with_session(host, |session, host| {
+        if let Some(starting) = session.starting.take() {
+            host.log
+                .for_stream(starting.id)
+                .info("captura", "Preparação cancelada.");
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn stop_stream(host: Arc<Host>, id: Uuid) -> Result<()> {
+    with_session(host, move |session, _| {
+        session.broadcasts.retain(|broadcast| broadcast.id() != id);
+        Ok(())
+    })
+    .await
+}
+
+async fn invite(
+    State(host): State<Arc<Host>>,
+    selection: Option<Json<StreamSelection>>,
+) -> ApiResult<Invitation> {
+    invite_stream(host, selection.and_then(|value| value.stream)).await
+}
+
+async fn invite_stream(host: Arc<Host>, stream: Option<Uuid>) -> ApiResult<Invitation> {
+    operation(host, move |session, host| {
+        let (id, code) = session.active(stream)?.invite().inspect_err(|_| {
             host.log.warn(
                 "webrtc",
                 "Falha ao gerar um convite. Verifique o estado da captura e a rede.",
@@ -485,17 +567,20 @@ async fn answer(State(host): State<Arc<Host>>, Json(answer): Json<Answer>) -> Ap
             host.log
                 .warn("webrtc", "Código de resposta inválido ou de outro convite.");
         })?;
-        session.active()?.answer(signal).inspect_err(|_| {
-            host.log
-                .warn("webrtc", "Não foi possível aplicar a resposta ao convite.");
-        })
+        session
+            .active(answer.stream)?
+            .answer(signal)
+            .inspect_err(|_| {
+                host.log
+                    .warn("webrtc", "Não foi possível aplicar a resposta ao convite.");
+            })
     })
     .await
 }
 
 async fn remove(State(host): State<Arc<Host>>, Json(remove): Json<Remove>) -> ApiResult<()> {
     operation(host, move |session, _| {
-        session.active()?.remove(remove.id);
+        session.active(remove.stream)?.remove(remove.id);
         Ok(())
     })
     .await
@@ -551,21 +636,35 @@ async fn monitor(host: Arc<Host>) {
 }
 
 impl Session {
-    fn poll(&mut self) {
-        if let Some(broadcast) = &mut self.broadcast {
-            if let Some(error) = broadcast.media_error() {
-                self.broadcast = None;
-                self.error = Some(error);
-            } else {
-                broadcast.monitor();
-            }
+    fn status(&self) -> Status {
+        let broadcasts: Vec<_> = self.broadcasts.iter().map(Broadcast::status).collect();
+        Status {
+            broadcast: broadcasts.first().cloned(),
+            broadcasts,
+            error: self.error.clone(),
+            starting: self.starting.is_some(),
         }
     }
 
-    fn active(&mut self) -> Result<&mut Broadcast> {
+    fn poll(&mut self) {
+        let viewers = self.broadcasts.iter().map(Broadcast::viewer_count).sum();
+        self.broadcasts.retain_mut(|broadcast| {
+            if let Some(error) = broadcast.media_error() {
+                broadcast.log_failure(&error);
+                self.error = Some(error);
+                false
+            } else {
+                broadcast.monitor(viewers);
+                true
+            }
+        });
+    }
+
+    fn active(&mut self, stream: Option<Uuid>) -> Result<&mut Broadcast> {
         self.poll();
-        self.broadcast
-            .as_mut()
+        self.broadcasts
+            .iter_mut()
+            .find(|broadcast| stream.is_none_or(|id| broadcast.id() == id))
             .context("Inicie a transmissão primeiro.")
     }
 }

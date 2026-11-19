@@ -1,9 +1,9 @@
-mod diagnostics_panel;
 mod style;
 mod watch;
 
 use std::{
     future::Future,
+    path::PathBuf,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -15,26 +15,21 @@ use tokio::runtime::Handle;
 use uuid::Uuid;
 
 use crate::{
-    Answer, Host, Remove, Start, Status, answer, audio, display, invite,
+    Answer, Host, Remove, Start, Status, answer, audio, cancel_capture, display, invite_stream,
     media::{self, PRESETS},
-    quality, remove, signal, start_broadcast, stop,
+    preferences::{AudioMode, Preferences},
+    quality, remove, signal, start_broadcast, stop_stream,
 };
 
 use style::{
     ACCENT, BACKGROUND, BORDER, Icon, MANTLE, SURFACE, bandwidth, icon, popup, stats_header,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Broadcast,
-    Watch,
-    Diagnostics,
-}
-
 enum Event {
     Displays(Vec<display::Display>),
     Sources(Result<Vec<audio::App>>),
-    Broadcast(Result<Option<Uuid>>),
+    Capture(Result<Uuid>),
+    Broadcast(Result<Option<(Uuid, Uuid)>>),
     Upload(Result<u32>),
 }
 
@@ -43,7 +38,13 @@ struct Desktop {
     runtime: Handle,
     tx: mpsc::Sender<Event>,
     rx: mpsc::Receiver<Event>,
-    tab: Tab,
+    transmit_open: bool,
+    settings: Option<Settings>,
+    preferences: Preferences,
+    managed_stream: Option<Uuid>,
+    title: String,
+    preview: bool,
+    capture_busy: bool,
     screens: Vec<display::Display>,
     screen: usize,
     preset: usize,
@@ -64,11 +65,18 @@ struct Desktop {
     selected_peer: Option<Uuid>,
     reply: String,
     watch: watch::WatchGrid,
-    diagnostics: diagnostics_panel::Panel,
+    seen_failure: Option<String>,
+    show_failure: bool,
     last_poll: Instant,
 }
 
-pub fn run(host: Arc<Host>, runtime: Handle) -> Result<()> {
+struct Settings {
+    preferences: Preferences,
+    log_input: String,
+    error: Option<String>,
+}
+
+pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("io.github.SmileZ115.Janjinha")
         .with_inner_size([1190.0, 750.0])
@@ -95,7 +103,12 @@ pub fn run(host: Arc<Host>, runtime: Handle) -> Result<()> {
                 runtime,
                 tx,
                 rx,
-                tab: Tab::Broadcast,
+                transmit_open: false,
+                settings: None,
+                managed_stream: None,
+                title: String::new(),
+                preview: false,
+                capture_busy: false,
                 screens: Vec::new(),
                 screen: 0,
                 preset: 1,
@@ -105,22 +118,20 @@ pub fn run(host: Arc<Host>, runtime: Handle) -> Result<()> {
                 upload_error: None,
                 nick: String::new(),
                 nick_input: String::new(),
-                per_app: false,
+                per_app: preferences.audio_mode == AudioMode::Application,
+                preferences,
                 sources: Vec::new(),
                 source: None,
                 loading_sources: false,
                 source_error: None,
-                status: Status {
-                    broadcast: None,
-                    error: None,
-                    starting: false,
-                },
+                status: Status::default(),
                 host_busy: false,
                 host_error: None,
                 selected_peer: None,
                 reply: String::new(),
                 watch,
-                diagnostics: Default::default(),
+                seen_failure: None,
+                show_failure: false,
                 last_poll: Instant::now(),
             };
             app.refresh_displays(&cc.egui_ctx);
@@ -168,7 +179,7 @@ impl Desktop {
     fn host_action(
         &mut self,
         ctx: &egui::Context,
-        task: impl Future<Output = Result<Option<Uuid>>> + Send + 'static,
+        task: impl Future<Output = Result<Option<(Uuid, Uuid)>>> + Send + 'static,
     ) {
         self.host_busy = true;
         self.host_error = None;
@@ -205,72 +216,134 @@ impl Desktop {
                         Err(error) => self.upload_error = Some(format!("{error:#}")),
                     }
                 }
+                Event::Capture(result) => {
+                    self.capture_busy = false;
+                    match result {
+                        Ok(id) => {
+                            self.managed_stream = Some(id);
+                            self.selected_peer = None;
+                            self.reply.clear();
+                            self.title.clear();
+                        }
+                        Err(error) => self.host_error = Some(format!("{error:#}")),
+                    }
+                    self.last_poll = Instant::now() - Duration::from_secs(1);
+                }
                 Event::Broadcast(result) => {
                     self.host_busy = false;
                     match result {
-                        Ok(Some(id)) => {
+                        Ok(Some((stream, id))) if self.managed_stream == Some(stream) => {
                             self.selected_peer = Some(id);
                             self.reply.clear();
                         }
+                        Ok(Some(_)) => {}
                         Ok(None) => {}
                         Err(error) => self.host_error = Some(format!("{error:#}")),
                     }
+                    self.last_poll = Instant::now() - Duration::from_secs(1);
                 }
             }
         }
     }
 
-    fn broadcast(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Transmitir");
-        ui.add_space(12.0);
-        let host = self.host.clone();
-        if self.status.broadcast.is_some() {
-            card().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                self.active_broadcast(ui);
+    fn transmit_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.transmit_open;
+        egui::Window::new("Transmitir")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(535.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(535.0_f32.min((ctx.screen_rect().width() - 36.0).max(260.0)));
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.screen_rect().height() - 104.0).max(220.0))
+                    .show(ui, |ui| self.transmit_content(ui));
             });
-        } else if self.status.starting || self.host_busy {
+        self.transmit_open = open;
+    }
+
+    fn transmit_content(&mut self, ui: &mut egui::Ui) {
+        let was_selected = self.managed_stream;
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.managed_stream, None, "+ Nova captura");
+            for broadcast in &self.status.broadcasts {
+                ui.selectable_value(
+                    &mut self.managed_stream,
+                    Some(broadcast.id),
+                    &broadcast.title,
+                )
+                .on_hover_text(format!("{} · {}", broadcast.source, broadcast.title));
+            }
+        });
+        if self.managed_stream != was_selected {
+            self.selected_peer = None;
+            self.reply.clear();
+            self.host_error = None;
+        }
+        ui.separator();
+        if let Some(status) = self
+            .status
+            .broadcasts
+            .iter()
+            .find(|item| Some(item.id) == self.managed_stream)
+            .cloned()
+        {
+            ui.push_id(status.id, |ui| self.active_broadcast(ui, &status));
+        } else if self.capture_busy || self.status.starting {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label("Preparando a captura…");
                 if self.status.starting && ui.button("Cancelar").clicked() {
-                    self.runtime.spawn(stop(State(host)));
+                    self.runtime.spawn(cancel_capture(self.host.clone()));
                 }
             });
         } else {
-            card().show(ui, |ui| {
-                ui.set_min_width(ui.available_width().min(640.0));
-                self.capture_settings(ui);
-            });
+            self.capture_settings(ui);
         }
-        if let Some(error) = self.status.error.as_ref().or(self.host_error.as_ref()) {
-            ui.add_space(10.0);
+        if let Some(error) = &self.host_error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
     }
 
     fn capture_settings(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        ui.label(RichText::new("Tela").strong());
+        ui.label(RichText::new("Fonte de vídeo").strong());
         ui.horizontal_wrapped(|ui| {
             let label = self
                 .screens
                 .iter()
                 .find(|screen| screen.id == self.screen)
-                .map_or_else(|| "Nenhuma tela disponível".to_owned(), display_label);
+                .map_or_else(
+                    || "Nenhuma fonte disponível".to_owned(),
+                    display::Display::label,
+                );
             egui::ComboBox::from_id_salt("screen")
                 .width(290.0)
                 .selected_text(label)
                 .show_ui(ui, |ui| {
                     for screen in &self.screens {
-                        ui.selectable_value(&mut self.screen, screen.id, display_label(screen));
+                        ui.selectable_value(&mut self.screen, screen.id, screen.label());
                     }
                 });
-            if ui.button("Atualizar telas").clicked() {
+            if ui.button("Atualizar fontes").clicked() {
                 self.refresh_displays(&ctx);
             }
         });
-        ui.add_space(12.0);
+        if self
+            .screens
+            .iter()
+            .any(|screen| screen.id == self.screen && screen.system_picker)
+        {
+            ui.weak("Escolha uma tela ou janela no seletor do Wayland.");
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut self.title)
+                .hint_text("Nome da transmissão (opcional)")
+                .char_limit(48)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(10.0);
         ui.label(RichText::new("Qualidade").strong());
         ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(self.automatic, "Automático").clicked() {
@@ -398,7 +471,10 @@ impl Desktop {
         } else {
             Some(audio::Source::System)
         };
-        ui.add_space(18.0);
+        ui.add_space(8.0);
+        ui.checkbox(&mut self.preview, "Mostrar minha transmissão na grade")
+            .on_hover_text("A prévia local é silenciosa.");
+        ui.add_space(10.0);
         let can_start = audio.is_some() && !self.screens.is_empty();
         if ui
             .add_enabled(can_start, primary_button("Iniciar transmissão"))
@@ -416,23 +492,34 @@ impl Desktop {
                     upload_kbps: (self.automatic && self.upload_mbps > 0.0)
                         .then(|| (self.upload_mbps * 1000.0).round() as u32),
                     nick: self.nick.clone(),
+                    title: self.title.clone(),
+                    hardware: Some(self.preferences.hardware),
+                    target: self
+                        .screens
+                        .iter()
+                        .find(|screen| screen.id == self.screen)
+                        .map(|screen| screen.target),
+                    preview: self.preview,
                     audio,
                 };
                 let host = self.host.clone();
-                self.host_action(&ctx, async move {
-                    start_broadcast(host, start).await.map(|_| None)
+                self.capture_busy = true;
+                self.host_error = None;
+                self.submit(&ctx, async move {
+                    Event::Capture(start_broadcast(host, start).await)
                 });
             }
         }
     }
 
-    fn active_broadcast(&mut self, ui: &mut egui::Ui) {
-        let Some(status) = self.status.broadcast.as_ref() else {
-            return;
-        };
+    fn active_broadcast(&mut self, ui: &mut egui::Ui, status: &media::BroadcastStatus) {
+        let stream = status.id;
+        let mut preview = status.preview.enabled();
         ui.horizontal(|ui| {
-            ui.colored_label(ACCENT, format!("{} · Transmitindo", status.nick));
-            broadcast_stats(ui, status);
+            ui.label(RichText::new(&status.title).strong());
+            ui.colored_label(ACCENT, "Transmitindo");
+            let stats = icon(ui, Icon::Stats, "Estatísticas da transmissão", false);
+            popup(ui, &stats, false, |ui| broadcast_stats(ui, status));
         });
         ui.label(format!(
             "{} × {} · {} fps · {} · áudio da fonte {}",
@@ -451,7 +538,14 @@ impl Desktop {
                 sample.encoded_fps, sample.video_kbps
             ));
         }
-        ui.add_space(10.0);
+        if ui
+            .checkbox(&mut preview, "Mostrar minha transmissão na grade")
+            .changed()
+        {
+            status.preview.set_enabled(preview);
+            self.watch.sync_local(ui.ctx(), &self.status.broadcasts);
+        }
+        ui.add_space(8.0);
         let mut action = None;
         ui.horizontal(|ui| {
             if ui
@@ -523,7 +617,7 @@ impl Desktop {
                 )
                 .clicked()
             {
-                action = Some(HostAction::Answer(id, std::mem::take(&mut self.reply)));
+                action = Some(HostAction::Answer(id, self.reply.clone()));
             }
         }
         if let Some(action) = action {
@@ -531,15 +625,32 @@ impl Desktop {
             self.host_action(ui.ctx(), async move {
                 match action {
                     HostAction::Invite => {
-                        return invite(State(host))
+                        return invite_stream(host, Some(stream))
                             .await
-                            .map(|value| Some(value.0.id))
+                            .map(|value| Some((stream, value.0.id)))
                             .map_err(|error| error.0);
                     }
-                    HostAction::Stop => stop(State(host)).await,
-                    HostAction::Remove(id) => remove(State(host), Json(Remove { id })).await,
+                    HostAction::Stop => return stop_stream(host, stream).await.map(|_| None),
+                    HostAction::Remove(id) => {
+                        remove(
+                            State(host),
+                            Json(Remove {
+                                id,
+                                stream: Some(stream),
+                            }),
+                        )
+                        .await
+                    }
                     HostAction::Answer(id, code) => {
-                        answer(State(host), Json(Answer { id, code })).await
+                        answer(
+                            State(host),
+                            Json(Answer {
+                                id,
+                                code,
+                                stream: Some(stream),
+                            }),
+                        )
+                        .await
                     }
                 }
                 .map(|_| None)
@@ -549,16 +660,25 @@ impl Desktop {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
-        if self.last_poll.elapsed() < Duration::from_millis(300) {
+        if self.last_poll.elapsed() < Duration::from_millis(275) {
             return;
         }
         self.last_poll = Instant::now();
         if let Ok(session) = self.host.session.try_lock() {
-            self.status = Status {
-                broadcast: session.broadcast.as_ref().map(media::Broadcast::status),
-                error: session.error.clone(),
-                starting: session.starting.is_some(),
-            };
+            self.status = session.status();
+        }
+        self.watch.sync_local(ctx, &self.status.broadcasts);
+        if self
+            .managed_stream
+            .is_some_and(|id| !self.status.broadcasts.iter().any(|item| item.id == id))
+        {
+            self.managed_stream = None;
+            self.selected_peer = None;
+            self.reply.clear();
+        }
+        if self.status.error != self.seen_failure {
+            self.seen_failure = self.status.error.clone();
+            self.show_failure = self.seen_failure.is_some();
         }
         self.watch.poll(ctx);
     }
@@ -599,49 +719,177 @@ impl Desktop {
             });
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context) {
-        egui::SidePanel::left("navigation")
-            .exact_width(168.0)
-            .resizable(false)
+    fn dock(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("dock")
             .frame(
                 egui::Frame::new()
                     .fill(MANTLE)
-                    .inner_margin(16)
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER)),
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
             )
             .show(ctx, |ui| {
-                ui.label(RichText::new("Janjinha").size(25.0).strong().color(ACCENT));
-                ui.add_space(16.0);
-                for (tab, label) in [
-                    (Tab::Broadcast, "Transmitir"),
-                    (Tab::Watch, "Assistir"),
-                    (Tab::Diagnostics, "Diagnóstico"),
-                ] {
-                    let text = if tab == Tab::Watch && !self.watch.streams().is_empty() {
-                        format!("{label}   {}", self.watch.streams().len())
-                    } else {
-                        label.into()
+                ui.horizontal(|ui| {
+                    let side = (ui.available_width() - 112.0) / 2.0;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(side, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_width(side);
+                            ui.add(egui::Label::new(RichText::new(&self.nick).strong()).truncate());
+                        },
+                    );
+                    let transmit_hint = match self.status.broadcasts.len() {
+                        0 => "Transmitir".to_owned(),
+                        1 => "Transmitir · 1 ativa".to_owned(),
+                        count => format!("Transmitir · {count} ativas"),
                     };
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 34.0],
-                            egui::Button::new(text).selected(self.tab == tab),
-                        )
-                        .clicked()
+                    if icon(
+                        ui,
+                        Icon::Broadcast,
+                        &transmit_hint,
+                        self.transmit_open || !self.status.broadcasts.is_empty(),
+                    )
+                    .clicked()
                     {
-                        self.tab = tab;
+                        self.transmit_open = !self.transmit_open;
+                        self.settings = None;
+                        self.watch.close_join();
+                        if self.transmit_open {
+                            self.managed_stream = None;
+                            self.refresh_displays(ctx);
+                            if self.per_app && self.sources.is_empty() && !self.loading_sources {
+                                self.refresh_sources(ctx);
+                            }
+                        }
                     }
-                }
-                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    ui.weak(format!("Janjinha {}", env!("CARGO_PKG_VERSION")));
-                    ui.label(RichText::new(&self.nick).strong());
-                    ui.label(if self.host.options.lan {
-                        "Rede local"
-                    } else {
-                        "Conexão P2P"
+                    if icon(
+                        ui,
+                        Icon::Join,
+                        "Assistir a uma transmissão",
+                        self.watch.join_open(),
+                    )
+                    .clicked()
+                    {
+                        self.transmit_open = false;
+                        self.settings = None;
+                        self.watch.toggle_join();
+                    }
+                    if icon(ui, Icon::Settings, "Configurações", self.settings.is_some()).clicked()
+                    {
+                        self.transmit_open = false;
+                        self.watch.close_join();
+                        self.settings = self.settings.is_none().then(|| Settings {
+                            preferences: self.preferences.clone(),
+                            log_input: self
+                                .preferences
+                                .log_directory
+                                .as_ref()
+                                .map_or_else(String::new, |path| {
+                                    path.to_string_lossy().into_owned()
+                                }),
+                            error: None,
+                        });
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(directory) = self.host.log.directory() {
+                            let path = directory.to_string_lossy();
+                            if icon(
+                                ui,
+                                Icon::Folder,
+                                &format!("Copiar pasta de logs\n{path}"),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                ctx.copy_text(path.into_owned());
+                            }
+                        }
+                        ui.weak(if self.host.options.lan {
+                            "Rede local"
+                        } else {
+                            "P2P"
+                        });
                     });
                 });
             });
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let Some(settings) = &mut self.settings else {
+            return;
+        };
+        let mut open = true;
+        let mut saved = false;
+        egui::Window::new("Configurações")
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(485.0)
+            .show(ctx, |ui| {
+                ui.set_width(485.0_f32.min((ctx.screen_rect().width() - 36.0).max(250.0)));
+                ui.checkbox(&mut settings.preferences.hardware, "Aceleração de hardware na transmissão");
+                ui.weak(if cfg!(target_os = "linux") {
+                    "Usa codificação H.264 por VA-API quando disponível."
+                } else {
+                    "Usa codificação H.264 por Media Foundation quando disponível."
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Áudio padrão para novas capturas").strong());
+                ui.horizontal_wrapped(|ui| {
+                    ui.radio_value(&mut settings.preferences.audio_mode, AudioMode::System, "Sistema inteiro");
+                    ui.radio_value(&mut settings.preferences.audio_mode, AudioMode::Application, "Um aplicativo");
+                });
+                ui.add(egui::Slider::new(&mut settings.preferences.volume, 0..=150).suffix("%").text("Volume ao entrar"));
+                ui.separator();
+                ui.label(RichText::new("Pasta de logs").strong());
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(path) = self.host.log.directory() {
+                        let path = path.to_string_lossy();
+                        ui.label(path.as_ref());
+                        if ui.small_button("Copiar caminho").clicked() { ctx.copy_text(path.into_owned()); }
+                    } else {
+                        ui.colored_label(ui.visuals().error_fg_color, "Gravação em arquivo indisponível.");
+                    }
+                });
+                ui.add(egui::TextEdit::singleline(&mut settings.log_input)
+                    .hint_text("Usar pasta padrão")
+                    .desired_width(f32::INFINITY));
+                ui.horizontal(|ui| {
+                    if ui.button("Usar pasta padrão").clicked() { settings.log_input.clear(); }
+                    if ui.add(primary_button("Salvar")).clicked() {
+                        settings.preferences.log_directory = (!settings.log_input.trim().is_empty())
+                            .then(|| PathBuf::from(settings.log_input.trim()));
+                        let change = if self.preferences.log_directory != settings.preferences.log_directory
+                            || self.host.log.directory().is_none()
+                        {
+                            self.host.log.change_directory(settings.preferences.log_directory.as_deref())
+                        } else { Ok(()) };
+                        match change {
+                            Ok(()) => {
+                                self.preferences = settings.preferences.clone();
+                                self.per_app = self.preferences.audio_mode == AudioMode::Application;
+                                match self.preferences.save() {
+                                    Ok(()) => saved = true,
+                                    Err(error) => {
+                                        let message = format!("Configurações aplicadas à sessão. Falha ao salvar no disco · {error}");
+                                        self.host.log.warn("configurações", &message);
+                                        settings.error = Some(message);
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                let message = format!("Falha ao abrir a pasta de logs · {error}");
+                                self.host.log.warn("configurações", &message);
+                                settings.error = Some(message);
+                            }
+                        }
+                    }
+                });
+                if let Some(error) = &settings.error { ui.colored_label(ui.visuals().error_fg_color, error); }
+            });
+        if saved || !open {
+            self.settings = None;
+        }
     }
 }
 
@@ -654,24 +902,31 @@ impl eframe::App for Desktop {
         }
         self.poll(ctx);
         if !self.watch.fullscreen() {
-            self.sidebar(ctx);
+            self.dock(ctx);
+            if let Some(error) = self.seen_failure.as_ref().filter(|_| self.show_failure) {
+                egui::TopBottomPanel::bottom("capture-error").show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if icon(ui, Icon::Close, "Dispensar aviso", false).clicked() {
+                            self.show_failure = false;
+                        }
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    });
+                });
+            }
         }
-        self.watch.update(ctx, self.tab == Tab::Watch);
-        let margin = if self.watch.fullscreen() { 0 } else { 22 };
+        self.watch.update(ctx);
+        let margin = if self.watch.fullscreen() { 0 } else { 10 };
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(margin))
-            .show(ctx, |ui| match self.tab {
-                Tab::Broadcast => {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.broadcast(ui));
-                }
-                Tab::Watch => self.watch.show(ui, &self.nick),
-                Tab::Diagnostics => {
-                    self.diagnostics
-                        .show(ui, &self.status, self.watch.streams(), &self.host.log)
-                }
-            });
+            .show(ctx, |ui| self.watch.show(ui));
         self.watch.show_pip(ctx);
-        ctx.request_repaint_after(Duration::from_millis(350));
+        self.watch
+            .join_dialog(ctx, &self.nick, self.preferences.volume);
+        if self.transmit_open {
+            self.transmit_window(ctx);
+        }
+        self.settings_window(ctx);
+        ctx.request_repaint_after(Duration::from_millis(300));
     }
 }
 
@@ -682,69 +937,67 @@ enum HostAction {
     Stop,
 }
 
-fn broadcast_stats(ui: &mut egui::Ui, status: &media::BroadcastStatus) {
-    let anchor = icon(ui, Icon::Stats, "Estatísticas da sua transmissão", false);
-    popup(ui, &anchor, false, |ui| {
-        ui.set_min_width(343.0);
-        let peers: Vec<_> = status
-            .peers
-            .iter()
-            .filter(|peer| peer.state == "connected")
-            .collect();
-        let rate = peers.iter().try_fold(0_u32, |total, peer| {
-            Some(total.saturating_add(peer.network.kbps?))
-        });
-        let capture_fps = status
-            .metrics
-            .map_or_else(|| "—".into(), |sample| sample.capture_fps.to_string());
-        let (width, height) = status.source_size;
-        let lines = [
-            format!("Capturando {width} × {height} · {capture_fps} fps"),
-            format!("Enviando para {} · {}", peers.len(), bandwidth(rate)),
-            format!(
-                "{} · alvo de {} kb/s por espectador",
-                if status.automatic {
-                    "Automático"
-                } else {
-                    status.codec
-                },
-                status.target_kbps
-            ),
-        ];
-        let mut details = Vec::new();
-        for peer in peers {
-            let short = peer.id.simple().to_string();
-            let nick = peer.nick.as_deref().unwrap_or(&short[..8]);
-            let rtt = peer
-                .network
-                .video
-                .rtt_ms
-                .or(peer.network.audio.rtt_ms)
-                .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"));
-            details.push(format!(
-                "{nick} · {} · RTT {rtt}",
-                bandwidth(peer.network.kbps)
-            ));
-        }
-        if details.is_empty() {
-            details.push("Ninguém está assistindo.".into());
-        }
-        let report = format!(
-            "Sua transmissão · {}\n{}\nPor espectador\n{}",
-            status.nick,
-            lines.join("\n"),
-            details.join("\n")
-        );
-        stats_header(ui, "Sua transmissão", &report);
-        for line in lines {
-            ui.label(line);
-        }
-        ui.separator();
-        ui.weak("Por espectador");
-        for line in details {
-            ui.label(line);
-        }
+pub(super) fn broadcast_stats(ui: &mut egui::Ui, status: &media::BroadcastStatus) {
+    ui.set_min_width(343.0);
+    let peers: Vec<_> = status
+        .peers
+        .iter()
+        .filter(|peer| peer.state == "connected")
+        .collect();
+    let rate = peers.iter().try_fold(0_u32, |total, peer| {
+        Some(total.saturating_add(peer.network.kbps?))
     });
+    let capture_fps = status
+        .metrics
+        .map_or_else(|| "—".into(), |sample| sample.capture_fps.to_string());
+    let (width, height) = status.source_size;
+    let lines = [
+        format!("Capturando {width} × {height} · {capture_fps} fps"),
+        format!("Enviando para {} · {}", peers.len(), bandwidth(rate)),
+        format!(
+            "{} · alvo de {} kb/s por espectador",
+            if status.automatic {
+                "Automático"
+            } else {
+                status.codec
+            },
+            status.target_kbps
+        ),
+    ];
+    let mut details = Vec::new();
+    for peer in peers {
+        let short = peer.id.simple().to_string();
+        let nick = peer.nick.as_deref().unwrap_or(&short[..8]);
+        let rtt = peer
+            .network
+            .video
+            .rtt_ms
+            .or(peer.network.audio.rtt_ms)
+            .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"));
+        details.push(format!(
+            "{nick} · {} · RTT {rtt}",
+            bandwidth(peer.network.kbps)
+        ));
+    }
+    if details.is_empty() {
+        details.push("Ninguém está assistindo.".into());
+    }
+    let report = format!(
+        "{} · {}\n{}\nPor espectador\n{}",
+        status.nick,
+        status.title,
+        lines.join("\n"),
+        details.join("\n")
+    );
+    stats_header(ui, &status.title, &report);
+    for line in lines {
+        ui.label(line);
+    }
+    ui.separator();
+    ui.weak("Por espectador");
+    for line in details {
+        ui.label(line);
+    }
 }
 
 fn card() -> egui::Frame {
@@ -774,20 +1027,6 @@ fn primary_button(label: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(label).strong().color(style::CRUST))
         .fill(ACCENT)
         .min_size(Vec2::new(0.0, 30.0))
-}
-
-fn display_label(display: &display::Display) -> String {
-    if display.system_picker {
-        "Escolher pelo seletor do sistema".into()
-    } else {
-        let primary = if display.primary { " · principal" } else { "" };
-        format!(
-            "Tela {} · {} × {}{primary}",
-            display.id + 1,
-            display.width,
-            display.height
-        )
-    }
 }
 
 fn peer_state(state: &str) -> &str {

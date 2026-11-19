@@ -34,13 +34,13 @@ impl Capture {
                 }
             }
             #[cfg(target_os = "linux")]
-            Target::X11 { .. } => {
+            Target::X11 { .. } | Target::X11Window { .. } => {
                 require("ximagesrc")?;
             }
             #[cfg(target_os = "linux")]
             Target::Wayland => {
                 require("pipewiresrc")?;
-                log.info("portal", "Solicitando uma tela pelo seletor do sistema.");
+                log.info("portal", "Solicitando uma fonte pelo seletor do sistema.");
                 let (portal, size) = Portal::open().await?;
                 if let Some((width, height)) = size {
                     capture.display.width = width;
@@ -49,7 +49,7 @@ impl Capture {
                 log.info(
                     "portal",
                     format_args!(
-                        "Tela selecionada · nó PipeWire={} · esperando primeiro quadro",
+                        "Fonte selecionada · nó PipeWire={} · esperando primeiro quadro",
                         portal.node_id,
                     ),
                 );
@@ -69,6 +69,9 @@ impl Capture {
                 x + self.display.width - 1,
                 y + self.display.height - 1,
             )),
+            Target::X11Window { xid } => Ok(format!(
+                "ximagesrc xid={xid} show-pointer=true use-damage=true"
+            )),
             Target::Wayland => {
                 let portal = self
                     .portal
@@ -82,6 +85,22 @@ impl Capture {
             }
             Target::Test => unreachable!("The test pattern does not use a desktop capture source"),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn refresh_remote(&mut self) -> Result<()> {
+        if let Some(portal) = &mut self.portal {
+            portal.fd = portal
+                .session
+                .runtime
+                .block_on(
+                    portal
+                        .proxy
+                        .open_pipe_wire_remote(portal.session.session.as_ref().unwrap()),
+                )
+                .context("Não foi possível reabrir a fonte PipeWire.")?;
+        }
+        Ok(())
     }
 }
 
@@ -113,7 +132,8 @@ impl Drop for PortalSession {
 
 #[cfg(target_os = "linux")]
 struct Portal {
-    _session: PortalSession,
+    session: PortalSession,
+    proxy: ashpd::desktop::screencast::Screencast<'static>,
     fd: OwnedFd,
     node_id: u32,
 }
@@ -148,31 +168,36 @@ impl Portal {
         } else {
             CursorMode::Hidden
         };
-        screencast
-            .select_sources(
-                session,
-                cursor,
-                SourceType::Monitor.into(),
-                false,
-                None,
-                PersistMode::DoNot,
-            )
+        let sources = screencast
+            .available_source_types()
             .await
-            .context("Falha ao configurar a seleção de tela.")?
+            .unwrap_or_else(|_| SourceType::Monitor.into())
+            & (SourceType::Monitor | SourceType::Window);
+        ensure!(
+            !sources.is_empty(),
+            "O portal não oferece captura de telas ou janelas."
+        );
+        let selection_error = |error| match error {
+            ashpd::Error::Response(ResponseError::Cancelled) => {
+                anyhow::anyhow!("Seleção de captura cancelada.")
+            }
+            _ => anyhow::anyhow!("O portal Wayland não conseguiu iniciar a captura · {error}"),
+        };
+        screencast
+            .select_sources(session, cursor, sources, false, None, PersistMode::DoNot)
+            .await
+            .context("Falha ao configurar a seleção da fonte de vídeo.")?
             .response()
-            .context("O portal recusou a seleção de tela.")?;
+            .map_err(selection_error)?;
         let request = screencast
             .start(session, None)
             .await
-            .context("Falha ao abrir o seletor de tela.")?;
-        let selected = request.response().map_err(|error| match error {
-            ashpd::Error::Response(ResponseError::Cancelled) => anyhow::anyhow!("Seleção de tela cancelada."),
-            _ => anyhow::anyhow!("O portal Wayland não conseguiu iniciar a captura. Confira o backend ScreenCast e o PipeWire."),
-        })?;
+            .context("Falha ao abrir o seletor do sistema.")?;
+        let selected = request.response().map_err(selection_error)?;
         let stream = selected
             .streams()
             .first()
-            .context("Nenhuma tela foi selecionada.")?;
+            .context("Nenhuma fonte de vídeo foi selecionada.")?;
         let size = stream
             .size()
             .and_then(|(w, h)| (w > 1 && h > 1).then_some((w as u32, h as u32)));
@@ -180,10 +205,11 @@ impl Portal {
         let fd = screencast
             .open_pipe_wire_remote(session)
             .await
-            .context("O portal não conseguiu abrir o PipeWire para a tela selecionada.")?;
+            .context("O portal não conseguiu abrir o PipeWire para a fonte selecionada.")?;
         Ok((
             Self {
-                _session: guard,
+                session: guard,
+                proxy: screencast,
                 fd,
                 node_id,
             },

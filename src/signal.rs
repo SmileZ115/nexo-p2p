@@ -26,14 +26,24 @@ pub struct Signal {
     pub lan: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nick: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 pub fn nickname(value: &str) -> Option<String> {
+    clean(value, 24)
+}
+
+pub fn stream_title(value: &str) -> Option<String> {
+    clean(value, 48)
+}
+
+fn clean(value: &str, limit: usize) -> Option<String> {
     let clean: String = value
         .trim()
         .chars()
         .filter(|c| !c.is_control())
-        .take(24)
+        .take(limit)
         .collect();
     (!clean.is_empty()).then_some(clean)
 }
@@ -65,6 +75,7 @@ impl Signal {
         ensure!(json.len() <= MAX_DECODED, "Este código é grande demais.");
         let mut signal: Self = serde_json::from_slice(&json).context("Código inválido.")?;
         signal.nick = signal.nick.as_deref().and_then(nickname);
+        signal.title = signal.title.as_deref().and_then(stream_title);
         ensure!(
             signal.kind == kind,
             "{}",

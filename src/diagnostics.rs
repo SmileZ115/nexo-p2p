@@ -14,7 +14,7 @@ const FILE_LIMIT: u64 = 512 * 1024;
 const RECENT_LIMIT: usize = 512;
 
 #[derive(Clone, Default)]
-pub struct Diagnostics(Arc<Mutex<Log>>);
+pub struct Diagnostics(Arc<Mutex<Log>>, Option<Arc<str>>);
 
 #[derive(Default)]
 struct Log {
@@ -35,15 +35,9 @@ pub struct LogView {
 }
 
 impl Diagnostics {
-    pub fn open() -> Self {
+    pub fn open(directory: Option<&Path>) -> Self {
         let log = Self::default();
-        let now = DateTime::<Utc>::from(SystemTime::now());
-        let name = format!(
-            "janjinha-{}-{}.log",
-            now.format("%Y%m%d-%H%M%S-%3f"),
-            std::process::id()
-        );
-        log.0.lock().unwrap().disk = state_dir().and_then(|dir| DiskLog::open(&dir, &name).ok());
+        let result = log.change_directory(directory);
         log.info(
             "app",
             format_args!(
@@ -52,10 +46,53 @@ impl Diagnostics {
                 std::env::consts::OS
             ),
         );
-        if log.0.lock().unwrap().disk.is_none() {
-            log.warn("app", "A gravação em arquivo está indisponível. Copie o log desta sessão pela aba Diagnóstico.");
+        if let Err(error) = result {
+            log.warn(
+                "app",
+                format_args!("Gravação em arquivo indisponível · {error}"),
+            );
         }
         log
+    }
+
+    pub fn directory(&self) -> Option<PathBuf> {
+        self.0
+            .lock()
+            .unwrap()
+            .disk
+            .as_ref()
+            .and_then(|disk| disk.path.parent())
+            .map(Path::to_path_buf)
+    }
+
+    pub fn for_stream(&self, id: uuid::Uuid) -> Self {
+        Self(
+            self.0.clone(),
+            Some(format!("transmissão={}", &id.simple().to_string()[..8]).into()),
+        )
+    }
+
+    pub fn change_directory(&self, directory: Option<&Path>) -> std::io::Result<()> {
+        let path = directory
+            .map(Path::to_path_buf)
+            .or_else(state_dir)
+            .ok_or_else(|| std::io::Error::other("Pasta padrão de logs indisponível."))?;
+        if !path.is_absolute() {
+            return Err(std::io::Error::other("Informe um caminho absoluto."));
+        }
+        if self.directory().as_ref() == Some(&path) {
+            return Ok(());
+        }
+        let now = DateTime::<Utc>::from(SystemTime::now());
+        let name = format!(
+            "janjinha-{}-{}.log",
+            now.format("%Y%m%d-%H%M%S-%3f"),
+            std::process::id()
+        );
+        let disk = DiskLog::open(&path, &name)?;
+        self.0.lock().unwrap().disk = Some(disk);
+        self.info("app", "Registro da sessão em arquivo iniciado.");
+        Ok(())
     }
 
     pub fn info(&self, event: &'static str, detail: impl std::fmt::Display) {
@@ -69,7 +106,10 @@ impl Diagnostics {
     fn write(&self, level: &str, event: &str, detail: impl std::fmt::Display) {
         let time =
             DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true);
-        let entry = format!("{time} {level} [{event}] {detail}");
+        let entry = match &self.1 {
+            Some(scope) => format!("{time} {level} [{event}] {scope} · {detail}"),
+            None => format!("{time} {level} [{event}] {detail}"),
+        };
         let mut log = self.0.lock().unwrap();
         if log.recent.len() >= RECENT_LIMIT {
             log.recent.pop_front();
