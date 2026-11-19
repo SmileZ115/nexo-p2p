@@ -1,0 +1,161 @@
+use std::{
+    collections::VecDeque,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
+
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Serialize;
+
+const FILE_LIMIT: u64 = 512 * 1024;
+const RECENT_LIMIT: usize = 512;
+
+#[derive(Clone, Default)]
+pub struct Diagnostics(Arc<Mutex<Log>>);
+
+#[derive(Default)]
+struct Log {
+    recent: VecDeque<String>,
+    disk: Option<DiskLog>,
+}
+
+struct DiskLog {
+    path: PathBuf,
+    file: File,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+pub struct LogView {
+    pub path: Option<String>,
+    pub recent: Vec<String>,
+}
+
+impl Diagnostics {
+    pub fn open() -> Self {
+        let log = Self::default();
+        let now = DateTime::<Utc>::from(SystemTime::now());
+        let name = format!(
+            "nexo-{}-{}.log",
+            now.format("%Y%m%d-%H%M%S-%3f"),
+            std::process::id()
+        );
+        log.0.lock().unwrap().disk = state_dir().and_then(|dir| DiskLog::open(&dir, &name).ok());
+        log.info(
+            "app",
+            format_args!(
+                "Nexo P2P {} · {}",
+                env!("CARGO_PKG_VERSION"),
+                std::env::consts::OS
+            ),
+        );
+        if log.0.lock().unwrap().disk.is_none() {
+            log.warn("app", "A gravação em arquivo está indisponível. O painel permite baixar o log desta sessão.");
+        }
+        log
+    }
+
+    pub fn info(&self, event: &'static str, detail: impl std::fmt::Display) {
+        self.write("INFO", event, detail);
+    }
+
+    pub fn warn(&self, event: &'static str, detail: impl std::fmt::Display) {
+        self.write("AVISO", event, detail);
+    }
+
+    fn write(&self, level: &str, event: &str, detail: impl std::fmt::Display) {
+        let time =
+            DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let entry = format!("{time} {level} [{event}] {detail}");
+        let mut log = self.0.lock().unwrap();
+        if log.recent.len() >= RECENT_LIMIT {
+            log.recent.pop_front();
+        }
+        if let Some(disk) = &mut log.disk {
+            if disk.write(&entry).is_err() {
+                log.disk = None;
+            }
+        }
+        log.recent.push_back(entry);
+    }
+
+    pub fn view(&self) -> LogView {
+        let log = self.0.lock().unwrap();
+        let recent = log
+            .recent
+            .iter()
+            .skip(log.recent.len().saturating_sub(80))
+            .cloned()
+            .collect();
+        LogView {
+            path: log
+                .disk
+                .as_ref()
+                .map(|disk| disk.path.to_string_lossy().into_owned()),
+            recent,
+        }
+    }
+
+    pub fn export(&self) -> String {
+        let log = self.0.lock().unwrap();
+        if let Some(disk) = &log.disk {
+            if let Ok(current) = fs::read_to_string(&disk.path) {
+                let mut content =
+                    fs::read_to_string(disk.path.with_extension("log.1")).unwrap_or_default();
+                content.push_str(&current);
+                return content;
+            }
+        }
+        log.recent.iter().map(|line| format!("{line}\n")).collect()
+    }
+}
+
+impl DiskLog {
+    fn open(dir: &Path, name: &str) -> std::io::Result<Self> {
+        fs::create_dir_all(dir)?;
+        let path = dir.join(name);
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)?;
+        Ok(Self {
+            path,
+            file,
+            bytes: 0,
+        })
+    }
+
+    fn write(&mut self, entry: &str) -> std::io::Result<()> {
+        if self.bytes + entry.len() as u64 + 1 > FILE_LIMIT {
+            // Copy before truncating so the same open-file behavior works on Windows.
+            fs::copy(&self.path, self.path.with_extension("log.1"))?;
+            self.file = File::create(&self.path)?;
+            self.bytes = 0;
+        }
+        writeln!(self.file, "{entry}")?;
+        self.bytes += entry.len() as u64 + 1;
+        Ok(())
+    }
+}
+
+fn state_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("NEXO_LOG_DIR").filter(|dir| !dir.is_empty()) {
+        return Some(dir.into());
+    }
+    #[cfg(windows)]
+    {
+        return std::env::var_os("LOCALAPPDATA")
+            .map(|dir| PathBuf::from(dir).join("NexoP2P").join("Logs"));
+    }
+    #[cfg(not(windows))]
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
+        })
+        .map(|dir| dir.join("nexo-p2p"))
+}

@@ -1,0 +1,561 @@
+mod capture;
+mod diagnostics;
+mod display;
+mod media;
+mod metrics;
+mod signal;
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use axum::{
+    Json, Router,
+    body::Body,
+    extract::{DefaultBodyLimit, Request, State},
+    http::{Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::{Deserialize, Serialize};
+use tokio::{net::TcpListener, sync::watch};
+use uuid::Uuid;
+
+use capture::Capture;
+use diagnostics::Diagnostics;
+use media::{Broadcast, PRESETS};
+use signal::{Kind, Signal};
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+struct Options {
+    lan: bool,
+    test_pattern: bool,
+    no_browser: bool,
+}
+
+struct Host {
+    options: Options,
+    origin: String,
+    address: String,
+    key: String,
+    session: Mutex<Session>,
+    exit: watch::Sender<bool>,
+    log: Diagnostics,
+}
+
+#[derive(Default)]
+struct Session {
+    broadcast: Option<Broadcast>,
+    error: Option<String>,
+    starting: Option<Starting>,
+}
+
+struct Starting {
+    id: Uuid,
+    _cancel: watch::Sender<()>,
+}
+
+#[derive(Deserialize)]
+struct Start {
+    display: usize,
+    preset: String,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    id: Uuid,
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct Remove {
+    id: Uuid,
+}
+
+#[derive(Serialize)]
+struct Invitation {
+    id: Uuid,
+    code: String,
+}
+
+#[derive(Serialize)]
+struct Configuration {
+    displays: Vec<display::Display>,
+    presets: &'static [media::Preset],
+    audio_source: &'static str,
+}
+
+#[derive(Serialize)]
+struct Status {
+    broadcast: Option<media::BroadcastStatus>,
+    error: Option<String>,
+    starting: bool,
+}
+
+struct ApiError(anyhow::Error);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        #[derive(Serialize)]
+        struct ErrorMessage {
+            error: String,
+        }
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorMessage {
+                error: format!("{:#}", self.0),
+            }),
+        )
+            .into_response()
+    }
+}
+
+impl Options {
+    fn parse() -> Result<Self> {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        for arg in &args {
+            ensure!(
+                matches!(arg.as_str(), "--lan" | "--test-pattern" | "--no-browser"),
+                "Opção desconhecida: {arg}"
+            );
+        }
+        Ok(Self {
+            lan: args.iter().any(|arg| arg == "--lan"),
+            test_pattern: args.iter().any(|arg| arg == "--test-pattern"),
+            no_browser: args.iter().any(|arg| arg == "--no-browser"),
+        })
+    }
+}
+
+fn main() {
+    let log = Diagnostics::open();
+    if let Err(error) = run(log.clone()) {
+        log.warn(
+            "app",
+            "O aplicativo não conseguiu iniciar. Consulte também a mensagem no terminal.",
+        );
+        if let Some(path) = log.view().path {
+            eprintln!("Log: {path}");
+        }
+        eprintln!("Nexo P2P: {error:#}");
+        #[cfg(windows)]
+        {
+            eprintln!("Pressione Enter para fechar.");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run(log: Diagnostics) -> Result<()> {
+    let options = Options::parse()?;
+    #[cfg(windows)]
+    {
+        display::enable_dpi_awareness();
+        media::configure_portable_runtime()?;
+    }
+    gst::init().context("Falha ao iniciar o GStreamer")?;
+    let (major, minor, micro, _) = gst::version();
+    log.info(
+        "ambiente",
+        format_args!(
+            "GStreamer {major}.{minor}.{micro} · rede={} · mídia={}",
+            if options.lan { "LAN" } else { "P2P com STUN" },
+            if options.test_pattern {
+                "sintética"
+            } else {
+                "desktop"
+            },
+        ),
+    );
+    media::check_runtime(options.test_pattern)?;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(serve(options, log))
+}
+
+async fn serve(options: Options, log: Diagnostics) -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?.to_string();
+    let origin = format!("http://{address}");
+    let (exit, mut done) = watch::channel(false);
+    let host = Arc::new(Host {
+        options,
+        origin,
+        address,
+        key: Uuid::new_v4().simple().to_string(),
+        session: Mutex::default(),
+        exit,
+        log,
+    });
+    tokio::spawn(monitor(host.clone()));
+    let router = Router::new()
+        .route("/", get(index))
+        .route("/style.css", get(style))
+        .route("/app.js", get(script))
+        .route("/assistir", get(viewer))
+        .route("/api/config", get(config))
+        .route("/api/status", get(status))
+        .route("/api/diagnostics", get(diagnostics_view))
+        .route("/api/diagnostics/download", get(diagnostics_download))
+        .route("/api/start", post(start))
+        .route("/api/stop", post(stop))
+        .route("/api/invite", post(invite))
+        .route("/api/answer", post(answer))
+        .route("/api/remove", post(remove))
+        .route("/api/exit", post(exit_app))
+        .layer(DefaultBodyLimit::max(100_000))
+        .layer(middleware::from_fn_with_state(host.clone(), check_request))
+        .with_state(host.clone());
+    println!("Nexo P2P — {}", host.origin);
+    if let Some(path) = host.log.view().path {
+        println!("Log: {path}");
+    }
+    println!("Use Sair no painel ou feche esta janela para encerrar a transmissão.");
+    if !host.options.no_browser {
+        if let Err(error) = open_panel(&host.origin) {
+            host.log.warn(
+                "app",
+                "Não foi possível abrir o navegador. Abra o endereço mostrado no terminal.",
+            );
+            eprintln!("Navegador: {error}");
+        }
+    }
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = done.wait_for(|exit| *exit) => {},
+                _ = tokio::signal::ctrl_c() => {},
+            }
+            let _ = host.exit.send(true);
+            let _ = stop(State(host.clone())).await;
+            host.log.info("app", "Sessão encerrada.");
+        })
+        .await?;
+    Ok(())
+}
+
+fn open_panel(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("NEXO_APPIMAGE").is_some() {
+        let mut command = std::process::Command::new("xdg-open");
+        command
+            .arg(url)
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("GST_PLUGIN_PATH_1_0")
+            .env_remove("GST_PLUGIN_SYSTEM_PATH_1_0")
+            .env_remove("GST_PLUGIN_SCANNER_1_0");
+        if let Some(path) = std::env::var_os("NEXO_HOST_LIBRARY_PATH") {
+            command.env("LD_LIBRARY_PATH", path);
+        }
+        return command.spawn().map(|_| ());
+    }
+    open::that_detached(url)
+}
+
+async fn check_request(State(host): State<Arc<Host>>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let get = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    if get("host") != Some(&host.address)
+        || (request.method() == Method::POST
+            && (get("origin") != Some(&host.origin) || get("x-nexo-key") != Some(&host.key)))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let standalone_viewer = request.uri().path() == "/assistir";
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
+    headers.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    if !standalone_viewer {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                .parse()
+                .unwrap(),
+        );
+    }
+    response
+}
+
+async fn index(State(host): State<Arc<Host>>) -> Html<String> {
+    Html(include_str!("../ui/index.html").replace("__NEXO_KEY__", &host.key))
+}
+
+async fn style() -> Response {
+    asset("text/css; charset=utf-8", include_str!("../ui/style.css"))
+}
+
+async fn script() -> Response {
+    asset(
+        "application/javascript; charset=utf-8",
+        include_str!("../ui/app.js"),
+    )
+}
+
+fn asset(content_type: &'static str, content: &'static str) -> Response {
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .body(Body::from(content))
+        .unwrap()
+}
+
+async fn viewer() -> Html<&'static str> {
+    Html(include_str!("../ui/assistir.html"))
+}
+
+async fn config(State(host): State<Arc<Host>>) -> Json<Configuration> {
+    let demo = host.options.test_pattern;
+    let displays = tokio::task::spawn_blocking(move || display::list(demo))
+        .await
+        .unwrap_or_default();
+    Json(Configuration {
+        displays,
+        presets: PRESETS,
+        audio_source: if demo {
+            "Tom estéreo de teste"
+        } else if cfg!(windows) {
+            "Áudio da saída padrão do Windows"
+        } else {
+            "Áudio da saída padrão (PulseAudio ou PipeWire)"
+        },
+    })
+}
+
+async fn diagnostics_view(State(host): State<Arc<Host>>) -> Json<diagnostics::LogView> {
+    Json(host.log.view())
+}
+
+async fn diagnostics_download(State(host): State<Arc<Host>>) -> Response {
+    (
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=nexo-transmissor.log",
+            ),
+        ],
+        host.log.export(),
+    )
+        .into_response()
+}
+
+async fn status(State(host): State<Arc<Host>>) -> ApiResult<Status> {
+    operation(host, |session, _| {
+        Ok(Status {
+            broadcast: session.broadcast.as_ref().map(Broadcast::status),
+            error: session.error.clone(),
+            starting: session.starting.is_some(),
+        })
+    })
+    .await
+}
+
+async fn start(State(host): State<Arc<Host>>, Json(start): Json<Start>) -> ApiResult<()> {
+    tokio::spawn(start_broadcast(host, start))
+        .await
+        .context("Falha interna ao iniciar a transmissão.")
+        .and_then(|result| result)
+        .map(Json)
+        .map_err(ApiError)
+}
+
+async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<()> {
+    let (display, preset, id, mut cancel) = with_session(host.clone(), move |session, host| {
+        session.poll();
+        ensure!(!*host.exit.borrow(), "O aplicativo está sendo encerrado.");
+        ensure!(
+            session.broadcast.is_none() && session.starting.is_none(),
+            "Já existe uma transmissão ativa ou em preparação."
+        );
+        let display = display::list(host.options.test_pattern)
+            .into_iter()
+            .find(|display| display.id == start.display)
+            .context("Essa tela não está disponível. Atualize a página para rever as telas.")?;
+        let preset = *PRESETS
+            .iter()
+            .find(|preset| preset.id == start.preset)
+            .context("Qualidade inválida.")?;
+        let id = Uuid::new_v4();
+        let (sender, cancel) = watch::channel(());
+        session.error = None;
+        session.starting = Some(Starting {
+            id,
+            _cancel: sender,
+        });
+        host.log.info(
+            "captura",
+            format_args!(
+                "Preparando {} · qualidade={}",
+                display.target.name(),
+                preset.id
+            ),
+        );
+        Ok((display, preset, id, cancel))
+    })
+    .await?;
+
+    let capture = tokio::select! {
+        prepared = tokio::time::timeout(Duration::from_secs(120), Capture::prepare(display, &host.log)) => {
+            prepared.context("O seletor de tela demorou para responder. Tente novamente.").and_then(|result| result)
+        }
+        _ = cancel.changed() => Err(anyhow::anyhow!("A preparação da captura foi cancelada.")),
+    };
+    let result = match capture {
+        Ok(capture) => {
+            let log = host.log.clone();
+            let lan = host.options.lan;
+            tokio::task::spawn_blocking(move || Broadcast::start(capture, preset, lan, log))
+                .await
+                .context("Falha interna ao abrir a captura.")
+                .and_then(|result| result)
+        }
+        Err(error) => Err(error),
+    };
+    with_session(host, move |session, host| {
+        if session.starting.as_ref().map(|starting| starting.id) != Some(id) {
+            bail!("A preparação da captura foi cancelada.");
+        }
+        session.starting = None;
+        match result {
+            Ok(broadcast) => session.broadcast = Some(broadcast),
+            Err(error) => {
+                host.log.warn("captura", error.to_string());
+                session.error = Some(error.to_string());
+                return Err(error);
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+async fn stop(State(host): State<Arc<Host>>) -> ApiResult<()> {
+    operation(host, |session, host| {
+        if session.starting.take().is_some() {
+            host.log.info("captura", "Preparação cancelada.");
+        }
+        *session = Session::default();
+        Ok(())
+    })
+    .await
+}
+
+async fn invite(State(host): State<Arc<Host>>) -> ApiResult<Invitation> {
+    operation(host, |session, host| {
+        let (id, code) = session.active()?.invite().inspect_err(|_| {
+            host.log.warn(
+                "webrtc",
+                "Falha ao gerar um convite. Verifique o estado da captura e a rede.",
+            );
+        })?;
+        Ok(Invitation { id, code })
+    })
+    .await
+}
+
+async fn answer(State(host): State<Arc<Host>>, Json(answer): Json<Answer>) -> ApiResult<()> {
+    operation(host, move |session, host| {
+        let decoded = Signal::decode(&answer.code, Kind::Answer).and_then(|signal| {
+            ensure!(
+                signal.id == answer.id,
+                "Essa resposta pertence a outro convite."
+            );
+            Ok(signal)
+        });
+        let signal = decoded.inspect_err(|_| {
+            host.log
+                .warn("webrtc", "Código de resposta inválido ou de outro convite.");
+        })?;
+        session.active()?.answer(signal).inspect_err(|_| {
+            host.log
+                .warn("webrtc", "Não foi possível aplicar a resposta ao convite.");
+        })
+    })
+    .await
+}
+
+async fn remove(State(host): State<Arc<Host>>, Json(remove): Json<Remove>) -> ApiResult<()> {
+    operation(host, move |session, _| {
+        session.active()?.remove(remove.id);
+        Ok(())
+    })
+    .await
+}
+
+async fn exit_app(State(host): State<Arc<Host>>) -> ApiResult<()> {
+    let result = stop(State(host.clone())).await?;
+    let _ = host.exit.send(true);
+    Ok(result)
+}
+
+async fn operation<T: Send + 'static>(
+    host: Arc<Host>,
+    action: impl FnOnce(&mut Session, &Host) -> Result<T> + Send + 'static,
+) -> ApiResult<T> {
+    with_session(host, action).await.map(Json).map_err(ApiError)
+}
+
+async fn with_session<T: Send + 'static>(
+    host: Arc<Host>,
+    action: impl FnOnce(&mut Session, &Host) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(move || {
+        let mut session = host
+            .session
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Reabra o Nexo P2P."))?;
+        action(&mut session, &host)
+    })
+    .await
+    .context("Falha interna do aplicativo.")?
+}
+
+async fn monitor(host: Arc<Host>) {
+    let mut done = host.exit.subscribe();
+    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        if *done.borrow() {
+            return;
+        }
+        tokio::select! {
+            _ = done.changed() => continue,
+            _ = ticker.tick() => {
+                let host = host.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut session) = host.session.try_lock() {
+                        session.poll();
+                    }
+                }).await;
+            }
+        }
+    }
+}
+
+impl Session {
+    fn poll(&mut self) {
+        if let Some(broadcast) = &mut self.broadcast {
+            if let Some(error) = broadcast.media_error() {
+                self.broadcast = None;
+                self.error = Some(error);
+            } else {
+                broadcast.monitor();
+            }
+        }
+    }
+
+    fn active(&mut self) -> Result<&mut Broadcast> {
+        self.poll();
+        self.broadcast
+            .as_mut()
+            .context("Inicie a transmissão primeiro.")
+    }
+}

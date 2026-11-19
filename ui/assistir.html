@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Nexo P2P — Assistir</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      color: #f4f6fa;
+      background: #0c1016;
+      --muted: #a1adbc;
+      --accent: #a9f2cb;
+      --line: #293440;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; min-width: 290px; }
+    h1, h2, p { margin: 0; }
+    button, textarea { font: inherit; }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    header { border-bottom: 1px solid #23303a; background: #10161e; }
+    .inner, main { width: min(1200px, calc(100% - 60px)); margin-inline: auto; }
+    .inner { min-height: 68px; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+    .viewer-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+    .brand { display: flex; align-items: center; gap: 12px; font-size: 19px; font-weight: 700; letter-spacing: -.025em; white-space: nowrap; }
+    .brand > span:last-child { color: var(--muted); font-weight: 500; margin-left: -6px; }
+    .brand-icon { display: grid; width: 32px; height: 32px; place-items: center; border-radius: 9px; background: var(--accent); color: #173429; }
+    .brand-icon::before { content: ""; width: 11px; height: 11px; border: 2px solid currentColor; border-radius: 3px; transform: rotate(45deg); }
+    main { padding-block: 35px 42px; }
+    h1 { font-size: clamp(28px, 4vw, 38px); line-height: 1.1; letter-spacing: -.04em; margin-bottom: 20px; }
+    h2 { font-size: 20px; letter-spacing: -.02em; }
+    .layout { display: grid; grid-template-columns: minmax(0, 1fr) 322px; gap: 18px; align-items: start; }
+    .layout.watching { grid-template-columns: minmax(0, 1fr); }
+    .player, .connection { border: 1px solid var(--line); border-radius: 16px; background: #141b24; overflow: hidden; }
+    .stage { position: relative; min-height: 235px; aspect-ratio: 16 / 9; background: #090e14; }
+    video { display: block; width: 100%; height: 100%; position: absolute; inset: 0; object-fit: contain; }
+    .overlay { position: absolute; inset: 0; display: grid; align-content: center; justify-items: center; gap: 10px; text-align: center; padding: 15px; background: radial-gradient(ellipse at center, #193139, transparent 68%), #101821; }
+    .play-icon { display: grid; place-items: center; width: 65px; height: 65px; border: 1px solid #3a535e; border-radius: 18px; background: #20313a; margin-bottom: 5px; }
+    .play-icon::before { content: ""; border-left: 14px solid #a5c3ce; border-bottom: 9px solid transparent; border-top: 9px solid transparent; margin-left: 4px; }
+    .overlay strong { font-size: 22px; letter-spacing: -.02em; }
+    .overlay p, .connection > p, .hint { color: var(--muted); font-size: 14px; line-height: 1.5; }
+    .foot { min-height: 57px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; padding: 9px 15px; border-top: 1px solid var(--line); }
+    .pill { display: inline-flex; align-items: center; gap: 8px; width: fit-content; border: 1px solid var(--line); background: #19232d; padding: 6px 9px; border-radius: 999px; color: #bfccd8; font-size: 12px; font-weight: 650; }
+    .pill::before { content: ""; background: #82919c; border-radius: 50%; width: 7px; height: 7px; }
+    .pill.live { color: var(--accent); background: #173127; border-color: #315344; }
+    .pill.live::before { background: var(--accent); }
+    .pill.warn::before { background: #f6be7d; }
+    .metrics { color: var(--muted); font-size: 13px; margin-right: auto; }
+    .connection { padding: 20px; }
+    .connection > p { margin-top: 6px; }
+    form, .answer { display: grid; gap: 11px; margin-top: 16px; }
+    label { color: #dee6ee; font-size: 13px; font-weight: 650; }
+    textarea { padding: 9px; resize: vertical; width: 100%; border: 1px solid #344251; border-radius: 8px; background: #0f151e; font: 12px/1.6 ui-monospace, Consolas, monospace; }
+    button { border: 1px solid transparent; min-height: 40px; border-radius: 8px; padding: 8px 12px; cursor: pointer; font-size: 14px; font-weight: 650; }
+    button:disabled { opacity: .45; cursor: default; }
+    .primary { color: #122d22; background: var(--accent); }
+    .primary:hover:not(:disabled) { background: #c6f8dc; }
+    .quiet { color: #c0ced9; background: #141b24; border-color: #344251; }
+    .quiet:hover { background: #26333e; }
+    .small { min-height: 32px; font-size: 13px; padding: 5px 9px; }
+    .notice { margin: 13px 0 0; color: var(--accent); font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; }
+    .notice.error { color: #ffd0d4; }
+    @media (max-width: 790px) {
+      .inner, main { width: calc(100% - 30px); }
+      .layout { grid-template-columns: 1fr; }
+      main { padding-top: 24px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="inner">
+      <div class="brand"><span class="brand-icon" aria-hidden="true"></span>Nexo <span>P2P</span></div>
+      <div class="viewer-actions">
+        <button id="download-log" class="quiet small" type="button">Baixar log</button>
+        <button id="disconnect" class="quiet small" type="button" hidden>Desconectar</button>
+      </div>
+    </div>
+  </header>
+  <main>
+    <h1>Assistir à transmissão</h1>
+    <div class="layout" id="layout">
+      <section class="player" aria-label="Player da transmissão">
+        <div class="stage">
+          <video id="video" controls autoplay playsinline muted aria-label="Vídeo e áudio da transmissão"></video>
+          <div id="overlay" class="overlay" aria-live="polite">
+            <span class="play-icon" aria-hidden="true"></span>
+            <strong id="player-title">Player em espera</strong>
+            <p id="player-detail">Cole o convite para iniciar a conexão.</p>
+          </div>
+        </div>
+        <div class="foot">
+          <span id="state" class="pill" role="status">Desconectado</span>
+          <span id="metrics" class="metrics"></span>
+          <button id="sound" class="primary small" type="button" hidden>Ativar som</button>
+        </div>
+      </section>
+      <section id="connection" class="connection" aria-labelledby="connect-title">
+        <h2 id="connect-title">Entrar com convite</h2>
+        <p id="intro">Use o código que seu amigo gerou no Nexo P2P.</p>
+        <form id="form">
+          <label for="offer">Código do convite</label>
+          <textarea id="offer" rows="4" spellcheck="false" maxlength="96000" placeholder="nx1.…" required></textarea>
+          <button id="connect" class="primary" type="submit">Gerar resposta</button>
+        </form>
+        <div id="answer" class="answer" hidden>
+          <label for="reply">Código de resposta</label>
+          <textarea id="reply" rows="4" spellcheck="false" readonly></textarea>
+          <button id="copy" class="primary" type="button">Copiar resposta</button>
+          <p class="hint">Envie esta resposta ao seu amigo e aguarde enquanto ele conecta você.</p>
+        </div>
+        <p id="notice" class="notice" role="status" hidden></p>
+      </section>
+    </div>
+  </main>
+
+  <script>
+    "use strict";
+
+    const get = (id) => document.getElementById(id);
+    const ui = Object.fromEntries([
+      "video", "layout", "overlay", "player-title", "player-detail", "state", "metrics", "sound",
+      "connection", "connect-title", "intro", "form", "offer", "connect", "answer", "reply",
+      "copy", "notice", "disconnect", "download-log",
+    ].map((id) => [id, get(id)]));
+
+    const PREFIX = "nx1.";
+    const STUN_SERVER = "stun:stun.l.google.com:19302";
+    const ICE_TIMEOUT = 9_000;
+    let connection = null;
+    let attempt = 0;
+    const logLines = [];
+    let lastReport = 0;
+    let lastVideo;
+
+    function log(event, detail) {
+      if (logLines.length >= 320) logLines.shift();
+      logLines.push(`${new Date().toISOString()} [${event}] ${detail}`);
+    }
+
+    log("player", "Sessão do espectador iniciada.");
+
+    ui["download-log"].addEventListener("click", () => {
+      const blob = new Blob([logLines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+      const address = URL.createObjectURL(blob);
+      const download = document.createElement("a");
+      download.href = address;
+      download.download = "nexo-espectador.log";
+      download.click();
+      setTimeout(() => URL.revokeObjectURL(address), 1000);
+    });
+
+    function setNotice(message = "", error = false) {
+      ui.notice.textContent = message;
+      ui.notice.hidden = !message;
+      ui.notice.classList.toggle("error", error);
+    }
+
+    function setState(label, type = "") {
+      ui.state.textContent = label;
+      ui.state.className = "pill" + (type ? " " + type : "");
+    }
+
+    function showOverlay(title, detail) {
+      ui["player-title"].textContent = title;
+      ui["player-detail"].textContent = detail;
+      ui.overlay.hidden = false;
+    }
+
+    function reset(message) {
+      attempt++;
+      const old = connection;
+      connection = null;
+      if (old) {
+        log("webrtc", "Sessão de recepção encerrada.");
+        old.close();
+      }
+      lastVideo = undefined;
+      lastReport = 0;
+      ui.video.srcObject = null;
+      ui.video.muted = true;
+      ui.sound.hidden = true;
+      ui.disconnect.hidden = true;
+      ui.metrics.textContent = "";
+      ui.layout.classList.remove("watching");
+      ui.connection.hidden = false;
+      ui["connect-title"].textContent = "Entrar com convite";
+      ui.intro.textContent = "Use o código que seu amigo gerou no Nexo P2P.";
+      ui.form.hidden = false;
+      ui.connect.disabled = false;
+      ui.answer.hidden = true;
+      ui.reply.value = "";
+      ui.offer.value = "";
+      showOverlay("Player em espera", "Cole o convite para iniciar a conexão.");
+      setState(message ? "Conexão encerrada" : "Desconectado", message ? "warn" : "");
+      setNotice(message || "", Boolean(message));
+    }
+
+    async function decodeOffer(text) {
+      const token = text.replace(/\s/g, "");
+      if (!token.startsWith(PREFIX) || token.length > 96_000) {
+        throw new Error("Cole o convite inteiro. Ele começa com nx1.");
+      }
+      let offer;
+      try {
+        const raw = atob(token.slice(PREFIX.length).replace(/-/g, "+").replace(/_/g, "/"));
+        const bytes = Uint8Array.from(raw, (char) => char.charCodeAt(0));
+        const reader = new Blob([bytes]).stream()
+          .pipeThrough(new DecompressionStream("deflate")).getReader();
+        const chunks = [];
+        let length = 0;
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          length += value.length;
+          if (length > 64_000) {
+            await reader.cancel();
+            throw new Error("O convite é grande demais.");
+          }
+          chunks.push(value);
+        }
+        offer = JSON.parse(await new Blob(chunks).text());
+      } catch {
+        throw new Error("O convite parece incompleto. Peça o código inteiro.");
+      }
+      if (offer?.kind !== "offer" || !/^[0-9a-f-]{36}$/.test(offer.id) ||
+          typeof offer.sdp !== "string" || !offer.sdp.startsWith("v=0") ||
+          !offer.sdp.includes("\na=candidate:")) {
+        throw new Error("O código precisa ser um convite do Nexo P2P.");
+      }
+      return offer;
+    }
+
+    async function encodeAnswer(id, sdp) {
+      const compressed = new Blob([JSON.stringify({ kind: "answer", id, sdp })]).stream()
+        .pipeThrough(new CompressionStream("deflate"));
+      const bytes = new Uint8Array(await new Response(compressed).arrayBuffer());
+      let raw = "";
+      for (const byte of bytes) raw += String.fromCharCode(byte);
+      return PREFIX + btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+
+    function gatherIce(pc) {
+      if (pc.iceGatheringState === "complete") return Promise.resolve();
+      return new Promise((resolve) => {
+        const finish = () => {
+          clearTimeout(timer);
+          pc.removeEventListener("icegatheringstatechange", change);
+          resolve();
+        };
+        const change = () => {
+          if (pc.iceGatheringState === "complete") finish();
+        };
+        const timer = setTimeout(finish, ICE_TIMEOUT);
+        pc.addEventListener("icegatheringstatechange", change);
+        change();
+      });
+    }
+
+    async function connect(text) {
+      const current = ++attempt;
+      let pc;
+      ui.connect.disabled = true;
+      setNotice("Preparando a resposta…");
+      setState("Preparando");
+      try {
+        if (!window.RTCPeerConnection || !window.CompressionStream || !window.DecompressionStream) {
+          throw new Error("Abra o arquivo em uma versão recente do Chrome ou do Edge.");
+        }
+        const offer = await decodeOffer(text);
+        if (attempt !== current) return;
+        pc = new RTCPeerConnection({
+          iceServers: offer.lan ? [] : [{ urls: STUN_SERVER }],
+          bundlePolicy: "max-bundle",
+        });
+        const stream = new MediaStream();
+        connection = pc;
+        ui.disconnect.hidden = false;
+        const peer = offer.id.replaceAll("-", "").slice(0, 8);
+        log("webrtc", `amigo=${peer} · convite ${offer.lan ? "LAN" : "P2P"} aceito`);
+        pc.addEventListener("iceconnectionstatechange", () => {
+          if (connection === pc) log("ice", "estado=" + pc.iceConnectionState);
+        });
+        pc.addEventListener("icecandidateerror", ({ errorCode }) => {
+          if (connection === pc) log("ice", "falha na consulta de candidato · código=" + errorCode);
+        });
+
+        pc.addEventListener("track", ({ track }) => {
+          if (connection !== pc) return;
+          stream.addTrack(track);
+          log("mídia", "Faixa recebida · " + track.kind);
+          track.addEventListener("mute", () => log("mídia", "Faixa sem dados · " + track.kind));
+          track.addEventListener("unmute", () => log("mídia", "Faixa com dados · " + track.kind));
+          if (ui.video.srcObject !== stream) ui.video.srcObject = stream;
+          ui.video.play().catch(() => {});
+        });
+        pc.addEventListener("connectionstatechange", () => {
+          if (connection !== pc) return;
+          log("webrtc", "estado=" + pc.connectionState);
+          switch (pc.connectionState) {
+            case "connected":
+              setState("Conexão direta", "live");
+              ui.connection.hidden = true;
+              ui.layout.classList.add("watching");
+              showOverlay("Recebendo vídeo", "Aguardando os primeiros quadros.");
+              if (ui.video.readyState >= 2) ui.overlay.hidden = true;
+              ui.sound.hidden = !ui.video.muted;
+              break;
+            case "disconnected":
+              setState("Reconectando", "warn");
+              break;
+            case "failed":
+            case "closed":
+              reset("A conexão direta foi perdida. Peça um novo convite. Algumas redes bloqueiam o tráfego entre os PCs.");
+              break;
+          }
+        });
+
+        await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+        await pc.setLocalDescription(await pc.createAnswer());
+        await gatherIce(pc);
+        if (connection !== pc) return;
+        const sdp = pc.localDescription?.sdp;
+        const candidates = sdp?.split(/\r?\n/).filter((line) => line.startsWith("a=candidate:")) ?? [];
+        const mapped = candidates.filter((line) => line.includes(" typ srflx")).length;
+        log("ice", `resposta · candidatos=${candidates.length} · mapeados por STUN=${mapped}`);
+        if (!candidates.length) {
+          throw new Error("O navegador não encontrou um endereço para a conexão.");
+        }
+        const code = await encodeAnswer(offer.id, sdp);
+        if (connection !== pc) return;
+        ui.reply.value = code;
+        ui.form.hidden = true;
+        ui["connect-title"].textContent = "Enviar resposta";
+        ui.intro.textContent = "Seu amigo precisa colar o código abaixo no painel dele.";
+        ui.answer.hidden = false;
+        showOverlay("Aguardando seu amigo", "O vídeo começa após a conexão direta.");
+        setState("Aguardando conexão");
+        setNotice();
+      } catch (error) {
+        if (attempt !== current) return;
+        log("webrtc", "Não foi possível preparar a resposta. Confira o convite e a rede.");
+        reset(error.message);
+        ui.offer.value = text;
+        setState("Desconectado");
+      }
+    }
+
+    ui.form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const input = ui.offer.value.trim();
+      if (input && !connection) connect(input);
+    });
+    ui.copy.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(ui.reply.value);
+        setNotice("Resposta copiada.");
+      } catch {
+        ui.reply.focus();
+        ui.reply.select();
+        setNotice("Pressione Ctrl+C para copiar o código selecionado.");
+      }
+    });
+    ui.disconnect.addEventListener("click", () => reset());
+    ui.sound.addEventListener("click", () => {
+      ui.video.muted = false;
+      log("áudio", "Reprodução com som ativada.");
+      ui.video.play().catch(() => {});
+    });
+    ui.video.addEventListener("volumechange", () => {
+      ui.sound.hidden = connection?.connectionState !== "connected" || !ui.video.muted;
+    });
+    ui.video.addEventListener("playing", () => {
+      if (connection?.connectionState === "connected") ui.overlay.hidden = true;
+    });
+
+    function milliseconds(value) {
+      return Number.isFinite(value) ? Math.round(1000 * value) + " ms" : "—";
+    }
+
+    window.setInterval(async () => {
+      const pc = connection;
+      if (!pc || pc.connectionState !== "connected") return;
+      try {
+        const stats = [...(await pc.getStats()).values()];
+        if (connection !== pc) return;
+        const inbound = stats.filter((item) => item.type === "inbound-rtp");
+        const video = inbound.find((item) => item.kind === "video");
+        const audio = inbound.find((item) => item.kind === "audio");
+        if (video?.frameWidth && video?.frameHeight) {
+          const fps = video.framesPerSecond ? " · " + Math.round(video.framesPerSecond) + " fps" : "";
+          ui.metrics.textContent = `${video.frameWidth} × ${video.frameHeight}${fps}`;
+        }
+        if (performance.now() - lastReport < 6000) return;
+        lastReport = performance.now();
+        const pair = stats.find((item) => item.type === "candidate-pair" && item.state === "succeeded" && item.nominated);
+        if (pair) log("rede", "RTT=" + milliseconds(pair.currentRoundTripTime));
+        if (video) {
+          const elapsed = lastVideo?.id === video.id ? video.timestamp - lastVideo.timestamp : 0;
+          const kbps = elapsed > 0 ? Math.round(8 * (video.bytesReceived - lastVideo.bytesReceived) / elapsed) : "—";
+          lastVideo = video;
+          log("vídeo", `${video.frameWidth ?? "—"}×${video.frameHeight ?? "—"} · fps=${video.framesPerSecond ?? "—"} · ${kbps} kb/s · descartados=${video.framesDropped ?? "—"} · travamentos=${video.freezeCount ?? "—"} · perda=${video.packetsLost ?? "—"} · jitter=${milliseconds(video.jitter)}`);
+        }
+        if (audio) {
+          const level = !Number.isFinite(audio.audioLevel) ? "—" :
+            audio.audioLevel > 0 ? Math.round(20 * Math.log10(audio.audioLevel)) + " dBFS" : "silencioso";
+          log("áudio", `sinal=${level} · reprodução=${ui.video.muted ? "muda" : "com som"} · perda=${audio.packetsLost ?? "—"} · jitter=${milliseconds(audio.jitter)}`);
+        }
+      } catch {
+        // The receiver may close while getStats is pending.
+      }
+    }, 2000);
+  </script>
+</body>
+</html>

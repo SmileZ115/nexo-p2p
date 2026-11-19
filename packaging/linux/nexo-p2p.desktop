@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Nexo P2P
+Comment=Compartilhe a tela e o áudio do PC
+Exec=nexo-p2p
+Icon=nexo-p2p
+Type=Application
+Terminal=false
+Categories=AudioVideo;Video;

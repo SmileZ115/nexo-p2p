@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="nexo-key" content="__NEXO_KEY__">
+  <title>Nexo P2P — Compartilhar tela</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="bar">
+    <div class="bar-inner">
+      <div class="brand"><span class="brand-icon" aria-hidden="true"></span>Nexo <span>P2P</span></div>
+      <nav aria-label="Aplicativo">
+        <button id="diagnostics" class="button small quiet" type="button">Diagnóstico</button>
+        <a href="/assistir" download="Nexo-Assistir.html">Baixar player</a>
+        <button id="exit" class="button small quiet" type="button">Sair</button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="page">
+    <div class="heading">
+      <div>
+        <h1>Compartilhar tela</h1>
+        <p>Transmita o jogo e o áudio do PC para seus amigos.</p>
+      </div>
+      <span id="status-pill" class="pill"><span></span>Inativa</span>
+    </div>
+
+    <p id="notice" class="notice" role="status" hidden></p>
+
+    <div class="broadcast-grid">
+      <section class="card status-card" aria-labelledby="screen-title">
+        <div class="screen" id="screen" aria-live="polite">
+          <div class="screen-symbol" aria-hidden="true"><i></i></div>
+          <h2 id="screen-title">Tela em espera</h2>
+          <p id="screen-detail">A captura começa quando você iniciar.</p>
+        </div>
+        <dl class="stats">
+          <div><dt>Vídeo</dt><dd id="video-stat">—</dd></div>
+          <div><dt>Áudio</dt><dd id="audio-stat">—</dd></div>
+          <div><dt>Assistindo</dt><dd id="viewer-stat">0</dd></div>
+        </dl>
+      </section>
+
+      <section class="card settings" aria-labelledby="settings-title">
+        <h2 id="settings-title">Configuração</h2>
+        <form id="setup">
+          <div class="field">
+            <label for="display">Tela</label>
+            <select id="display" required disabled><option value="">Carregando…</option></select>
+          </div>
+          <div class="field">
+            <label for="preset">Qualidade</label>
+            <select id="preset" required disabled></select>
+            <p id="bandwidth" class="hint"></p>
+          </div>
+          <p class="audio-note"><span class="audio-icon" aria-hidden="true">♪</span><span id="audio-source">Áudio da saída padrão do sistema</span></p>
+          <button id="start" class="button primary" type="submit" disabled>Iniciar transmissão</button>
+          <button id="stop" class="button danger" type="button" hidden>Encerrar transmissão</button>
+        </form>
+      </section>
+    </div>
+
+    <section class="card connections" aria-labelledby="friends-title">
+      <div class="connections-top">
+        <div>
+          <h2 id="friends-title">Amigos</h2>
+          <p>Gere um convite para cada pessoa que vai assistir.</p>
+        </div>
+        <button id="add" class="button secondary" type="button" disabled><span aria-hidden="true">+</span> Novo convite</button>
+      </div>
+      <p id="empty" class="empty">Inicie a transmissão para criar um convite.</p>
+      <ul id="peers" class="peers"></ul>
+    </section>
+  </main>
+
+  <dialog id="diagnostics-dialog" class="diagnostics-dialog" aria-labelledby="diagnostics-title">
+    <div class="dialog-top">
+      <h2 id="diagnostics-title">Diagnóstico da transmissão</h2>
+      <button id="close-diagnostics" class="button small quiet" type="button">Fechar</button>
+    </div>
+    <p id="log-location" class="hint">Lendo o log da sessão…</p>
+    <pre id="log-lines" aria-label="Últimos eventos do aplicativo" tabindex="0"></pre>
+    <a class="button secondary download-log" href="/api/diagnostics/download" download>Baixar log</a>
+  </dialog>
+
+  <dialog id="invite-dialog" aria-labelledby="invite-title">
+    <div class="dialog-top">
+      <h2 id="invite-title">Convidar um amigo</h2>
+      <button id="close" type="button" class="button small quiet" aria-label="Fechar convite">Fechar</button>
+    </div>
+    <p>Seu amigo abre o arquivo <strong>Nexo-Assistir.html</strong> e cola este convite.</p>
+    <div class="field">
+      <label for="offer">Código do convite</label>
+      <textarea id="offer" readonly rows="3" spellcheck="false"></textarea>
+      <button id="copy" class="button secondary" type="button">Copiar convite</button>
+    </div>
+    <form id="reply-form">
+      <div class="field">
+        <label for="reply">Código de resposta do seu amigo</label>
+        <textarea id="reply" rows="3" maxlength="96000" spellcheck="false" placeholder="nx1.…" required></textarea>
+      </div>
+      <p id="invite-notice" class="hint" role="status"></p>
+      <button id="accept" class="button primary" type="submit">Conectar amigo</button>
+    </form>
+  </dialog>
+</body>
+</html>
