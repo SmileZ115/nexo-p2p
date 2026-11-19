@@ -151,154 +151,160 @@ pub enum Icon {
     Focus,
     Grid,
     Fullscreen,
+    ExitFullscreen,
     Audio,
     Muted,
-    Volume,
     Stats,
     Leave,
     Close,
 }
 
 pub fn icon(ui: &mut egui::Ui, shape: Icon, label: &str, highlighted: bool) -> egui::Response {
+    control_icon(ui, shape, label, highlighted).on_hover_text(label)
+}
+
+pub fn control_icon(
+    ui: &mut egui::Ui,
+    shape: Icon,
+    label: &str,
+    highlighted: bool,
+) -> egui::Response {
     let response = ui.add_sized(Vec2::splat(28.0), egui::Button::new("").frame(false));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let p = palette(ui.ctx());
-    if response.hovered() || highlighted {
-        ui.painter().rect_filled(response.rect, 14.0, p.surface);
+    if response.hovered() || response.has_focus() || highlighted {
+        ui.painter()
+            .rect_filled(response.rect.shrink(1.0), 13.0, p.surface);
     }
     let color = if highlighted { p.accent } else { p.text };
     paint(
         ui.painter(),
-        Rect::from_center_size(response.rect.center(), Vec2::splat(17.0)),
+        Rect::from_center_size(response.rect.center(), Vec2::splat(16.0)),
         shape,
         color,
     );
-    response.on_hover_text(label)
+    response
 }
 
 fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let pos = |x: f32, y: f32| rect.left_top() + Vec2::new(x, y);
-    let stroke = Stroke::new(1.45_f32, color);
+    let stroke = Stroke::new(1.4_f32, color);
     let path = |points: &[(f32, f32)]| {
         let points: Vec<Pos2> = points.iter().map(|&(x, y)| pos(x, y)).collect();
         painter.add(egui::Shape::line(points, stroke));
     };
-    let outline = |x, y, w, h, r| {
+    let curve = |points: [(f32, f32); 4]| {
+        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            points.map(|(x, y)| pos(x, y)),
+            false,
+            Color32::TRANSPARENT,
+            stroke,
+        ));
+    };
+    let outline = |x, y, width, height, radius| {
         painter.rect_stroke(
-            Rect::from_min_size(pos(x, y), Vec2::new(w, h)),
-            r,
+            Rect::from_min_size(pos(x, y), Vec2::new(width, height)),
+            radius,
             stroke,
             egui::StrokeKind::Inside,
         );
     };
     match icon {
         Icon::Broadcast => {
-            outline(1.0, 2.0, 15.0, 11.0, 2.0);
-            path(&[(5.0, 16.0), (12.0, 16.0)]);
-            path(&[(8.5, 13.0), (8.5, 15.8)]);
-            painter.circle_filled(pos(8.5, 7.5), 2.25, color);
+            outline(0.5, 1.0, 15.0, 11.0, 2.0);
+            path(&[(5.0, 15.0), (11.0, 15.0)]);
+            path(&[(8.0, 12.0), (8.0, 15.0)]);
+            painter.circle_filled(pos(8.0, 6.4), 2.0, color);
         }
         Icon::Room => {
-            painter.circle_stroke(pos(6.0, 4.5), 2.6, stroke);
-            painter.circle_stroke(pos(12.4, 5.3), 2.1, stroke);
-            path(&[
-                (1.0, 14.7),
-                (1.5, 11.8),
-                (3.5, 10.0),
-                (8.5, 10.0),
-                (10.5, 11.8),
-                (11.0, 14.7),
-            ]);
-            path(&[(11.7, 10.4), (14.0, 10.4), (15.4, 12.0), (16.0, 14.7)]);
+            painter.circle_stroke(pos(5.7, 4.6), 2.35, stroke);
+            painter.circle_stroke(pos(12.1, 5.1), 1.85, stroke);
+            curve([(0.9, 14.1), (0.9, 8.0), (10.5, 8.0), (10.5, 14.1)]);
+            curve([(11.0, 9.5), (13.3, 9.1), (15.3, 11.0), (15.3, 13.4)]);
         }
         Icon::Settings => {
-            painter.circle_stroke(pos(8.5, 8.5), 5.6, stroke);
-            painter.circle_stroke(pos(8.5, 8.5), 2.2, stroke);
-            for step in 0..8 {
-                let angle = step as f32 * std::f32::consts::FRAC_PI_4;
-                let radial = Vec2::new(angle.cos(), angle.sin());
-                painter.line_segment(
-                    [pos(8.5, 8.5) + radial * 5.6, pos(8.5, 8.5) + radial * 8.0],
-                    stroke,
-                );
+            let center = pos(8.0, 8.0);
+            let mut gear = Vec::with_capacity(25);
+            for tooth in 0..6 {
+                for (offset, radius) in [(-0.42, 5.6), (-0.22, 7.0), (0.22, 7.0), (0.42, 5.6)] {
+                    let angle = tooth as f32 * std::f32::consts::TAU / 6.0 + offset;
+                    gear.push(center + Vec2::angled(angle) * radius);
+                }
             }
+            painter.add(egui::Shape::closed_line(gear, stroke));
+            painter.circle_stroke(center, 2.35, stroke);
         }
         Icon::Quality => {
-            path(&[(1.0, 12.0), (16.0, 12.0)]);
-            path(&[(5.0, 5.0), (12.0, 5.0)]);
-            path(&[(1.0, 7.0), (1.0, 3.0), (4.0, 3.0)]);
-            path(&[(13.0, 3.0), (16.0, 3.0), (16.0, 7.0)]);
+            path(&[(1.0, 4.5), (15.0, 4.5)]);
+            path(&[(1.0, 11.5), (15.0, 11.5)]);
+            painter.circle_filled(pos(5.0, 4.5), 2.2, color);
+            painter.circle_filled(pos(11.0, 11.5), 2.2, color);
         }
         Icon::Pip => {
-            outline(0.5, 2.5, 16.0, 12.0, 2.0);
+            outline(0.5, 2.0, 15.0, 12.0, 2.5);
             painter.rect_filled(
-                Rect::from_min_size(pos(8.0, 8.0), Vec2::new(6.0, 4.0)),
+                Rect::from_min_size(pos(8.0, 8.0), Vec2::new(5.0, 3.6)),
                 1.0,
                 color,
             );
         }
         Icon::Focus | Icon::Fullscreen => {
-            path(&[(1.0, 6.0), (1.0, 2.0), (6.0, 2.0)]);
-            path(&[(11.0, 2.0), (16.0, 2.0), (16.0, 6.0)]);
-            path(&[(1.0, 11.0), (1.0, 15.0), (6.0, 15.0)]);
-            path(&[(11.0, 15.0), (16.0, 15.0), (16.0, 11.0)]);
+            path(&[(1.0, 5.7), (1.0, 1.0), (5.7, 1.0)]);
+            path(&[(10.3, 1.0), (15.0, 1.0), (15.0, 5.7)]);
+            path(&[(1.0, 10.3), (1.0, 15.0), (5.7, 15.0)]);
+            path(&[(10.3, 15.0), (15.0, 15.0), (15.0, 10.3)]);
             if matches!(icon, Icon::Focus) {
-                outline(5.0, 5.0, 7.0, 7.0, 1.8);
+                outline(4.8, 4.8, 6.4, 6.4, 1.5);
             }
         }
+        Icon::ExitFullscreen => {
+            path(&[(1.0, 5.5), (5.5, 5.5), (5.5, 1.0)]);
+            path(&[(10.5, 1.0), (10.5, 5.5), (15.0, 5.5)]);
+            path(&[(1.0, 10.5), (5.5, 10.5), (5.5, 15.0)]);
+            path(&[(10.5, 15.0), (10.5, 10.5), (15.0, 10.5)]);
+        }
         Icon::Grid => {
-            for (x, y) in [(1.0, 1.0), (9.0, 1.0), (1.0, 9.0), (9.0, 9.0)] {
-                outline(x, y, 7.0, 7.0, 1.3);
+            for (x, y) in [(1.0, 1.0), (8.8, 1.0), (1.0, 8.8), (8.8, 8.8)] {
+                outline(x, y, 6.2, 6.2, 1.5);
             }
         }
         Icon::Audio | Icon::Muted => {
             path(&[
                 (1.0, 6.0),
-                (4.5, 6.0),
-                (8.0, 2.5),
-                (8.0, 14.5),
-                (4.5, 11.0),
-                (1.0, 11.0),
+                (3.6, 6.0),
+                (7.5, 2.6),
+                (7.5, 13.4),
+                (3.6, 10.0),
+                (1.0, 10.0),
                 (1.0, 6.0),
             ]);
             if matches!(icon, Icon::Muted) {
-                path(&[(11.0, 6.0), (16.0, 11.0)]);
-                path(&[(16.0, 6.0), (11.0, 11.0)]);
+                path(&[(10.7, 6.0), (14.7, 10.0)]);
+                path(&[(14.7, 6.0), (10.7, 10.0)]);
             } else {
-                path(&[(10.5, 5.0), (12.3, 8.5), (10.5, 12.0)]);
-                path(&[(13.2, 3.0), (16.0, 8.5), (13.2, 14.0)]);
+                curve([(10.0, 5.2), (11.8, 6.6), (11.8, 9.4), (10.0, 10.8)]);
+                curve([(12.4, 2.9), (15.6, 5.4), (15.6, 10.6), (12.4, 13.1)]);
             }
         }
-        Icon::Volume => {
-            path(&[(1.0, 4.0), (16.0, 4.0)]);
-            path(&[(1.0, 12.5), (16.0, 12.5)]);
-            painter.circle_filled(pos(6.0, 4.0), 2.3, color);
-            painter.circle_filled(pos(11.0, 12.5), 2.3, color);
-        }
         Icon::Stats => {
-            path(&[(1.0, 15.5), (16.0, 15.5)]);
-            outline(2.0, 9.0, 3.0, 6.4, 0.6);
-            outline(7.0, 6.0, 3.0, 9.4, 0.6);
-            outline(12.0, 2.0, 3.0, 13.4, 0.6);
+            for (x, top) in [(1.6, 9.5), (6.5, 5.8), (11.4, 2.1)] {
+                painter.rect_filled(
+                    Rect::from_min_size(pos(x, top), Vec2::new(3.0, 14.8 - top)),
+                    1.0,
+                    color,
+                );
+            }
         }
         Icon::Leave => {
-            path(&[
-                (1.0, 8.5),
-                (3.5, 5.0),
-                (8.5, 3.0),
-                (13.0, 5.0),
-                (16.0, 8.5),
-                (13.0, 12.0),
-                (8.5, 14.0),
-                (3.5, 12.0),
-                (1.0, 8.5),
-            ]);
-            painter.circle_stroke(pos(8.5, 8.5), 2.4, stroke);
-            path(&[(1.0, 1.0), (16.0, 16.0)]);
+            curve([(0.7, 8.0), (2.2, 5.8), (3.5, 4.7), (5.3, 4.1)]);
+            curve([(0.7, 8.0), (3.2, 12.3), (7.8, 14.3), (11.5, 11.8)]);
+            curve([(7.4, 3.2), (10.5, 3.0), (13.3, 4.5), (15.3, 8.0)]);
+            curve([(15.3, 8.0), (14.9, 8.8), (14.2, 9.6), (13.7, 9.9)]);
+            path(&[(1.3, 1.3), (14.7, 14.7)]);
         }
         Icon::Close => {
-            path(&[(4.0, 4.0), (13.0, 13.0)]);
-            path(&[(13.0, 4.0), (4.0, 13.0)]);
+            path(&[(4.0, 4.0), (12.0, 12.0)]);
+            path(&[(12.0, 4.0), (4.0, 12.0)]);
         }
     }
 }

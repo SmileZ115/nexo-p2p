@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering},
         mpsc,
     },
@@ -35,7 +35,7 @@ const INVITE_LIFETIME: Duration = Duration::from_secs(600);
 const ENCODER_TIMEOUT: Duration = Duration::from_secs(4);
 const ICE_TIMEOUT: Duration = Duration::from_secs(9);
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Preset {
     pub id: &'static str,
     pub width: u32,
@@ -102,8 +102,8 @@ pub struct Broadcast {
     pipeline: gst::Pipeline,
     video: gst::Element,
     audio: gst::Element,
-    economy_video: gst::Element,
-    economy_gate: gst::Element,
+    raw_video: gst::Element,
+    video_layers: Vec<VideoLayer>,
     setup: BroadcastOptions,
     captured_audio: audio::Source,
     codec: Codec,
@@ -185,11 +185,21 @@ struct Peer {
     last_state: &'static str,
     last_ice_state: Option<WebRTCICEConnectionState>,
     quality: ViewQuality,
+    video_layer: Option<Preset>,
     last_stats: Instant,
     slow_connection_reported: bool,
     ended_at: Option<Instant>,
     network: metrics::SharedNetwork,
     nick: Option<String>,
+}
+
+struct VideoLayer {
+    pipeline: gst::Pipeline,
+    source: gst::Element,
+    bin: gst::Bin,
+    tee: gst::Element,
+    pad: Option<gst::Pad>,
+    preset: Preset,
 }
 
 pub fn record_runtime(log: &Diagnostics) {
@@ -386,28 +396,6 @@ impl Broadcast {
         } else {
             ""
         };
-        let bound = if preset.height <= 480 {
-            (640, 360)
-        } else {
-            (854, 480)
-        };
-        let mut economy = fit(
-            Preset {
-                id: "econômica",
-                width: bound.0,
-                height: bound.1,
-                fps: preset.fps.min(24),
-                kbps: (preset.kbps * 45 / 100).clamp(180, 1200),
-            },
-            preset.width,
-            preset.height,
-        );
-        if economy.width < 2 || economy.height < 2 {
-            economy.width = preset.width;
-            economy.height = preset.height;
-        }
-        let eco_encoder =
-            vp8_encoder(economy, 2).replace("name=video_encoder", "name=economy_encoder");
         let opus = options.opus;
         let channels = if opus.stereo { 2 } else { 1 };
         let opus_mode = if opus.mode == OpusMode::Voice {
@@ -426,18 +414,11 @@ impl Broadcast {
              valve name=preview_gate drop=true drop-mode=forward-sticky-events ! \
              {download}videoconvertscale ! video/x-raw,format=RGBA,width=(int)[1,960],pixel-aspect-ratio=1/1 ! \
              appsink name=preview_frames max-buffers=1 drop=true sync=false async=false enable-last-sample=false wait-on-eos=false \
-             raw_video. ! queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-             valve name=economy_gate drop=true drop-mode=forward-sticky-events ! {download} \
-             videorate max-rate={} drop-only=true ! videoconvertscale ! video/x-raw,format=I420,width={},height={},pixel-aspect-ratio=1/1 ! \
-             {eco_encoder} ! tee name=economy_video allow-not-linked=true \
              {audio_pipeline} ! audioconvert ! audioresample ! \
              capsfilter name=audio_pcm caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels={channels} ! \
              opusenc audio-type={opus_mode} bitrate={} inband-fec={fec} dtx={dtx} packet-loss-percentage={loss} ! \
              tee name=audio allow-not-linked=true ! \
              queue max-size-buffers=4 leaky=downstream ! fakesink sync=false async=false",
-            economy.fps,
-            economy.width,
-            economy.height,
             opus.kbps * 1000,
         );
         let pipeline = gst::parse::launch(&description)?
@@ -511,12 +492,10 @@ impl Broadcast {
             title: options.title.clone(),
             video,
             audio: pipeline.by_name("audio").context("Áudio indisponível.")?,
-            economy_video: pipeline
-                .by_name("economy_video")
-                .context("Vídeo econômico indisponível.")?,
-            economy_gate: pipeline
-                .by_name("economy_gate")
-                .context("Controle do vídeo econômico indisponível.")?,
+            raw_video: pipeline
+                .by_name("raw_video")
+                .context("Vídeo bruto indisponível.")?,
+            video_layers: Vec::new(),
             setup: options.clone(),
             captured_audio: audio.clone(),
             pipeline,
@@ -608,6 +587,24 @@ impl Broadcast {
                             "webrtc",
                             format_args!("amigo={} erro do GStreamer ({domain:?})", peer.label()),
                         );
+                        continue;
+                    }
+                    if let Some(layer) = self.video_layers.iter().find(|layer| {
+                        error.src().is_some_and(|src| {
+                            src == layer.bin.upcast_ref::<gst::Object>()
+                                || src.has_as_ancestor(&layer.bin)
+                        })
+                    }) {
+                        let preset = layer.preset;
+                        self.log.warn(
+                            "vídeo",
+                            format_args!(
+                                "Falha no perfil {}×{} a {} fps · {gst_error}",
+                                preset.width, preset.height, preset.fps,
+                            ),
+                        );
+                        self.peers.retain(|peer| peer.video_layer != Some(preset));
+                        self.release_unused_layers();
                         continue;
                     }
                     self.log.warn(
@@ -757,29 +754,53 @@ impl Broadcast {
             self.peers.len() < MAX_PEERS,
             "A transmissão aceita até {MAX_PEERS} conexões."
         );
-        if quality == ViewQuality::Economy {
-            self.economy_gate.set_property("drop", false);
-        }
+        let profile = view_preset(self.preset, quality);
         let result = (|| {
-            let mut peer = Peer::add(self, quality)?;
+            let (video, codec) = if let Some(profile) = profile {
+                let index = if let Some(index) = self
+                    .video_layers
+                    .iter()
+                    .position(|item| item.preset == profile)
+                {
+                    index
+                } else {
+                    self.video_layers.push(VideoLayer::open(self, profile)?);
+                    self.video_layers.len() - 1
+                };
+                (&self.video_layers[index].tee, Codec::Vp8)
+            } else {
+                (&self.video, self.codec)
+            };
+            let mut peer = Peer::add(self, video, codec, quality, profile)?;
             let code = peer.create_offer(self.lan, &self.nick, &self.title, &self.log)?;
             peer.offer = Some(code.clone());
             let id = peer.id;
+            if let Some(profile) = profile {
+                self.log.info(
+                    "vídeo",
+                    format_args!(
+                        "Espectador={} · {}×{} a {} fps · alvo={} kb/s",
+                        peer.label(),
+                        profile.width,
+                        profile.height,
+                        profile.fps,
+                        profile.kbps,
+                    ),
+                );
+            }
             self.peers.push(peer);
             Ok((id, code))
         })();
-        self.update_economy();
+        self.release_unused_layers();
         result
     }
 
-    fn update_economy(&self) {
-        let enabled = self
-            .peers
-            .iter()
-            .any(|peer| peer.quality == ViewQuality::Economy);
-        if self.economy_gate.property::<bool>("drop") == enabled {
-            self.economy_gate.set_property("drop", !enabled);
-        }
+    fn release_unused_layers(&mut self) {
+        self.video_layers.retain(|layer| {
+            self.peers
+                .iter()
+                .any(|peer| peer.video_layer == Some(layer.preset))
+        });
     }
 
     pub fn answer(&mut self, answer: Signal) -> Result<()> {
@@ -801,7 +822,7 @@ impl Broadcast {
                 .info("webrtc", format_args!("amigo={} removido", peer.label()));
             false
         });
-        self.update_economy();
+        self.release_unused_layers();
     }
 
     fn expire_invites(&mut self) {
@@ -823,7 +844,7 @@ impl Broadcast {
             }
             active
         });
-        self.update_economy();
+        self.release_unused_layers();
     }
 }
 
@@ -832,6 +853,7 @@ impl Drop for Broadcast {
         #[cfg(target_os = "linux")]
         drop(self.app_audio.take());
         self.peers.clear();
+        self.video_layers.clear();
         let _ = self.pipeline.set_state(gst::State::Null);
         if self._capture.is_some() {
             self.log.info(
@@ -845,12 +867,100 @@ impl Drop for Broadcast {
     }
 }
 
-impl Peer {
-    fn add(broadcast: &Broadcast, quality: ViewQuality) -> Result<Self> {
-        let (video, codec) = match quality {
-            ViewQuality::Original => (&broadcast.video, broadcast.codec),
-            ViewQuality::Economy => (&broadcast.economy_video, Codec::Vp8),
+impl VideoLayer {
+    fn open(broadcast: &Broadcast, preset: Preset) -> Result<Self> {
+        let download = if cfg!(windows) && matches!(broadcast.codec, Codec::H264Gpu) {
+            "d3d11download ! "
+        } else {
+            ""
         };
+        let encoder = vp8_encoder(preset, 2);
+        let Preset {
+            width, height, fps, ..
+        } = preset;
+        let bin = gst::parse::bin_from_description(
+            &format!(
+                "queue name=layer_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+                 {download}videorate drop-only=true max-rate={fps} ! \
+                 videoconvertscale ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 ! \
+                 {encoder}"
+            ),
+            true,
+        )?;
+        let input = bin
+            .static_pad("sink")
+            .context("Entrada do perfil indisponível.")?;
+        let output = bin
+            .by_name("layer_queue")
+            .and_then(|queue| queue.static_pad("src"))
+            .context("Fila do perfil indisponível.")?;
+        // PipeWire can negotiate variable-rate video. Enforce the limit even
+        // when videorate has no fixed rate to use.
+        let period = Duration::from_secs(1) / fps;
+        let next_frame = Mutex::new(None);
+        output
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                let now = Instant::now();
+                let mut next_frame = next_frame.lock().unwrap();
+                let deadline = next_frame.get_or_insert(now);
+                if now < *deadline {
+                    return gst::PadProbeReturn::Drop;
+                }
+                *deadline = (*deadline + period).max(now + period / 2);
+                gst::PadProbeReturn::Ok
+            })
+            .context("Não foi possível configurar o limite de FPS.")?;
+        let tee = gst::ElementFactory::make("tee")
+            .property("allow-not-linked", true)
+            .build()?;
+        broadcast.pipeline.add(&bin)?;
+        let mut layer = Self {
+            pipeline: broadcast.pipeline.clone(),
+            source: broadcast.raw_video.clone(),
+            bin,
+            tee,
+            pad: None,
+            preset,
+        };
+        layer.pipeline.add(&layer.tee)?;
+        layer.bin.link(&layer.tee)?;
+        layer.tee.sync_state_with_parent()?;
+        layer.bin.sync_state_with_parent()?;
+        let pad = layer
+            .source
+            .request_pad_simple("src_%u")
+            .context("Vídeo bruto indisponível.")?;
+        layer.pad = Some(pad.clone());
+        pad.link(&input)?;
+        Ok(layer)
+    }
+}
+
+impl Drop for VideoLayer {
+    fn drop(&mut self) {
+        if let Some(pad) = self.pad.take() {
+            if let Some(input) = pad.peer() {
+                let _ = pad.unlink(&input);
+            }
+            self.source.release_request_pad(&pad);
+        }
+        let _ = self.bin.set_state(gst::State::Null);
+        let _ = self.pipeline.remove(&self.bin);
+        if self.tee.parent().is_some() {
+            let _ = self.tee.set_state(gst::State::Null);
+            let _ = self.pipeline.remove(&self.tee);
+        }
+    }
+}
+
+impl Peer {
+    fn add(
+        broadcast: &Broadcast,
+        video: &gst::Element,
+        codec: Codec,
+        quality: ViewQuality,
+        video_layer: Option<Preset>,
+    ) -> Result<Self> {
         let stun = if broadcast.lan {
             String::new()
         } else {
@@ -878,6 +988,7 @@ impl Peer {
             last_state: "pending",
             last_ice_state: None,
             quality,
+            video_layer,
             last_stats: Instant::now(),
             slow_connection_reported: false,
             ended_at: None,
@@ -1145,6 +1256,48 @@ fn fit(mut preset: Preset, width: u32, height: u32) -> Preset {
         preset.height = ((f64::from(height) * scale) as u32 & !1).max(2);
     }
     preset
+}
+
+fn view_preset(original: Preset, quality: ViewQuality) -> Option<Preset> {
+    let mut reduced = Preset {
+        id: "reduzida",
+        ..original
+    };
+    let (width, height) = match quality {
+        ViewQuality::Original => return None,
+        ViewQuality::Economy => {
+            reduced.fps = original.fps.min(24);
+            reduced.kbps = (original.kbps * 45 / 100).clamp(180, 1200);
+            if original.height <= 480 {
+                (640, 360)
+            } else {
+                (854, 480)
+            }
+        }
+        ViewQuality::Custom { resolution, fps } => {
+            if let Some(fps) = fps {
+                reduced.fps = original.fps.min(fps.value());
+            }
+            resolution.map_or((original.width, original.height), |limit| {
+                limit.dimensions()
+            })
+        }
+    };
+    reduced.width = width;
+    reduced.height = height;
+    let mut reduced = fit(reduced, original.width, original.height);
+    if matches!(quality, ViewQuality::Custom { .. }) {
+        let pixels_per_second = |profile: Preset| {
+            f64::from(profile.width) * f64::from(profile.height) * f64::from(profile.fps)
+        };
+        let share = pixels_per_second(reduced) / pixels_per_second(original);
+        if share >= 1.0 {
+            return None;
+        }
+        reduced.kbps =
+            ((f64::from(original.kbps) * share.sqrt()).round() as u32).clamp(180, original.kbps);
+    }
+    Some(reduced)
 }
 
 fn vp8_encoder(preset: Preset, threads: usize) -> String {

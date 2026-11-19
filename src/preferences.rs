@@ -1,17 +1,16 @@
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs,
+    io::{self, Write},
+    path::PathBuf,
+};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::quality::{Performance, VideoProfile};
-
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AudioMode {
-    #[default]
-    System,
-    Application,
-}
+use crate::{
+    quality::{Performance, VideoProfile},
+    signal,
+};
 
 #[derive(Clone, Copy, Default, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,13 +97,12 @@ impl Theme {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub nick: String,
     pub hardware: bool,
-    pub audio_mode: AudioMode,
     pub opus: OpusSettings,
     pub encoder: VideoEncoder,
     pub theme: Theme,
     pub performance: Option<Performance>,
-    pub volume: u32,
     pub auto_watch: bool,
     pub log_directory: Option<PathBuf>,
 }
@@ -112,13 +110,12 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            nick: String::new(),
             hardware: true,
-            audio_mode: AudioMode::System,
             opus: OpusSettings::default(),
             encoder: VideoEncoder::default(),
             theme: Theme::default(),
             performance: None,
-            volume: 100,
             auto_watch: false,
             log_directory: None,
         }
@@ -127,11 +124,8 @@ impl Default for Preferences {
 
 impl Preferences {
     pub fn load() -> Self {
-        let mut settings: Self = settings_file()
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
-        settings.volume = settings.volume.min(150);
+        let mut settings: Self = read_config("config.json");
+        settings.nick = signal::nickname(&settings.nick).unwrap_or_default();
         settings.opus.kbps = settings.opus.kbps.clamp(24, 256);
         settings.log_directory = settings.log_directory.filter(|path| path.is_absolute());
         settings
@@ -144,21 +138,41 @@ impl Preferences {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let path = settings_file()
-            .ok_or_else(|| io::Error::other("Pasta de configuração indisponível."))?;
-        fs::create_dir_all(path.parent().unwrap())?;
-        let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
-        let data = serde_json::to_vec_pretty(self)?;
-        fs::write(&temporary, data)?;
-        if let Err(error) = fs::rename(&temporary, path) {
-            let _ = fs::remove_file(temporary);
-            return Err(error);
-        }
-        Ok(())
+        write_config("config.json", self)
     }
 }
 
-fn settings_file() -> Option<PathBuf> {
+pub fn read_config<T: serde::de::DeserializeOwned + Default>(file: &str) -> T {
+    config_file(file)
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|data| serde_json::from_slice(&data).ok())
+        .unwrap_or_default()
+}
+
+pub fn write_config(file: &str, data: &impl Serialize) -> io::Result<()> {
+    let path =
+        config_file(file).ok_or_else(|| io::Error::other("Pasta de configuração indisponível."))?;
+    fs::create_dir_all(path.parent().unwrap())?;
+    let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let data = serde_json::to_vec_pretty(data)?;
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| {
+        options.open(&temporary)?.write_all(&data)?;
+        fs::rename(&temporary, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
+}
+
+fn config_file(file: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let root = std::env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
@@ -166,5 +180,5 @@ fn settings_file() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|root| root.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    root.map(|root| root.join("janjinha").join("config.json"))
+    root.map(|root| root.join("janjinha").join(file))
 }

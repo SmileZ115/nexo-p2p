@@ -8,20 +8,22 @@ Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.5.1-linux-x86_64.AppImage
-./Janjinha-0.5.1-linux-x86_64.AppImage
+chmod +x Janjinha-0.6.0-linux-x86_64.AppImage
+./Janjinha-0.6.0-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
 
 ## Sala, transmissões e convidados
 
-1. Escolha seu nick e clique em **Criar sala**. Use **Copiar convite** e envie o mesmo link pelo chat para todas as pessoas que quiser convidar.
-2. Seus amigos colam o link em **Entrar em uma sala**. A lista **Ao vivo** mostra as transmissões em andamento, inclusive as que começaram antes de entrarem.
+1. Escolha seu nick e clique em **Criar sala**. O nick fica salvo e pode ser alterado em **Configurações → Perfil**.
+2. Use **Copiar convite**. Seus amigos podem colar o mesmo link em **Entrar em uma sala**.
 3. Qualquer participante pode abrir **Transmitir** na barra inferior e escolher a fonte de vídeo, a qualidade e o áudio. No Wayland, escolha a tela ou janela no seletor do sistema.
-4. Clique no nome de uma transmissão para assistir. Se ativar **Entrar automaticamente** em **Configurações → Geral**, as transmissões disponíveis entram na grade assim que aparecem. Se sair de uma delas manualmente, você pode voltar pela lista **Ao vivo**.
+4. As transmissões ao vivo aparecem na grade com o botão **Assistir à transmissão**. Ative **Entrar automaticamente** em **Configurações → Geral** para iniciar a recepção assim que uma transmissão aparecer.
 
-A sala funciona enquanto o criador estiver conectado. O link dá acesso à sala e é reutilizável enquanto ela estiver aberta. Compartilhe-o com quem você quer convidar. Todos precisam do Janjinha 0.5 ou posterior para entrar pelo link. Em um desktop Linux com a associação `janjinha://` registrada, o link também abre o aplicativo.
+**Salas recentes** guarda as salas que você criou ou visitou. O criador pode reabrir uma sala com o mesmo convite usando as configurações salvas no computador. Os convidados podem voltar quando a sala estiver aberta. Se o endereço de uma sala local mudar, copie o convite atualizado.
+
+Todos precisam do Janjinha 0.5 ou posterior para entrar pelo link. Em um desktop Linux com a associação `janjinha://` registrada, o link também abre o aplicativo.
 
 ### Várias capturas e a grade
 
@@ -29,14 +31,16 @@ Use **+ Nova captura** para transmitir outras telas ou janelas ao mesmo tempo. C
 
 Abra a captura ativa em **Transmitir** e escolha **Trocar vídeo** ou **Trocar áudio**. O Janjinha prepara a fonte e reconecta automaticamente quem já está assistindo. A troca pode interromper o vídeo por alguns segundos.
 
-A grade pode receber até oito transmissões de amigos. Uma transmissão ocupa a área principal e duas dividem o espaço. A grade se reorganiza conforme surgem mais transmissões. Arraste a alça de um cartão para mudar a ordem. Ative **Mostrar minha transmissão na grade** para adicionar uma prévia local silenciosa. Ocultar essa prévia mantém os espectadores conectados.
+A grade pode reproduzir até oito transmissões de amigos ao mesmo tempo. Uma transmissão ocupa a área principal e duas dividem o espaço. A grade se reorganiza conforme surgem mais transmissões. Arraste o título de um cartão para mudar a ordem. Ative **Mostrar minha transmissão na grade** para adicionar uma prévia local silenciosa. Ocultar essa prévia mantém os espectadores conectados.
 
-- **Maximizar** destaca um vídeo. Use **Voltar à grade** para ver os demais e **Tela cheia** para ocupar o monitor. `Esc` sai da tela cheia.
-- **Mutar**, **Ativar som** e **Volume** afetam a transmissão escolhida. O ícone de som na barra do aplicativo silencia todas e preserva o mute e o volume individuais.
-- **Qualidade** permite escolher **Original** ou **Econômica**. A opção econômica reduz a resolução e o bitrate enviados para você. A mudança reconecta apenas o seu vídeo.
+Passe o mouse sobre o vídeo para mostrar os controles.
+
+- **Maximizar na grade** destaca um vídeo e **Tela cheia** ocupa o monitor. Os dois botões aparecem na grade. `Esc` sai da tela cheia.
+- Clique no ícone de áudio para mutar ou reativar o som. Passe o mouse sobre o mesmo ícone para ajustar o volume. O ícone de som na barra do aplicativo silencia todas as transmissões.
+- **Qualidade** oferece **Original**, **Econômica** e limites independentes de resolução e FPS. Os limites personalizados ficam disponíveis quando a sala e o transmissor usam a versão 0.6 ou posterior. Uma mudança de qualidade reconecta a sua recepção.
 - **Abrir PiP** coloca o vídeo em uma janela separada e redimensionável. No Wayland, o compositor controla se ela fica sobre as demais janelas.
 - **Estatísticas** abre um painel compacto com medições disponíveis e opção para copiá-las.
-- **Sair** encerra a recepção daquele vídeo e áudio. Para voltar, selecione a transmissão novamente na sala.
+- **Sair** encerra a recepção e volta a mostrar o botão **Assistir à transmissão** no mesmo cartão.
 
 ### Escolher o áudio
 
@@ -61,7 +65,7 @@ Em **Configurações → Desempenho**, **Testar desempenho** mede a codificaçã
 
 Em **Configurações → Áudio**, escolha o perfil Opus, o bitrate, mono ou estéreo, correção de perdas (FEC) e economia durante o silêncio (DTX). Em **Vídeo**, escolha VP8, OpenH264 ou Automático. O modo automático tenta H.264 por VA-API no Linux e Media Foundation no Windows quando há um codificador compatível.
 
-Cada captura usa um codificador principal e uma conexão por espectador. Quando alguém escolhe **Econômica**, o Janjinha ativa um único codificador adicional compartilhado entre esses espectadores. Em **Interface**, escolha um dos temas claros ou escuros.
+Cada captura usa um codificador principal e uma conexão por espectador. Quem escolhe o mesmo perfil reduzido compartilha um codificador, que só fica ativo enquanto houver espectadores desse perfil. Em **Interface**, escolha um dos temas claros ou escuros.
 
 Os relays comunitários do Iroh conectam os participantes à sala quando necessário. A comunicação da sala é criptografada e transporta presença, catálogo e negociação. O vídeo e o áudio usam a conexão direta WebRTC com auxílio de STUN. O aplicativo dispensa VPN, conta, domínio e hospedagem própria. Alguns NATs, CGNATs ou firewalls podem impedir a conexão direta de mídia. Use `--lan` para montar uma sala na mesma rede e testar sem consultar os serviços externos. [Iroh](https://www.iroh.computer/)
 
@@ -78,7 +82,7 @@ Abra **Estatísticas** no cartão da grade ou nas opções de uma captura ativa 
 | Áudio ausente | Veja o pico de áudio do transmissor e se o espectador recebe buffers. Em **Um aplicativo**, confirme se o som está tocando no fluxo selecionado. |
 | Conexão falha | Se a sala não abrir, confira os eventos `[sala]`. Se ela abrir e o vídeo falhar, compare os candidatos e os estados ICE nos dois logs. |
 
-Os arquivos ficam em `${XDG_STATE_HOME:-~/.local/state}/janjinha/` no Linux e em `%LOCALAPPDATA%\Janjinha\Logs\` no Windows. Em **Configurações**, você pode salvar outro caminho absoluto, além de escolher a fonte de áudio e o volume iniciais. `JANJINHA_LOG_DIR` também permite definir um caminho padrão.
+Os arquivos ficam em `${XDG_STATE_HOME:-~/.local/state}/janjinha/` no Linux e em `%LOCALAPPDATA%\Janjinha\Logs\` no Windows. Em **Configurações → Geral**, você pode salvar outro caminho absoluto. `JANJINHA_LOG_DIR` também permite definir um caminho padrão.
 
 ## Código-fonte
 
@@ -113,7 +117,7 @@ Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os 
 
 ```sh
 python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-root /caminho/do/pipewire
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.5.1-linux-x86_64.AppImage
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.6.0-linux-x86_64.AppImage
 ```
 
 Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O script usa `objdump` para incluir as dependências DLL e os plugins usados.

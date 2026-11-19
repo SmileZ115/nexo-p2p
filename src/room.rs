@@ -1,10 +1,14 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::{Ipv4Addr, Ipv6Addr},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode,
-    endpoint::{Incoming, QuicTransportConfig, RecvStream, SendStream, presets},
+    Endpoint, EndpointAddr, RelayMode, SecretKey,
+    endpoint::{BindOpts, Incoming, QuicTransportConfig, RecvStream, SendStream, presets},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use subtle::ConstantTimeEq;
@@ -16,7 +20,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{diagnostics::Diagnostics, quality::ViewQuality, signal};
+use crate::{
+    diagnostics::Diagnostics,
+    quality::{ViewQuality, ViewSource},
+    signal,
+};
 
 pub const LINK_PREFIX: &str = "janjinha://sala/1/";
 const ALPN: &[u8] = b"janjinha/sala/1";
@@ -33,6 +41,8 @@ pub struct LiveStream {
     #[serde(default)]
     pub revision: u64,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<ViewSource>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -90,8 +100,15 @@ pub enum RoomEvent {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Command {
-    Publish { streams: Vec<LiveStream> },
-    Route { to: Uuid, message: PeerMessage },
+    Publish {
+        streams: Vec<LiveStream>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nick: Option<String>,
+    },
+    Route {
+        to: Uuid,
+        message: PeerMessage,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -100,7 +117,7 @@ struct Join {
     nick: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct Invite {
     host: EndpointAddr,
     access: Uuid,
@@ -133,6 +150,30 @@ impl Invite {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub struct RecentRoom {
+    pub title: String,
+    invite: Invite,
+    owner: Option<RoomOwner>,
+}
+
+impl RecentRoom {
+    pub fn owned(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    pub fn same_room(&self, other: &Self) -> bool {
+        self.invite.host.id == other.invite.host.id && self.invite.access == other.invite.access
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct RoomOwner {
+    key: SecretKey,
+    ipv4_port: Option<u16>,
+    ipv6_port: Option<u16>,
+}
+
 pub struct Room {
     pub id: Uuid,
     pub title: String,
@@ -141,6 +182,7 @@ pub struct Room {
     tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<RoomEvent>,
     announced: Vec<LiveStream>,
+    announced_nick: String,
     invite: Invite,
     endpoint: Endpoint,
     runner: JoinHandle<()>,
@@ -150,7 +192,47 @@ pub struct Room {
 impl Room {
     pub async fn create(title: String, nick: String, lan: bool, log: Diagnostics) -> Result<Self> {
         let title = signal::stream_title(&title).unwrap_or_else(|| format!("Sala de {nick}"));
-        let endpoint = bind(lan, true).await?;
+        let owner = RoomOwner {
+            key: SecretKey::generate(),
+            ipv4_port: None,
+            ipv6_port: None,
+        };
+        Self::host(title, nick, lan, Uuid::new_v4(), owner, log).await
+    }
+
+    pub async fn reopen(
+        recent: RecentRoom,
+        nick: String,
+        lan: bool,
+        log: Diagnostics,
+    ) -> Result<Self> {
+        let Some(owner) = recent.owner else {
+            return Self::join(recent.invite.link()?, nick, lan, log).await;
+        };
+        ensure!(
+            owner.key.public() == recent.invite.host.id,
+            "Identidade da sala salva inválida."
+        );
+        Self::host(
+            recent.title,
+            nick,
+            lan || recent.invite.lan,
+            recent.invite.access,
+            owner,
+            log,
+        )
+        .await
+    }
+
+    async fn host(
+        title: String,
+        nick: String,
+        lan: bool,
+        access: Uuid,
+        owner: RoomOwner,
+        log: Diagnostics,
+    ) -> Result<Self> {
+        let endpoint = bind(lan, Some(&owner)).await?;
         if !lan
             && timeout(Duration::from_secs(7), endpoint.online())
                 .await
@@ -164,13 +246,13 @@ impl Room {
         );
         let invite = Invite {
             host: endpoint.addr(),
-            access: Uuid::new_v4(),
+            access,
             lan,
         };
         let id = Uuid::new_v4();
         let local = Member {
             id,
-            nick,
+            nick: nick.clone(),
             streams: Vec::new(),
         };
         let (tx, inbox) = mpsc::channel(QUEUE);
@@ -184,7 +266,7 @@ impl Room {
             outbox,
             log.clone(),
         ));
-        log.info("sala", "Sala criada.");
+        log.info("sala", "Sala aberta neste aplicativo.");
         Ok(Self {
             id,
             title,
@@ -193,6 +275,7 @@ impl Room {
             tx,
             rx,
             announced: Vec::new(),
+            announced_nick: nick,
             invite,
             endpoint,
             runner,
@@ -202,7 +285,7 @@ impl Room {
 
     pub async fn join(input: String, nick: String, lan: bool, log: Diagnostics) -> Result<Self> {
         let invite = Invite::parse(&input)?;
-        let endpoint = bind(lan || invite.lan, false).await?;
+        let endpoint = bind(lan || invite.lan, None).await?;
         let (connection, mut send, mut recv, id, title) = timeout(JOIN_TIMEOUT, async {
             let connection = endpoint
                 .connect(invite.host.clone(), ALPN)
@@ -213,7 +296,7 @@ impl Room {
                 &mut send,
                 &Join {
                     access: invite.access,
-                    nick,
+                    nick: nick.clone(),
                 },
             )
             .await?;
@@ -250,12 +333,13 @@ impl Room {
         });
         Ok(Self {
             id,
-            title,
+            title: signal::stream_title(&title).unwrap_or_else(|| "Sala".into()),
             creator: false,
             members: Vec::new(),
             tx,
             rx,
             announced: Vec::new(),
+            announced_nick: nick,
             invite,
             endpoint,
             runner,
@@ -263,29 +347,63 @@ impl Room {
         })
     }
 
-    pub fn invite_link(&self) -> Result<String> {
+    fn current_invite(&self) -> Invite {
         if self.creator {
             Invite {
                 host: self.endpoint.addr(),
                 access: self.invite.access,
                 lan: self.invite.lan,
             }
-            .link()
         } else {
-            self.invite.link()
+            self.invite.clone()
         }
     }
 
-    pub fn publish(&mut self, streams: Vec<LiveStream>) {
-        if streams != self.announced
+    pub fn invite_link(&self) -> Result<String> {
+        self.current_invite().link()
+    }
+
+    pub fn bookmark(&self) -> RecentRoom {
+        let owner = self.creator.then(|| {
+            let sockets = self.endpoint.bound_sockets();
+            RoomOwner {
+                key: self.endpoint.secret_key().clone(),
+                ipv4_port: sockets
+                    .iter()
+                    .find(|addr| addr.is_ipv4())
+                    .map(|addr| addr.port()),
+                ipv6_port: sockets
+                    .iter()
+                    .find(|addr| addr.is_ipv6())
+                    .map(|addr| addr.port()),
+            }
+        });
+        RecentRoom {
+            title: self.title.clone(),
+            invite: self.current_invite(),
+            owner,
+        }
+    }
+
+    pub async fn close(mut self) {
+        self.runner.abort();
+        let _ = (&mut self.runner).await;
+        self.endpoint.close().await;
+    }
+
+    pub fn publish(&mut self, streams: Vec<LiveStream>, nick: &str) {
+        let new_nick = (nick != self.announced_nick).then(|| nick.to_owned());
+        if (streams != self.announced || new_nick.is_some())
             && self
                 .tx
                 .try_send(Command::Publish {
                     streams: streams.clone(),
+                    nick: new_nick,
                 })
                 .is_ok()
         {
             self.announced = streams;
+            self.announced_nick = nick.to_owned();
         }
     }
 
@@ -307,12 +425,14 @@ impl Room {
 impl Drop for Room {
     fn drop(&mut self) {
         self.runner.abort();
-        let endpoint = self.endpoint.clone();
-        self.runtime.spawn(async move { endpoint.close().await });
+        if !self.endpoint.is_closed() {
+            let endpoint = self.endpoint.clone();
+            self.runtime.spawn(async move { endpoint.close().await });
+        }
     }
 }
 
-async fn bind(lan: bool, serve: bool) -> Result<Endpoint> {
+async fn bind(lan: bool, owner: Option<&RoomOwner>) -> Result<Endpoint> {
     let transport = QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(10))
         .build();
@@ -326,8 +446,19 @@ async fn bind(lan: bool, serve: bool) -> Result<Endpoint> {
     if !lan {
         builder = builder.proxy_from_env();
     }
-    if serve {
-        builder = builder.alpns(vec![ALPN.to_vec()]);
+    if let Some(owner) = owner {
+        builder = builder
+            .alpns(vec![ALPN.to_vec()])
+            .secret_key(owner.key.clone());
+        if owner.ipv4_port.is_some() || owner.ipv6_port.is_some() {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::UNSPECIFIED, owner.ipv4_port.unwrap_or(0)))?
+                .bind_addr_with_opts(
+                    (Ipv6Addr::UNSPECIFIED, owner.ipv6_port.unwrap_or(0)),
+                    BindOpts::default().set_is_required(false),
+                )?;
+        }
     }
     builder
         .bind()
@@ -426,7 +557,7 @@ fn apply(people: &mut BTreeMap<Uuid, Participant>, sender: Uuid, command: Comman
         return false;
     }
     match command {
-        Command::Publish { mut streams } => {
+        Command::Publish { mut streams, nick } => {
             streams.truncate(MAX_STREAMS_PER_MEMBER);
             for stream in &mut streams {
                 stream.title =
@@ -435,11 +566,18 @@ fn apply(people: &mut BTreeMap<Uuid, Participant>, sender: Uuid, command: Comman
             streams.sort_unstable_by_key(|stream| stream.id);
             streams.dedup_by_key(|stream| stream.id);
             let participant = people.get_mut(&sender).unwrap();
-            if participant.member.streams == streams {
-                return false;
+            let member = &mut participant.member;
+            let mut changed = member.streams != streams;
+            if let Some(nick) = nick
+                .as_deref()
+                .and_then(signal::nickname)
+                .filter(|nick| *nick != member.nick)
+            {
+                member.nick = nick;
+                changed = true;
             }
-            participant.member.streams = streams;
-            true
+            member.streams = streams;
+            changed
         }
         Command::Route { to, message } if sender != to => {
             let Some(destination) = people.get(&to) else {
@@ -571,8 +709,9 @@ mod tests {
             id: Uuid::new_v4(),
             title: "Tela".into(),
             revision: 0,
+            video: None,
         };
-        host.publish(vec![first.clone()]);
+        host.publish(vec![first.clone()], "Lia");
         next(&mut host, |packet| matches!(packet, RoomEvent::State { members } if members[0].streams.contains(&first))).await;
         let mut ana = Room::join(link.clone(), "Ana".into(), true, log.clone()).await?;
         let mut bia = Room::join(link, "Bia".into(), true, log).await?;
@@ -582,8 +721,9 @@ mod tests {
             id: Uuid::new_v4(),
             title: "Filme".into(),
             revision: 0,
+            video: None,
         };
-        ana.publish(vec![second.clone()]);
+        ana.publish(vec![second.clone()], "Ana");
         next(&mut bia, |packet| matches!(packet, RoomEvent::State { members } if members.iter().any(|item| item.id == ana.id && item.streams.contains(&second)))).await;
 
         let request = Uuid::new_v4();
@@ -604,6 +744,30 @@ mod tests {
         let departed = ana.id;
         drop(ana);
         next(&mut bia, |packet| matches!(packet, RoomEvent::State { members } if members.len() == 2 && members.iter().all(|item| item.id != departed))).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_saved_room_reopens_with_its_existing_invitation() -> Result<()> {
+        let log = Diagnostics::default();
+        let room = Room::create("Jogo".into(), "Lia".into(), true, log.clone()).await?;
+        let link = room.invite_link()?;
+        let saved: RecentRoom = serde_json::from_slice(&serde_json::to_vec(&room.bookmark())?)?;
+        assert!(saved.owned());
+        room.close().await;
+
+        let mut host = Room::reopen(saved, "Lia".into(), true, log.clone()).await?;
+        let mut guest = Room::join(link, "Ana".into(), true, log).await?;
+        assert!(host.bookmark().same_room(&guest.bookmark()));
+        assert!(!guest.bookmark().owned());
+        guest.publish(Vec::new(), "Bia");
+        next(&mut host, |event| {
+            matches!(event, RoomEvent::State { members }
+            if members.iter().any(|member| member.id == guest.id && member.nick == "Bia"))
+        })
+        .await;
+        guest.close().await;
+        host.close().await;
         Ok(())
     }
 

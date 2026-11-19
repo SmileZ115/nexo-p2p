@@ -13,9 +13,10 @@ use uuid::Uuid;
 
 use crate::{
     Answer, Host, Invitation, Remove, Status, answer, invite_stream,
-    quality::ViewQuality,
+    preferences::{read_config, write_config},
+    quality::{ViewQuality, ViewSource},
     remove,
-    room::{LiveStream, PeerMessage, Room, RoomEvent, StreamKey},
+    room::{LiveStream, PeerMessage, RecentRoom, Room, RoomEvent, StreamKey},
     stop,
 };
 
@@ -26,11 +27,13 @@ use super::{
 };
 
 const WATCH_TIMEOUT: Duration = Duration::from_secs(45);
+const RECENT_LIMIT: usize = 12;
+const RECENT_FILE: &str = "salas.json";
 
-struct Live {
-    key: StreamKey,
-    nick: String,
-    title: String,
+pub(super) struct Live {
+    pub key: StreamKey,
+    pub name: String,
+    pub video: Option<ViewSource>,
     revision: u64,
 }
 
@@ -76,9 +79,14 @@ enum Task {
 }
 
 enum RoomAction {
-    Create,
-    Join,
+    Open(RoomTarget),
     Leave,
+}
+
+enum RoomTarget {
+    Create(String),
+    Invite(String),
+    Recent(RecentRoom),
 }
 
 pub struct Rooms {
@@ -88,6 +96,7 @@ pub struct Rooms {
     rx: mpsc::Receiver<(Uuid, Task)>,
     generation: Uuid,
     room: Option<Room>,
+    recent: Vec<RecentRoom>,
     receptions: HashMap<StreamKey, Reception>,
     transmissions: HashMap<(Uuid, Uuid), Transmission>,
     dismissed: HashSet<StreamKey>,
@@ -101,6 +110,8 @@ pub struct Rooms {
 impl Rooms {
     pub fn new(host: Arc<Host>, runtime: Handle) -> Self {
         let (tx, rx) = mpsc::channel();
+        let mut recent: Vec<RecentRoom> = read_config(RECENT_FILE);
+        recent.truncate(RECENT_LIMIT);
         Self {
             host,
             runtime,
@@ -108,6 +119,7 @@ impl Rooms {
             rx,
             generation: Uuid::new_v4(),
             room: None,
+            recent,
             receptions: HashMap::new(),
             transmissions: HashMap::new(),
             dismissed: HashSet::new(),
@@ -133,33 +145,32 @@ impl Rooms {
         });
     }
 
-    fn open_room(&mut self, ctx: &egui::Context, nick: &str, link: Option<String>) {
+    fn open_room(&mut self, ctx: &egui::Context, nick: &str, target: RoomTarget) {
         self.generation = Uuid::new_v4();
         self.open = true;
         self.busy = true;
         self.error = None;
         self.link.clear();
         let nick = nick.to_owned();
-        let title = self.title.clone();
         let lan = self.host.options.lan;
         let log = self.host.log.clone();
         self.submit(ctx, async move {
-            Task::Opened(match link {
-                Some(link) => Room::join(link, nick, lan, log).await,
-                None => Room::create(title, nick, lan, log).await,
+            Task::Opened(match target {
+                RoomTarget::Create(title) => Room::create(title, nick, lan, log).await,
+                RoomTarget::Invite(link) => Room::join(link, nick, lan, log).await,
+                RoomTarget::Recent(room) => Room::reopen(room, nick, lan, log).await,
             })
         });
     }
 
     pub fn open_invite(&mut self, ctx: &egui::Context, nick: &str, link: String) {
-        self.open_room(ctx, nick, Some(link));
+        self.open_room(ctx, nick, RoomTarget::Invite(link));
     }
 
     fn close_room(&mut self, ctx: &egui::Context, watch: &mut WatchGrid) {
-        self.room.take();
-        for (_, reception) in self.receptions.drain() {
-            watch.remove_remote(ctx, reception.request);
-        }
+        let room = self.room.take();
+        watch.sync_catalogue(ctx, &[]);
+        self.receptions.clear();
         self.transmissions.clear();
         self.dismissed.clear();
         self.generation = Uuid::new_v4();
@@ -170,6 +181,9 @@ impl Rooms {
             .info("sala", "Sala encerrada neste aplicativo.");
         let host = self.host.clone();
         self.submit(ctx, async move {
+            if let Some(room) = room {
+                room.close().await;
+            }
             let _ = stop(State(host)).await;
             Task::Closed
         });
@@ -181,7 +195,6 @@ impl Rooms {
         status: &Status,
         watch: &mut WatchGrid,
         nick: &str,
-        volume: u32,
         auto_watch: bool,
     ) {
         self.prune_transmissions(status);
@@ -200,8 +213,14 @@ impl Rooms {
                     id: stream.id,
                     title: stream.title.clone(),
                     revision: stream.revision,
+                    video: Some(ViewSource {
+                        width: stream.preset.width,
+                        height: stream.preset.height,
+                        fps: stream.preset.fps,
+                    }),
                 })
                 .collect(),
+            nick,
         );
         let mut events = Vec::new();
         while let Some(event) = room.event() {
@@ -227,7 +246,7 @@ impl Rooms {
             return;
         }
         for event in watch.take_events() {
-            self.watch_event(ctx, watch, event, volume);
+            self.watch_event(ctx, watch, event);
         }
         let expired: Vec<_> = self
             .receptions
@@ -254,9 +273,7 @@ impl Rooms {
                     break;
                 }
                 if !self.receptions.contains_key(&live.key) && !self.dismissed.contains(&live.key) {
-                    if let Err(error) =
-                        self.watch_stream(ctx, watch, live.key, volume, ViewQuality::Original)
-                    {
+                    if let Err(error) = self.watch_stream(watch, live.key, ViewQuality::Original) {
                         self.error = Some(error.to_string());
                         break;
                     }
@@ -266,19 +283,13 @@ impl Rooms {
     }
 
     fn reconcile(&mut self, ctx: &egui::Context, status: &Status, watch: &mut WatchGrid) {
-        let live: HashMap<_, _> = self
-            .live()
-            .into_iter()
+        let catalogue = self.live();
+        watch.sync_catalogue(ctx, &catalogue);
+        let live: HashMap<_, _> = catalogue
+            .iter()
             .map(|item| (item.key, item.revision))
             .collect();
-        self.receptions.retain(|key, reception| {
-            if live.contains_key(key) {
-                true
-            } else {
-                watch.remove_remote(ctx, reception.request);
-                false
-            }
-        });
+        self.receptions.retain(|key, _| live.contains_key(key));
         self.dismissed.retain(|key| live.contains_key(key));
         self.prune_transmissions(status);
         let changed: Vec<_> = self
@@ -365,8 +376,8 @@ impl Rooms {
                         owner: member.id,
                         stream: stream.id,
                     },
-                    nick: member.nick.clone(),
-                    title: stream.title.clone(),
+                    name: format!("{} · {}", member.nick, stream.title),
+                    video: stream.video,
                     revision: stream.revision,
                 })
             })
@@ -382,10 +393,8 @@ impl Rooms {
 
     fn watch_stream(
         &mut self,
-        ctx: &egui::Context,
         watch: &mut WatchGrid,
         key: StreamKey,
-        volume: u32,
         quality: ViewQuality,
     ) -> Result<()> {
         let live = self
@@ -393,11 +402,12 @@ impl Rooms {
             .into_iter()
             .find(|item| item.key == key)
             .ok_or_else(|| anyhow!("A transmissão já terminou."))?;
-        if let Some(previous) = self.receptions.get(&key) {
-            if previous.phase != WatchPhase::Failed {
-                return Ok(());
-            }
-            watch.remove_remote(ctx, previous.request);
+        if self
+            .receptions
+            .get(&key)
+            .is_some_and(|previous| previous.phase != WatchPhase::Failed)
+        {
+            return Ok(());
         }
         ensure!(watch.can_join(), "Feche uma transmissão para abrir outra.");
         let request = Uuid::new_v4();
@@ -420,24 +430,19 @@ impl Rooms {
                 revision: live.revision,
             },
         );
-        watch.add_remote(
-            request,
-            key.owner,
-            format!("{} · {}", live.nick, live.title),
-            volume,
-            quality,
-        );
+        watch.start_remote(key, request, quality);
         Ok(())
     }
 
-    fn watch_event(
-        &mut self,
-        ctx: &egui::Context,
-        watch: &mut WatchGrid,
-        event: WatchEvent,
-        volume: u32,
-    ) {
+    fn watch_event(&mut self, ctx: &egui::Context, watch: &mut WatchGrid, event: WatchEvent) {
         let tile = match &event {
+            WatchEvent::Join { key, quality } => {
+                self.error = self
+                    .watch_stream(watch, *key, *quality)
+                    .err()
+                    .map(|error| error.to_string());
+                return;
+            }
             WatchEvent::Answer { tile, .. }
             | WatchEvent::Left { tile, .. }
             | WatchEvent::Failed(tile)
@@ -471,7 +476,7 @@ impl Rooms {
                 self.unwatch(key, tile);
                 self.dismissed.insert(key);
                 if retry {
-                    if let Err(error) = self.watch_stream(ctx, watch, key, volume, quality) {
+                    if let Err(error) = self.watch_stream(watch, key, quality) {
                         self.error = Some(error.to_string());
                     }
                 }
@@ -484,6 +489,7 @@ impl Rooms {
                 self.receptions.get_mut(&key).unwrap().phase = WatchPhase::Failed;
                 self.unwatch(key, tile);
             }
+            WatchEvent::Join { .. } => unreachable!(),
         }
     }
 
@@ -713,6 +719,16 @@ impl Rooms {
                 self.busy = false;
                 match result {
                     Ok(room) => {
+                        let recent = room.bookmark();
+                        self.recent.retain(|item| !item.same_room(&recent));
+                        self.recent.insert(0, recent);
+                        self.recent.truncate(RECENT_LIMIT);
+                        if let Err(error) = write_config(RECENT_FILE, &self.recent) {
+                            let message =
+                                format!("Não foi possível salvar as salas recentes · {error}");
+                            self.host.log.warn("sala", &message);
+                            self.error = Some(message);
+                        }
                         self.room = Some(room);
                         self.open = false;
                     }
@@ -821,18 +837,12 @@ impl Rooms {
         }
     }
 
-    pub fn catalogue(&mut self, ui: &mut egui::Ui, watch: &mut WatchGrid, volume: u32) {
-        let Some((title, participants, own)) = self.room.as_ref().map(|room| {
-            let own = room
-                .members
-                .iter()
-                .find(|member| member.id == room.id)
-                .map(|member| member.streams.clone())
-                .unwrap_or_default();
-            (room.title.clone(), room.members.len(), own)
-        }) else {
+    pub fn header(&mut self, ui: &mut egui::Ui) {
+        let Some(room) = &self.room else {
             return;
         };
+        let title = room.title.clone();
+        let participants = room.members.len();
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(title)
@@ -844,48 +854,6 @@ impl Rooms {
                 self.copy_invite(ui.ctx());
             }
         });
-        let live = self.live();
-        if !live.is_empty() || !own.is_empty() {
-            let mut selected = None;
-            egui::ScrollArea::vertical()
-                .id_salt("ao-vivo")
-                .max_height(92.0)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.weak("Ao vivo");
-                        for item in own {
-                            ui.label(format!("Você · {}", item.title));
-                        }
-                        for item in live {
-                            let watching = self
-                                .receptions
-                                .get(&item.key)
-                                .is_some_and(|state| state.phase != WatchPhase::Failed);
-                            let label = format!("{} · {}", item.nick, item.title);
-                            if ui
-                                .add_enabled(
-                                    !watching && watch.can_join(),
-                                    egui::Button::new(label).selected(watching),
-                                )
-                                .on_hover_text(if watching {
-                                    "Já está na grade"
-                                } else {
-                                    "Assistir"
-                                })
-                                .clicked()
-                            {
-                                selected = Some(item.key);
-                            }
-                        }
-                    });
-                });
-            if let Some(key) = selected {
-                self.error = self
-                    .watch_stream(ui.ctx(), watch, key, volume, ViewQuality::Original)
-                    .err()
-                    .map(|error| error.to_string());
-            }
-        }
         if let Some(error) = self.error.clone() {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -965,7 +933,7 @@ impl Rooms {
                                 .hint_text("Nome da sala (opcional)"),
                         );
                         if ui.add(primary_button(ui, "Criar sala")).clicked() {
-                            action = Some(RoomAction::Create);
+                            action = Some(RoomAction::Open(RoomTarget::Create(self.title.clone())));
                         }
                     });
                     ui.add_space(7.0);
@@ -979,7 +947,28 @@ impl Rooms {
                         )
                         .clicked()
                     {
-                        action = Some(RoomAction::Join);
+                        action = Some(RoomAction::Open(RoomTarget::Invite(self.link.clone())));
+                    }
+                    if !self.recent.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new("Salas recentes").strong());
+                        egui::ScrollArea::vertical()
+                            .max_height(152.0)
+                            .show(ui, |ui| {
+                                for recent in &self.recent {
+                                    ui.horizontal(|ui| {
+                                        let label =
+                                            if recent.owned() { "Reabrir" } else { "Entrar" };
+                                        if ui.small_button(label).clicked() {
+                                            action = Some(RoomAction::Open(RoomTarget::Recent(
+                                                recent.clone(),
+                                            )));
+                                        }
+                                        ui.add(egui::Label::new(&recent.title).truncate())
+                                            .on_hover_text(&recent.title);
+                                    });
+                                }
+                            });
                     }
                 }
                 if let Some(error) = &self.error {
@@ -988,11 +977,7 @@ impl Rooms {
             });
         self.open = open;
         match action {
-            Some(RoomAction::Create) => self.open_room(ctx, nick, None),
-            Some(RoomAction::Join) => {
-                let link = std::mem::take(&mut self.link);
-                self.open_invite(ctx, nick, link);
-            }
+            Some(RoomAction::Open(target)) => self.open_room(ctx, nick, target),
             Some(RoomAction::Leave) => self.close_room(ctx, watch),
             None => {}
         }

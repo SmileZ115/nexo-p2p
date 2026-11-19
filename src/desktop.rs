@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     Host, SourceChange, Start, Status, audio, cancel_capture, display, media,
-    preferences::{AudioMode, OpusMode, Preferences, Theme, VideoEncoder},
+    preferences::{OpusMode, Preferences, Theme, VideoEncoder},
     quality::{Performance, Resolution, VideoProfile},
     signal, start_broadcast, stop_stream,
 };
@@ -48,7 +48,6 @@ struct Desktop {
     video: VideoProfile,
     adaptive: bool,
     change: Option<SourceChange>,
-    nick: String,
     nick_input: String,
     per_app: bool,
     sources: Vec<audio::App>,
@@ -70,6 +69,7 @@ struct Desktop {
 enum SettingsTab {
     #[default]
     General,
+    Profile,
     Audio,
     Video,
     Interface,
@@ -140,9 +140,8 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 video: preferences.recommended(),
                 adaptive: true,
                 change: None,
-                nick: String::new(),
                 nick_input: String::new(),
-                per_app: preferences.audio_mode == AudioMode::Application,
+                per_app: false,
                 preferences,
                 sources: Vec::new(),
                 source: None,
@@ -417,7 +416,7 @@ impl Desktop {
                             .performance
                             .as_ref()
                             .and_then(|report| report.upload_kbps),
-                        nick: self.nick.clone(),
+                        nick: self.preferences.nick.clone(),
                         title: self.title.clone(),
                         hardware: Some(self.preferences.hardware),
                         target: self
@@ -565,7 +564,8 @@ impl Desktop {
             .changed()
         {
             status.preview.set_enabled(preview);
-            self.watch.sync_local(ui.ctx(), &self.status.broadcasts);
+            self.watch
+                .sync_local(ui.ctx(), &self.status.broadcasts, &self.preferences.nick);
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
@@ -617,7 +617,8 @@ impl Desktop {
         if let Ok(session) = self.host.session.try_lock() {
             self.status = session.status();
         }
-        self.watch.sync_local(ctx, &self.status.broadcasts);
+        self.watch
+            .sync_local(ctx, &self.status.broadcasts, &self.preferences.nick);
         if self
             .managed_stream
             .is_some_and(|id| !self.status.broadcasts.iter().any(|item| item.id == id))
@@ -661,11 +662,14 @@ impl Desktop {
                     || enter
                 {
                     if let Some(nick) = nick {
-                        self.nick = nick;
-                        self.nick_input.clear();
-                        if let Some(link) = self.startup_invite.take() {
-                            self.rooms.open_invite(ctx, &self.nick, link);
+                        self.preferences.nick = nick;
+                        if let Err(error) = self.preferences.save() {
+                            self.host.log.warn(
+                                "perfil",
+                                format_args!("Não foi possível salvar o nick · {error}"),
+                            );
                         }
+                        self.nick_input.clear();
                     }
                 }
             });
@@ -686,7 +690,10 @@ impl Desktop {
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.set_min_width(side);
-                            ui.add(egui::Label::new(RichText::new(&self.nick).strong()).truncate());
+                            ui.add(
+                                egui::Label::new(RichText::new(&self.preferences.nick).strong())
+                                    .truncate(),
+                            );
                         },
                     );
                     let transmit_hint = match self.status.broadcasts.len() {
@@ -787,7 +794,7 @@ impl Desktop {
                 ui.set_width(485.0_f32.min((ctx.screen_rect().width() - 36.0).max(250.0)));
                 ui.horizontal_wrapped(|ui| {
                     for (tab, label) in [
-                        (SettingsTab::General, "Geral"), (SettingsTab::Audio, "Áudio"),
+                        (SettingsTab::General, "Geral"), (SettingsTab::Profile, "Perfil"), (SettingsTab::Audio, "Áudio"),
                         (SettingsTab::Video, "Vídeo"), (SettingsTab::Interface, "Interface"),
                         (SettingsTab::Performance, "Desempenho"),
                     ] { ui.selectable_value(&mut settings.tab, tab, label); }
@@ -811,14 +818,12 @@ impl Desktop {
                             .hint_text("Pasta padrão").desired_width(f32::INFINITY));
                         if ui.small_button("Usar pasta padrão").clicked() { settings.log_input.clear(); }
                     }
+                    SettingsTab::Profile => {
+                        ui.label(RichText::new("Nick").strong());
+                        ui.add(egui::TextEdit::singleline(&mut settings.preferences.nick)
+                            .char_limit(24).desired_width(280.0));
+                    }
                     SettingsTab::Audio => {
-                        ui.label(RichText::new("Fonte padrão").strong());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.radio_value(&mut settings.preferences.audio_mode, AudioMode::System, "Sistema inteiro");
-                            ui.radio_value(&mut settings.preferences.audio_mode, AudioMode::Application, "Um aplicativo");
-                        });
-                        ui.add(egui::Slider::new(&mut settings.preferences.volume, 0..=150).suffix("%").text("Volume ao entrar"));
-                        ui.separator();
                         ui.label(RichText::new("Opus · 48 kHz").strong());
                         let opus = &mut settings.preferences.opus;
                         ui.horizontal_wrapped(|ui| {
@@ -874,6 +879,11 @@ impl Desktop {
                 }
                 ui.separator();
                 if ui.add_enabled(settings.testing.is_none(), primary_button(ui, "Salvar")).clicked() {
+                    let Some(nick) = signal::nickname(&settings.preferences.nick) else {
+                        settings.error = Some("Informe um nick para salvar o perfil.".into());
+                        return;
+                    };
+                    settings.preferences.nick = nick;
                     settings.preferences.log_directory = (!settings.log_input.trim().is_empty())
                         .then(|| PathBuf::from(settings.log_input.trim()));
                     let change = if self.preferences.log_directory != settings.preferences.log_directory
@@ -884,7 +894,6 @@ impl Desktop {
                         Ok(()) => {
                             let recommendation_changed = self.preferences.performance != settings.preferences.performance;
                             self.preferences = settings.preferences.clone();
-                            self.per_app = self.preferences.audio_mode == AudioMode::Application;
                             if recommendation_changed { self.video = self.preferences.recommended(); }
                             match self.preferences.save() {
                                 Ok(()) => saved = true,
@@ -919,9 +928,12 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events();
-        if self.nick.is_empty() {
+        if self.preferences.nick.is_empty() {
             self.identity(ctx);
             return;
+        }
+        if let Some(link) = self.startup_invite.take() {
+            self.rooms.open_invite(ctx, &self.preferences.nick, link);
         }
         self.poll(ctx);
         self.watch.update(ctx);
@@ -929,8 +941,7 @@ impl eframe::App for Desktop {
             ctx,
             &self.status,
             &mut self.watch,
-            &self.nick,
-            self.preferences.volume,
+            &self.preferences.nick,
             self.preferences.auto_watch,
         );
         if !self.rooms.active() {
@@ -959,8 +970,7 @@ impl eframe::App for Desktop {
             .show(ctx, |ui| {
                 if self.rooms.active() {
                     if !self.watch.fullscreen() {
-                        self.rooms
-                            .catalogue(ui, &mut self.watch, self.preferences.volume);
+                        self.rooms.header(ui);
                         ui.separator();
                     }
                     self.watch.show(ui);
@@ -979,7 +989,8 @@ impl eframe::App for Desktop {
                 }
             });
         self.watch.show_pip(ctx);
-        self.rooms.dialog(ctx, &self.nick, &mut self.watch);
+        self.rooms
+            .dialog(ctx, &self.preferences.nick, &mut self.watch);
         if self.transmit_open {
             self.transmit_window(ctx);
         }

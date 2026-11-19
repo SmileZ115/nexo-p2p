@@ -15,6 +15,10 @@ pub enum ViewQuality {
     #[default]
     Original,
     Economy,
+    Custom {
+        resolution: Option<Resolution>,
+        fps: Option<ViewFps>,
+    },
 }
 
 impl ViewQuality {
@@ -22,6 +26,36 @@ impl ViewQuality {
         match self {
             Self::Original => "Original",
             Self::Economy => "Econômica",
+            Self::Custom { .. } => "Personalizada",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ViewSource {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewFps {
+    Fps10,
+    Fps15,
+    Fps24,
+    Fps30,
+}
+
+impl ViewFps {
+    pub const ALL: [Self; 4] = [Self::Fps10, Self::Fps15, Self::Fps24, Self::Fps30];
+
+    pub fn value(self) -> u32 {
+        match self {
+            Self::Fps10 => 10,
+            Self::Fps15 => 15,
+            Self::Fps24 => 24,
+            Self::Fps30 => 30,
         }
     }
 }
@@ -47,7 +81,7 @@ impl Resolution {
         Self::P2160,
     ];
 
-    fn dimensions(self) -> (u32, u32) {
+    pub fn dimensions(self) -> (u32, u32) {
         match self {
             Self::P360 => (640, 360),
             Self::P480 => (854, 480),
