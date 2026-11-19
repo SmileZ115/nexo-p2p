@@ -14,14 +14,16 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
+    audio,
     capture::{self, Capture},
     diagnostics::Diagnostics,
     display::Target,
     metrics::{self, Metrics, Sample},
+    quality::{Adaptive, Quality},
     signal::{Kind, Signal},
 };
 
-const STUN: &str = "stun://stun.l.google.com:19302";
+pub const STUN: &str = "stun://stun.l.google.com:19302";
 const MAX_PEERS: usize = 8;
 const INVITE_LIFETIME: Duration = Duration::from_secs(600);
 const ENCODER_TIMEOUT: Duration = Duration::from_secs(4);
@@ -102,26 +104,39 @@ pub struct Broadcast {
     log: Diagnostics,
     metrics: Metrics,
     target: Target,
+    audio_source: &'static str,
+    nick: String,
+    adaptive: Option<Adaptive>,
+    #[cfg(target_os = "linux")]
+    app_audio: Option<audio::AppCapture>,
     _capture: Option<Capture>,
     started: Instant,
 }
 
 #[derive(Serialize)]
 pub struct BroadcastStatus {
-    codec: &'static str,
+    pub codec: &'static str,
     display: usize,
-    preset: Preset,
-    peers: Vec<PeerStatus>,
-    source: &'static str,
-    metrics: Option<Sample>,
+    pub preset: Preset,
+    pub peers: Vec<PeerStatus>,
+    pub source: &'static str,
+    pub audio_source: &'static str,
+    pub metrics: Option<Sample>,
+    pub nick: String,
+    pub target_kbps: u32,
+    pub automatic: bool,
+    pub source_size: (u32, u32),
 }
 
 #[derive(Serialize)]
-struct PeerStatus {
-    id: Uuid,
-    state: &'static str,
+pub struct PeerStatus {
+    pub id: Uuid,
+    pub state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    invite: Option<String>,
+    pub invite: Option<String>,
+    #[serde(skip)]
+    pub network: metrics::Network,
+    pub nick: Option<String>,
 }
 
 struct Peer {
@@ -139,6 +154,9 @@ struct Peer {
     last_ice_state: Option<WebRTCICEConnectionState>,
     last_stats: Instant,
     slow_connection_reported: bool,
+    ended_at: Option<Instant>,
+    network: metrics::SharedNetwork,
+    nick: Option<String>,
 }
 
 pub fn check_runtime(test_pattern: bool) -> Result<()> {
@@ -179,21 +197,42 @@ pub fn configure_portable_runtime() -> Result<()> {
 impl Broadcast {
     pub fn start(
         capture: Capture,
-        mut preset: Preset,
+        audio: audio::Source,
+        quality: Quality,
+        nick: String,
         lan: bool,
         log: Diagnostics,
     ) -> Result<Self> {
         let display = &capture.display;
-        if display.width > 1 && display.height > 1 {
-            let scale = (f64::from(preset.width) / f64::from(display.width))
-                .min(f64::from(preset.height) / f64::from(display.height))
-                .min(1.0);
-            preset.width = ((f64::from(display.width) * scale) as u32 & !1).max(2);
-            preset.height = ((f64::from(display.height) * scale) as u32 & !1).max(2);
-        }
+        let threads = thread::available_parallelism().map_or(2, usize::from);
+        #[cfg(windows)]
+        let gpu =
+            matches!(display.target, Target::Windows { .. }) && h264_encoder(PRESETS[1]).is_some();
+        #[cfg(not(windows))]
+        let gpu = false;
+        let preset = fit(quality.initial(gpu, threads), display.width, display.height);
 
-        let open = |video: &str, audio: &str, codec| {
-            Self::open(video, audio, codec, preset, &capture, lan, log.clone())
+        let test = matches!(display.target, Target::Test);
+        let audio_pipeline = if test {
+            "audiotestsrc name=capture_audio is-live=true freq=440 volume=0.15".into()
+        } else {
+            audio
+                .pipeline()
+                .context("Falha ao configurar a fonte de áudio")?
+        };
+        let audio_label = if test { "tom de teste" } else { audio.label() };
+        let open = |video: &str, codec, preset| {
+            Self::open(
+                video,
+                &audio_pipeline,
+                &audio,
+                audio_label,
+                codec,
+                preset,
+                &capture,
+                lan,
+                log.clone(),
+            )
         };
         let mut broadcast = match display.target {
             Target::Test => {
@@ -204,27 +243,13 @@ impl Broadcast {
                     preset.fps,
                     vp8_encoder(preset),
                 );
-                open(
-                    &video,
-                    "audiotestsrc name=capture_audio is-live=true freq=440 volume=0.15",
-                    Codec::Vp8,
-                )?
+                open(&video, Codec::Vp8, preset)?
             }
             #[cfg(windows)]
             Target::Windows { handle } => {
-                let audio = format!(
-                    "{} name=capture_audio loopback=true low-latency=true",
-                    Capture::windows_audio()
-                );
-                let video = format!(
-                    "d3d11screencapturesrc name=capture_video capture-api=dxgi show-cursor=true monitor-handle={handle} ! \
-                     video/x-raw(memory:D3D11Memory),framerate={}/1 ! \
-                     queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! d3d11convert ! \
-                     video/x-raw(memory:D3D11Memory),format=NV12,width={},height={},pixel-aspect-ratio=1/1",
-                    preset.fps, preset.width, preset.height,
-                );
                 let gpu = h264_encoder(preset).and_then(|encoder| {
-                    match open(&format!("{video} ! {encoder}"), &audio, Codec::H264) {
+                    let video = windows_video(handle, preset);
+                    match open(&format!("{video} ! {encoder}"), Codec::H264, preset) {
                         Ok(broadcast) => Some(broadcast),
                         Err(_) => {
                             log.warn("vídeo", "Não foi possível iniciar a codificação H.264 na GPU. Tentando VP8 na CPU.");
@@ -234,47 +259,68 @@ impl Broadcast {
                 });
                 match gpu {
                     Some(broadcast) => broadcast,
-                    None => open(
-                        &format!(
-                            "{video} ! d3d11download ! videoconvert ! {}",
-                            vp8_encoder(preset)
-                        ),
-                        &audio,
-                        Codec::Vp8,
-                    )
-                    .context("Falha ao iniciar a captura da tela ou do áudio do Windows")?,
+                    None => {
+                        let preset = fit(
+                            quality.initial(false, threads),
+                            display.width,
+                            display.height,
+                        );
+                        let video = windows_video(handle, preset);
+                        open(
+                            &format!(
+                                "{video} ! d3d11download ! videoconvert ! {}",
+                                vp8_encoder(preset)
+                            ),
+                            Codec::Vp8,
+                            preset,
+                        )?
+                    }
                 }
             }
             #[cfg(target_os = "linux")]
             Target::X11 { .. } | Target::Wayland => {
                 let source = capture.linux_video()?;
                 let fps = preset.fps;
-                let capture_rate = if display.target.uses_picker() {
-                    format!("videorate drop-only=true max-rate={fps} ! video/x-raw")
+                let (raw_caps, capture_rate) = if display.target.uses_picker() {
+                    (
+                        "video/x-raw".into(),
+                        format!("videorate drop-only=true max-rate={fps} ! "),
+                    )
                 } else {
-                    format!("video/x-raw,framerate={fps}/1")
+                    (format!("video/x-raw,framerate={fps}/1"), String::new())
                 };
                 let video = format!(
-                    "{source} name=capture_video ! {capture_rate} ! \
+                    "{source} name=capture_video ! {raw_caps} ! \
                      queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-                     videoconvertscale add-borders=true ! video/x-raw,format=I420,width={},height={},pixel-aspect-ratio=1/1 ! {}",
+                     {capture_rate}videoconvertscale add-borders=true ! video/x-raw,format=I420,width={},height={},pixel-aspect-ratio=1/1 ! {}",
                     preset.width,
                     preset.height,
                     vp8_encoder(preset),
                 );
-                open(&video, "pulsesrc name=capture_audio device=@DEFAULT_MONITOR@ buffer-time=60000 latency-time=10000", Codec::Vp8)
-                    .context("Falha ao iniciar a captura Linux. Confira a saída de som padrão (PulseAudio ou PipeWire-Pulse) e a sessão gráfica.")?
+                open(&video, Codec::Vp8, preset)?
             }
         };
+        let preset = broadcast.preset;
+        broadcast.nick = nick;
+        broadcast.adaptive = Adaptive::new(quality, preset.kbps);
+        if let Some(adaptive) = &broadcast.adaptive {
+            log.info("desempenho", format_args!(
+                "Automático · núcleos disponíveis={threads} · perfil={} · upload={} · vídeo={} kb/s",
+                preset.id,
+                adaptive.upload_kbps.map_or_else(|| "estimativa inicial".into(), |kbps| format!("{kbps} kb/s")),
+                preset.kbps,
+            ));
+        }
         log.info(
             "captura",
             format_args!(
-                "Iniciada · fonte={} · {}×{} a {} fps · {} · áudio Opus estéreo {} kb/s",
+                "Iniciada · fonte={} · {}×{} a {} fps · {} · áudio={} · Opus estéreo {} kb/s",
                 display.target.name(),
                 preset.width,
                 preset.height,
                 preset.fps,
                 broadcast.codec.label(),
+                audio_label,
                 AUDIO_KBPS
             ),
         );
@@ -284,7 +330,9 @@ impl Broadcast {
 
     fn open(
         video: &str,
-        audio: &str,
+        audio_pipeline: &str,
+        audio: &audio::Source,
+        audio_source: &'static str,
         codec: Codec,
         preset: Preset,
         capture: &Capture,
@@ -294,7 +342,7 @@ impl Broadcast {
         let description = format!(
             "{video} ! tee name=video allow-not-linked=true ! \
              queue max-size-buffers=2 leaky=downstream ! fakesink sync=false async=false \
-             {audio} ! audioconvert ! audioresample ! \
+             {audio_pipeline} ! audioconvert ! audioresample ! \
              capsfilter name=audio_pcm caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 ! \
              opusenc audio-type=generic bitrate={} inband-fec=true packet-loss-percentage=5 ! \
              tee name=audio allow-not-linked=true ! \
@@ -306,17 +354,29 @@ impl Broadcast {
             .map_err(|_| anyhow!("Falha ao montar a captura."))?;
         #[cfg(target_os = "linux")]
         if capture.display.target.uses_picker() {
-            let pad = pipeline
+            let source = pipeline
                 .by_name("capture_video")
-                .and_then(|source| source.static_pad("src"))
                 .context("Fonte PipeWire indisponível.")?;
+            let pad = source
+                .static_pad("src")
+                .context("Saída PipeWire indisponível.")?;
+            // Some portals switch from a zero PTS to an absolute monotonic PTS.
+            // Let PipeWire pace the source and put its frames on our pipeline clock.
+            let properties = gst::Structure::builder("capture")
+                .field("stream.is-live", "false")
+                .build();
+            source.set_property("stream-properties", properties);
             let nominal = gst::ClockTime::from_nseconds(1_000_000_000 / u64::from(preset.fps));
-            // Portal frames can have undefined duration. GStreamer 1.22's
-            // drop-only videorate requires a duration when the rate is variable.
-            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                let time = pad
+                    .parent_element()
+                    .and_then(|source| source.current_running_time());
                 if let Some(buffer) = info.buffer_mut() {
+                    let buffer = buffer.make_mut();
+                    buffer.set_pts(time.unwrap_or(gst::ClockTime::ZERO));
+                    buffer.set_dts(gst::ClockTime::NONE);
                     if buffer.duration().is_none() {
-                        buffer.make_mut().set_duration(nominal);
+                        buffer.set_duration(nominal);
                     }
                 }
                 gst::PadProbeReturn::Ok
@@ -337,6 +397,11 @@ impl Broadcast {
             log,
             metrics,
             target: capture.display.target,
+            audio_source,
+            nick: String::new(),
+            adaptive: None,
+            #[cfg(target_os = "linux")]
+            app_audio: None,
             _capture: None,
             started: Instant::now(),
         };
@@ -346,23 +411,33 @@ impl Broadcast {
             .map_err(|error| {
                 anyhow!(broadcast.media_error().unwrap_or_else(|| error.to_string()))
             })?;
-        let deadline = Instant::now() + ENCODER_TIMEOUT;
+        #[cfg(target_os = "linux")]
+        if !matches!(capture.display.target, Target::Test) {
+            broadcast.app_audio =
+                audio::AppCapture::start(audio, &broadcast.pipeline, broadcast.log.clone())?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = audio;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut ready = (false, false);
         while Instant::now() < deadline {
             if let Some(error) = broadcast.media_error() {
                 bail!("{error}");
             }
-            let ready = |tee: &gst::Element| {
-                tee.static_pad("sink")
-                    .and_then(|pad| pad.current_caps())
-                    .is_some()
-            };
-            if ready(&broadcast.video) && ready(&broadcast.audio) {
+            ready = broadcast.metrics.started();
+            if ready == (true, true) {
                 return Ok(broadcast);
             }
             thread::sleep(Duration::from_millis(20));
         }
+        if !ready.0 {
+            bail!(
+                "A fonte de vídeo ({}) não entregou o primeiro quadro. Confira o seletor do sistema e se a tela está ativa.",
+                broadcast.target.name()
+            );
+        }
         bail!(
-            "A captura não produziu vídeo e áudio a tempo. Confirme se a tela está ativa e se existe uma saída de som padrão."
+            "A fonte de áudio ({audio_source}) não entregou amostras. Confira se a fonte selecionada está disponível."
         );
     }
 
@@ -373,8 +448,8 @@ impl Broadcast {
                 MessageView::Error(error) => {
                     let gst_error = error.error();
                     let label = match error.src().map(|src| src.name()).as_deref() {
-                        Some("capture_video") => "fonte de vídeo",
-                        Some("capture_audio") => "fonte de áudio",
+                        Some("capture_video") => self.target.name(),
+                        Some("capture_audio") => self.audio_source,
                         _ => "pipeline",
                     };
                     let domain = gst_error.domain();
@@ -394,12 +469,25 @@ impl Broadcast {
                     self.log.warn(
                         "gstreamer",
                         format_args!(
-                            "{label}: domínio={domain:?} recurso={:?} fluxo={:?}",
+                            "{label} · {gst_error} · domínio={domain:?} recurso={:?} fluxo={:?}",
                             gst_error.kind::<gst::ResourceError>(),
                             gst_error.kind::<gst::StreamError>()
                         ),
                     );
-                    return Some(format!("{label}: {gst_error}"));
+                    if let Some(debug) = error.debug() {
+                        // These messages are from local media sources. Peer errors stay above.
+                        self.log.warn(
+                            "gstreamer",
+                            debug
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .chars()
+                                .take(450)
+                                .collect::<String>(),
+                        );
+                    }
+                    return Some(format!("Falha na captura ({label}) · {gst_error}"));
                 }
                 MessageView::Warning(warning) => {
                     self.log.warn(
@@ -422,6 +510,46 @@ impl Broadcast {
         for peer in &mut self.peers {
             peer.monitor(&self.log);
         }
+        if let Some(adaptive) = &mut self.adaptive {
+            let mut viewers = 0;
+            let mut loss = 0.0_f64;
+            for peer in self
+                .peers
+                .iter()
+                .filter(|peer| matches!(peer.last_state, "connected" | "connecting"))
+            {
+                viewers += 1;
+                loss = loss.max(
+                    peer.network
+                        .lock()
+                        .unwrap()
+                        .video
+                        .fraction_lost
+                        .unwrap_or(0.0),
+                );
+            }
+            let slow = self.metrics.latest.is_some_and(|sample| {
+                sample.capture_fps * 4 >= self.preset.fps * 3
+                    && sample.encoded_fps * 4 < sample.capture_fps * 3
+            });
+            if let Some((target, reason)) = adaptive.adjust(viewers, loss, slow) {
+                if let Some(encoder) = self.pipeline.by_name("video_encoder") {
+                    match self.codec {
+                        Codec::Vp8 => {
+                            encoder.set_property("target-bitrate", (target * 1000) as i32)
+                        }
+                        #[cfg(windows)]
+                        Codec::H264 => {
+                            encoder.set_property_from_str("bitrate", &target.to_string())
+                        }
+                    }
+                    self.log.info(
+                        "desempenho",
+                        format_args!("Vídeo={target} kb/s · espectadores={viewers} · {reason}"),
+                    );
+                }
+            }
+        }
     }
 
     pub fn status(&self) -> BroadcastStatus {
@@ -431,7 +559,20 @@ impl Broadcast {
             preset: self.preset,
             peers: self.peers.iter().map(Peer::status).collect(),
             source: self.target.name(),
+            audio_source: self.audio_source,
             metrics: self.metrics.latest,
+            nick: self.nick.clone(),
+            target_kbps: self
+                .adaptive
+                .as_ref()
+                .map_or(self.preset.kbps, |auto| auto.target_kbps),
+            automatic: self.adaptive.is_some(),
+            source_size: self
+                ._capture
+                .as_ref()
+                .map_or((self.preset.width, self.preset.height), |capture| {
+                    (capture.display.width, capture.display.height)
+                }),
         }
     }
 
@@ -442,7 +583,7 @@ impl Broadcast {
             "A transmissão aceita até {MAX_PEERS} conexões."
         );
         let mut peer = Peer::add(self)?;
-        let code = peer.create_offer(self.lan, &self.log)?;
+        let code = peer.create_offer(self.lan, &self.nick, &self.log)?;
         peer.offer = Some(code.clone());
         let id = peer.id;
         self.peers.push(peer);
@@ -456,7 +597,7 @@ impl Broadcast {
             .iter_mut()
             .find(|peer| peer.id == answer.id)
             .context("A resposta é de outro convite ou o convite expirou.")?;
-        peer.apply_answer(answer.sdp, self.lan, &self.log)
+        peer.apply_answer(answer.sdp, answer.nick, self.lan, &self.log)
     }
 
     pub fn remove(&mut self, id: Uuid) {
@@ -472,12 +613,20 @@ impl Broadcast {
 
     fn expire_invites(&mut self) {
         self.peers.retain(|peer| {
-            let active = peer.answer.is_some() || peer.created.elapsed() < INVITE_LIFETIME;
+            let active = if peer.answer.is_some() {
+                peer.ended_at
+                    .is_none_or(|ended| ended.elapsed() < Duration::from_secs(30))
+            } else {
+                peer.created.elapsed() < INVITE_LIFETIME
+            };
             if !active {
-                self.log.info(
-                    "webrtc",
-                    format_args!("amigo={} convite expirado", peer.label()),
-                );
+                let reason = if peer.answer.is_some() {
+                    "conexão encerrada"
+                } else {
+                    "convite expirado"
+                };
+                self.log
+                    .info("webrtc", format_args!("amigo={} {reason}", peer.label()));
             }
             active
         });
@@ -486,6 +635,8 @@ impl Broadcast {
 
 impl Drop for Broadcast {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        drop(self.app_audio.take());
         self.peers.clear();
         let _ = self.pipeline.set_state(gst::State::Null);
         if self._capture.is_some() {
@@ -527,6 +678,9 @@ impl Peer {
             last_ice_state: None,
             last_stats: Instant::now(),
             slow_connection_reported: false,
+            ended_at: None,
+            network: Default::default(),
+            nick: None,
         };
         for pad in peer.rtc.sink_pads() {
             let transceiver = pad.property::<WebRTCRTPTransceiver>("transceiver");
@@ -565,7 +719,7 @@ impl Peer {
         Ok(peer)
     }
 
-    fn create_offer(&self, lan: bool, log: &Diagnostics) -> Result<String> {
+    fn create_offer(&self, lan: bool, nick: &str, log: &Diagnostics) -> Result<String> {
         // The payloaders supply the negotiated RTP caps, including H.264 parameters.
         let deadline = Instant::now() + ENCODER_TIMEOUT;
         while self
@@ -596,40 +750,25 @@ impl Peer {
         let offer = reply.get::<WebRTCSessionDescription>("offer")?;
         rtc_request(&self.rtc, "set-local-description", &offer)?;
 
-        let deadline = Instant::now()
-            + if lan {
-                Duration::from_secs(3)
-            } else {
-                ICE_TIMEOUT
-            };
-        while self
-            .rtc
-            .property::<WebRTCICEGatheringState>("ice-gathering-state")
-            != WebRTCICEGatheringState::Complete
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(30));
-        }
-        let description = self
-            .rtc
-            .property::<Option<WebRTCSessionDescription>>("local-description")
-            .context("O convite não tem uma descrição de conexão.")?;
-        let sdp = description.sdp().as_text()?;
-        ensure!(
-            sdp.lines().any(|line| line.starts_with("a=candidate:")),
-            "Nenhum endereço de rede disponível para gerar o convite."
-        );
+        let sdp = local_sdp(&self.rtc, lan)?;
         metrics::report_candidates("convite", &self.label(), &sdp, lan, log);
         Signal {
             id: self.id,
             kind: Kind::Offer,
             sdp,
             lan,
+            nick: Some(nick.to_owned()),
         }
         .encode()
     }
 
-    fn apply_answer(&mut self, sdp: String, lan: bool, log: &Diagnostics) -> Result<()> {
+    fn apply_answer(
+        &mut self,
+        sdp: String,
+        nick: Option<String>,
+        lan: bool,
+        log: &Diagnostics,
+    ) -> Result<()> {
         if let Some(existing) = &self.answer {
             ensure!(
                 existing == &sdp,
@@ -644,6 +783,7 @@ impl Peer {
         metrics::report_candidates("resposta", &self.label(), &sdp, lan, log);
         self.answered_at = Some(Instant::now());
         self.answer = Some(sdp);
+        self.nick = nick;
         self.offer = None;
         Ok(())
     }
@@ -654,6 +794,11 @@ impl Peer {
 
     fn monitor(&mut self, log: &Diagnostics) {
         let state = self.connection_state();
+        if matches!(state, "failed" | "disconnected") {
+            self.ended_at.get_or_insert_with(Instant::now);
+        } else {
+            self.ended_at = None;
+        }
         let ice = self
             .rtc
             .property::<WebRTCICEConnectionState>("ice-connection-state");
@@ -684,7 +829,13 @@ impl Peer {
             self.slow_connection_reported = true;
         }
         if state == "connected" && self.last_stats.elapsed() >= Duration::from_secs(6) {
-            metrics::poll_network(&self.rtc, self.label(), log.clone());
+            metrics::poll_network(
+                &self.rtc,
+                self.label(),
+                log.clone(),
+                self.network.clone(),
+                false,
+            );
             self.last_stats = Instant::now();
         }
     }
@@ -710,6 +861,8 @@ impl Peer {
             id: self.id,
             state,
             invite: self.offer.clone(),
+            network: *self.network.lock().unwrap(),
+            nick: self.nick.clone(),
         }
     }
 }
@@ -729,7 +882,31 @@ impl Drop for Peer {
     }
 }
 
-fn rtc_request(
+pub fn local_sdp(rtc: &gst::Element, lan: bool) -> Result<String> {
+    let deadline = Instant::now()
+        + if lan {
+            Duration::from_secs(3)
+        } else {
+            ICE_TIMEOUT
+        };
+    while rtc.property::<WebRTCICEGatheringState>("ice-gathering-state")
+        != WebRTCICEGatheringState::Complete
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(30));
+    }
+    let description = rtc
+        .property::<Option<WebRTCSessionDescription>>("local-description")
+        .context("O WebRTC não gerou uma descrição da conexão.")?;
+    let sdp = description.sdp().as_text()?;
+    ensure!(
+        sdp.lines().any(|line| line.starts_with("a=candidate:")),
+        "Nenhum endereço de rede disponível para a conexão."
+    );
+    Ok(sdp)
+}
+
+pub fn rtc_request(
     rtc: &gst::Element,
     action: &str,
     arg: &dyn gst::glib::value::ToValue,
@@ -752,12 +929,34 @@ fn rtc_request(
     Ok(reply)
 }
 
+fn fit(mut preset: Preset, width: u32, height: u32) -> Preset {
+    if width > 1 && height > 1 {
+        let scale = (f64::from(preset.width) / f64::from(width))
+            .min(f64::from(preset.height) / f64::from(height))
+            .min(1.0);
+        preset.width = ((f64::from(width) * scale) as u32 & !1).max(2);
+        preset.height = ((f64::from(height) * scale) as u32 & !1).max(2);
+    }
+    preset
+}
+
 fn vp8_encoder(preset: Preset) -> String {
     let threads = thread::available_parallelism().map_or(2, |count| count.get().clamp(1, 4));
     format!(
-        "vp8enc deadline=1 cpu-used=8 threads={threads} target-bitrate={} end-usage=cbr          lag-in-frames=0 keyframe-max-dist={} error-resilient=default",
+        "vp8enc name=video_encoder deadline=1 cpu-used=8 threads={threads} target-bitrate={} end-usage=cbr lag-in-frames=0 keyframe-max-dist={} error-resilient=default",
         preset.kbps * 1000,
         preset.fps,
+    )
+}
+
+#[cfg(windows)]
+fn windows_video(handle: u64, preset: Preset) -> String {
+    format!(
+        "d3d11screencapturesrc name=capture_video capture-api=dxgi show-cursor=true monitor-handle={handle} ! \
+         video/x-raw(memory:D3D11Memory),framerate={}/1 ! \
+         queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! d3d11convert ! \
+         video/x-raw(memory:D3D11Memory),format=NV12,width={},height={},pixel-aspect-ratio=1/1",
+        preset.fps, preset.width, preset.height,
     )
 }
 
@@ -789,6 +988,6 @@ fn h264_encoder(preset: Preset) -> Option<String> {
         }
     }
     Some(format!(
-        "mfh264enc {settings} ! h264parse config-interval=-1 !          video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
+        "mfh264enc name=video_encoder {settings} ! h264parse config-interval=-1 ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
     ))
 }

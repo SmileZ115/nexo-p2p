@@ -1,12 +1,13 @@
 #!/bin/sh
 set -eu
 appdir=${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}
-export NEXO_APPIMAGE=1
-if [ "${LD_LIBRARY_PATH+x}" = x ]; then
-    export NEXO_HOST_LIBRARY_PATH="$LD_LIBRARY_PATH"
-fi
 export LD_LIBRARY_PATH="$appdir/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export GST_PLUGIN_SYSTEM_PATH_1_0="$appdir/usr/lib/gstreamer-1.0"
 export GST_PLUGIN_PATH_1_0=""
 export GST_PLUGIN_SCANNER_1_0="$appdir/usr/libexec/gst-plugin-scanner"
-exec "$appdir/usr/bin/nexo-p2p" "$@"
+if [ -f "$appdir/usr/share/pipewire/client.conf" ]; then
+    export PIPEWIRE_CONFIG_DIR="$appdir/usr/share/pipewire"
+    export PIPEWIRE_MODULE_DIR="$appdir/usr/lib/pipewire-0.3"
+    export SPA_PLUGIN_DIR="$appdir/usr/lib/spa-0.2"
+fi
+exec "$appdir/usr/bin/janjinha" "$@"

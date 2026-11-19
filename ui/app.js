@@ -35,7 +35,7 @@ async function api(path, data) {
   };
   const response = await fetch("/api/" + path, request);
   const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.error || "O Nexo P2P não conseguiu concluir a operação.");
+  if (!response.ok) throw new Error(result.error || "O Janjinha não conseguiu concluir a operação.");
   return result;
 }
 
@@ -225,7 +225,7 @@ ui.exit.addEventListener("click", () => perform(async () => {
   leaving = true;
   status = { broadcast: null, error: null };
   notice("");
-}, "Encerrando o Nexo P2P…"));
+}, "Encerrando a Janjinha…"));
 
 async function updateDiagnostics() {
   try {
@@ -261,7 +261,7 @@ async function init() {
     ));
     if (!displays.length) {
       ui.display.add(new Option("Nenhuma tela disponível", ""));
-      notice("Nenhuma tela disponível. Abra o Nexo P2P a partir da sua sessão gráfica.", true);
+      notice("Nenhuma tela disponível. Abra a Janjinha a partir da sua sessão gráfica.", true);
     }
     ui.preset.replaceChildren(...presets.map((preset) =>
       new Option(`Até ${preset.height}p · ${preset.fps} fps`, preset.id)

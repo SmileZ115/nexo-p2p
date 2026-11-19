@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the GStreamer components needed by Nexo for a Linux x86-64 AppImage."""
+"""Stage the GStreamer components needed by Janjinha for a Linux x86-64 AppImage."""
 
 import argparse
 from pathlib import Path
@@ -13,8 +13,8 @@ MULTIARCH = "x86_64-linux-gnu"
 NSS_MODULES = ("libsoftokn3.so", "libfreeblpriv3.so", "libfreebl3.so", "libnssdbm3.so", "libnssckbi.so")
 PLUGINS = (
     "app", "audioconvert", "audioresample", "audiotestsrc", "coreelements", "dtls",
-    "nice", "opus", "pipewire", "pulseaudio", "rtp", "rtpmanager", "sctp", "srtp",
-    "videoconvertscale", "videorate", "videotestsrc", "vpx", "webrtc", "ximagesrc",
+    "nice", "openh264", "opus", "pipewire", "pulseaudio", "rtp", "rtpmanager", "sctp", "srtp",
+    "videoconvertscale", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx", "webrtc", "ximagesrc",
 )
 # Audio/video servers and the display belong to the desktop session. Their
 # client libraries stay with the host to match the system's own configuration.
@@ -23,7 +23,7 @@ HOST_LIBRARIES = {
     "librt.so.1", "libresolv.so.2", "libgcc_s.so.1", "libstdc++.so.6", "libpulse.so.0",
     "libpipewire-0.3.so.0", "libX11.so.6", "libXext.so.6", "libXdamage.so.1",
     "libXfixes.so.3", "libxcb.so.1", "libXau.so.6", "libXdmcp.so.6",
-    "libudev.so.1",
+    "libudev.so.1", "libsystemd.so.0", "libselinux.so.1", "libdbus-1.so.3",
 }
 
 
@@ -37,28 +37,37 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("sysroot", type=Path)
     parser.add_argument("appdir", type=Path)
+    parser.add_argument("--pipewire-root", type=Path, help="separate sysroot with a newer PipeWire client")
     args = parser.parse_args()
     root = args.sysroot.resolve()
     app = args.appdir.resolve()
     lib = root / "usr/lib" / MULTIARCH
     lookup = [lib, root / "lib" / MULTIARCH, root / "usr/lib"]
+    pipewire = args.pipewire_root.resolve() if args.pipewire_root else None
+    pipewire_lib = pipewire / "usr/lib" / MULTIARCH if pipewire else lib
+    host_libraries = set(HOST_LIBRARIES)
+    if pipewire:
+        lookup.insert(0, pipewire_lib)
+        host_libraries.remove("libpipewire-0.3.so.0")
     if app.exists():
         parser.error("use a new AppDir so the package only contains these files")
-    for subdir in ("usr/bin", "usr/lib/gstreamer-1.0", "usr/libexec", "usr/share/nexo-p2p"):
+    for subdir in ("usr/bin", "usr/lib/gstreamer-1.0", "usr/libexec", "usr/share/janjinha"):
         (app / subdir).mkdir(parents=True)
 
-    shutil.copy2(args.binary, app / "usr/bin/nexo-p2p")
-    for name in ("AppRun", "nexo-p2p.desktop", "nexo-p2p.png"):
+    shutil.copy2(args.binary, app / "usr/bin/janjinha")
+    for name in ("AppRun", "janjinha.desktop", "janjinha.png"):
         shutil.copy2(HERE / name, app)
     (app / "AppRun").chmod(0o755)
-    shutil.copy2(HERE / "nexo-p2p.png", app / ".DirIcon")
+    shutil.copy2(HERE / "janjinha.png", app / ".DirIcon")
     for document in ("README.md", "TERCEIROS.md"):
-        shutil.copy2(PROJECT / document, app / "usr/share/nexo-p2p")
-    shutil.copy2(PROJECT / "ui/assistir.html", app / "usr/share/nexo-p2p/Nexo-Assistir.html")
-    notices = app / "usr/share/nexo-p2p/Licencas"
+        shutil.copy2(PROJECT / document, app / "usr/share/janjinha")
+    notices = app / "usr/share/janjinha/Licencas"
     notices.mkdir()
     for copyright_file in (root / "usr/share/doc").glob("*/copyright"):
         shutil.copy2(copyright_file, notices / f"{copyright_file.parent.name}.txt")
+    if pipewire:
+        for copyright_file in (pipewire / "usr/share/doc").glob("*/copyright"):
+            shutil.copy2(copyright_file, notices / f"{copyright_file.parent.name}-pipewire.txt")
     for license_file in (root / "usr/share/common-licenses").glob("*"):
         if license_file.is_file():
             shutil.copy2(license_file, notices / f"{license_file.name}.txt")
@@ -67,11 +76,27 @@ def main():
     shutil.copy2(scanner, app / "usr/libexec/gst-plugin-scanner")
     for plugin in PLUGINS:
         name = f"libgst{plugin}.so"
-        shutil.copy2(lib / "gstreamer-1.0" / name, app / "usr/lib/gstreamer-1.0" / name)
+        source = pipewire_lib if plugin == "pipewire" else lib
+        shutil.copy2(source / "gstreamer-1.0" / name, app / "usr/lib/gstreamer-1.0" / name)
 
-    pending = [app / "usr/bin/nexo-p2p", app / "usr/libexec/gst-plugin-scanner",
+    pending = [app / "usr/bin/janjinha", app / "usr/libexec/gst-plugin-scanner",
                *(app / "usr/lib/gstreamer-1.0").glob("*.so")]
-    seen = set(HOST_LIBRARIES)
+    seen = set(host_libraries)
+    if pipewire:
+        (app / "usr/share/pipewire").mkdir()
+        shutil.copy2(pipewire / "usr/share/pipewire/client.conf", app / "usr/share/pipewire")
+        (app / "usr/lib/pipewire-0.3").mkdir()
+        modules = ("adapter", "client-device", "client-node", "metadata", "protocol-native", "session-manager")
+        for module in modules:
+            name = f"pipewire-0.3/libpipewire-module-{module}.so"
+            target = app / "usr/lib" / name
+            shutil.copy2(pipewire_lib / name, target)
+            pending.append(target)
+            seen.add(target.name)
+        for folder in ("audioconvert", "support", "videoconvert"):
+            relative = Path("spa-0.2") / folder
+            shutil.copytree(pipewire_lib / relative, app / "usr/lib" / relative)
+            pending.extend((app / "usr/lib" / relative).glob("*.so"))
     while pending:
         elf = pending.pop()
         for name in dependencies(elf):
@@ -95,7 +120,7 @@ def main():
                     check = extra.with_suffix(".chk")
                     if check.is_file():
                         shutil.copy2(check, app / "usr/lib" / check.name)
-    print(f"{len(seen - HOST_LIBRARIES)} shared libraries and {len(PLUGINS)} GStreamer plugins staged")
+    print(f"{len(seen - host_libraries)} shared libraries and {len(PLUGINS)} GStreamer plugins staged")
 
 
 if __name__ == "__main__":

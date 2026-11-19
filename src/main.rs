@@ -1,9 +1,15 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod audio;
 mod capture;
+mod desktop;
 mod diagnostics;
 mod display;
 mod media;
 mod metrics;
+mod quality;
 mod signal;
+mod viewer;
 
 use std::{
     sync::{Arc, Mutex},
@@ -27,6 +33,7 @@ use uuid::Uuid;
 use capture::Capture;
 use diagnostics::Diagnostics;
 use media::{Broadcast, PRESETS};
+use quality::Quality;
 use signal::{Kind, Signal};
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
@@ -63,6 +70,12 @@ struct Starting {
 struct Start {
     display: usize,
     preset: String,
+    #[serde(default)]
+    upload_kbps: Option<u32>,
+    #[serde(default)]
+    nick: String,
+    #[serde(skip)]
+    audio: audio::Source,
 }
 
 #[derive(Deserialize)]
@@ -141,11 +154,24 @@ fn main() {
         if let Some(path) = log.view().path {
             eprintln!("Log: {path}");
         }
-        eprintln!("Nexo P2P: {error:#}");
+        eprintln!("Janjinha: {error:#}");
         #[cfg(windows)]
         {
-            eprintln!("Pressione Enter para fechar.");
-            let _ = std::io::stdin().read_line(&mut String::new());
+            use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+            let path = log.view().path.unwrap_or_default();
+            let text: Vec<_> = format!("{error:#}\n\n{path}")
+                .encode_utf16()
+                .chain([0])
+                .collect();
+            let title: Vec<_> = "Janjinha".encode_utf16().chain([0]).collect();
+            unsafe {
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    title.as_ptr(),
+                    MB_ICONERROR,
+                )
+            };
         }
         std::process::exit(1);
     }
@@ -173,27 +199,38 @@ fn run(log: Diagnostics) -> Result<()> {
         ),
     );
     media::check_runtime(options.test_pattern)?;
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
-        .build()?
-        .block_on(serve(options, log))
+        .build()?;
+    if options.no_browser {
+        return runtime.block_on(serve(options, log));
+    }
+    let host = make_host(options, String::new(), log);
+    runtime.spawn(monitor(host.clone()));
+    let result = desktop::run(host.clone(), runtime.handle().clone());
+    let _ = host.exit.send(true);
+    runtime.block_on(stop(State(host.clone()))).ok();
+    host.log.info("app", "Sessão encerrada.");
+    result
+}
+
+fn make_host(options: Options, address: String, log: Diagnostics) -> Arc<Host> {
+    Arc::new(Host {
+        options,
+        origin: format!("http://{address}"),
+        address,
+        key: Uuid::new_v4().simple().to_string(),
+        session: Mutex::default(),
+        exit: watch::Sender::new(false),
+        log,
+    })
 }
 
 async fn serve(options: Options, log: Diagnostics) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let address = listener.local_addr()?.to_string();
-    let origin = format!("http://{address}");
-    let (exit, mut done) = watch::channel(false);
-    let host = Arc::new(Host {
-        options,
-        origin,
-        address,
-        key: Uuid::new_v4().simple().to_string(),
-        session: Mutex::default(),
-        exit,
-        log,
-    });
+    let host = make_host(options, listener.local_addr()?.to_string(), log);
+    let mut done = host.exit.subscribe();
     tokio::spawn(monitor(host.clone()));
     let router = Router::new()
         .route("/", get(index))
@@ -213,20 +250,11 @@ async fn serve(options: Options, log: Diagnostics) -> Result<()> {
         .layer(DefaultBodyLimit::max(100_000))
         .layer(middleware::from_fn_with_state(host.clone(), check_request))
         .with_state(host.clone());
-    println!("Nexo P2P — {}", host.origin);
+    println!("Janjinha — {}", host.origin);
     if let Some(path) = host.log.view().path {
         println!("Log: {path}");
     }
     println!("Use Sair no painel ou feche esta janela para encerrar a transmissão.");
-    if !host.options.no_browser {
-        if let Err(error) = open_panel(&host.origin) {
-            host.log.warn(
-                "app",
-                "Não foi possível abrir o navegador. Abra o endereço mostrado no terminal.",
-            );
-            eprintln!("Navegador: {error}");
-        }
-    }
     axum::serve(listener, router)
         .with_graceful_shutdown(async move {
             tokio::select! {
@@ -239,24 +267,6 @@ async fn serve(options: Options, log: Diagnostics) -> Result<()> {
         })
         .await?;
     Ok(())
-}
-
-fn open_panel(url: &str) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("NEXO_APPIMAGE").is_some() {
-        let mut command = std::process::Command::new("xdg-open");
-        command
-            .arg(url)
-            .env_remove("LD_LIBRARY_PATH")
-            .env_remove("GST_PLUGIN_PATH_1_0")
-            .env_remove("GST_PLUGIN_SYSTEM_PATH_1_0")
-            .env_remove("GST_PLUGIN_SCANNER_1_0");
-        if let Some(path) = std::env::var_os("NEXO_HOST_LIBRARY_PATH") {
-            command.env("LD_LIBRARY_PATH", path);
-        }
-        return command.spawn().map(|_| ());
-    }
-    open::that_detached(url)
 }
 
 async fn check_request(State(host): State<Arc<Host>>, request: Request, next: Next) -> Response {
@@ -340,7 +350,7 @@ async fn diagnostics_download(State(host): State<Arc<Host>>) -> Response {
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=nexo-transmissor.log",
+                "attachment; filename=janjinha.log",
             ),
         ],
         host.log.export(),
@@ -369,7 +379,7 @@ async fn start(State(host): State<Arc<Host>>, Json(start): Json<Start>) -> ApiRe
 }
 
 async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<()> {
-    let (display, preset, id, mut cancel) = with_session(host.clone(), move |session, host| {
+    let (display, quality, id, mut cancel) = with_session(host.clone(), move |session, host| {
         session.poll();
         ensure!(!*host.exit.borrow(), "O aplicativo está sendo encerrado.");
         ensure!(
@@ -379,11 +389,8 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<()> {
         let display = display::list(host.options.test_pattern)
             .into_iter()
             .find(|display| display.id == start.display)
-            .context("Essa tela não está disponível. Atualize a página para rever as telas.")?;
-        let preset = *PRESETS
-            .iter()
-            .find(|preset| preset.id == start.preset)
-            .context("Qualidade inválida.")?;
+            .context("Essa tela não está disponível. Atualize a lista de telas.")?;
+        let quality = Quality::select(&start.preset, start.upload_kbps)?;
         let id = Uuid::new_v4();
         let (sender, cancel) = watch::channel(());
         session.error = None;
@@ -396,10 +403,10 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<()> {
             format_args!(
                 "Preparando {} · qualidade={}",
                 display.target.name(),
-                preset.id
+                quality.label()
             ),
         );
-        Ok((display, preset, id, cancel))
+        Ok((display, quality, id, cancel))
     })
     .await?;
 
@@ -413,10 +420,13 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<()> {
         Ok(capture) => {
             let log = host.log.clone();
             let lan = host.options.lan;
-            tokio::task::spawn_blocking(move || Broadcast::start(capture, preset, lan, log))
-                .await
-                .context("Falha interna ao abrir a captura.")
-                .and_then(|result| result)
+            let nick = signal::nickname(&start.nick).unwrap_or_else(|| "Janjinha".into());
+            tokio::task::spawn_blocking(move || {
+                Broadcast::start(capture, start.audio, quality, nick, lan, log)
+            })
+            .await
+            .context("Falha interna ao abrir a captura.")
+            .and_then(|result| result)
         }
         Err(error) => Err(error),
     };
@@ -512,7 +522,7 @@ async fn with_session<T: Send + 'static>(
         let mut session = host
             .session
             .lock()
-            .map_err(|_| anyhow::anyhow!("Reabra o Nexo P2P."))?;
+            .map_err(|_| anyhow::anyhow!("Reabra a Janjinha."))?;
         action(&mut session, &host)
     })
     .await

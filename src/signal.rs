@@ -24,6 +24,18 @@ pub struct Signal {
     pub sdp: String,
     #[serde(default)]
     pub lan: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nick: Option<String>,
+}
+
+pub fn nickname(value: &str) -> Option<String> {
+    let clean: String = value
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(24)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
 }
 
 impl Signal {
@@ -51,10 +63,15 @@ impl Signal {
             .read_to_end(&mut json)
             .context("O código está corrompido.")?;
         ensure!(json.len() <= MAX_DECODED, "Este código é grande demais.");
-        let signal: Self = serde_json::from_slice(&json).context("Código inválido.")?;
+        let mut signal: Self = serde_json::from_slice(&json).context("Código inválido.")?;
+        signal.nick = signal.nick.as_deref().and_then(nickname);
         ensure!(
             signal.kind == kind,
-            "Cole o código de resposta de quem vai assistir."
+            "{}",
+            match kind {
+                Kind::Offer => "Cole o convite de quem vai transmitir.",
+                Kind::Answer => "Cole o código de resposta de quem vai assistir.",
+            }
         );
         ensure!(
             signal.sdp.starts_with("v=0")

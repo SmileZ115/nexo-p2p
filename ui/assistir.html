@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>Nexo P2P — Assistir</title>
+  <title>Janjinha — Assistir</title>
   <style>
     :root {
       color-scheme: dark;
@@ -73,7 +73,7 @@
 <body>
   <header>
     <div class="inner">
-      <div class="brand"><span class="brand-icon" aria-hidden="true"></span>Nexo <span>P2P</span></div>
+      <div class="brand"><span class="brand-icon" aria-hidden="true"></span>Janjinha</div>
       <div class="viewer-actions">
         <button id="download-log" class="quiet small" type="button">Baixar log</button>
         <button id="disconnect" class="quiet small" type="button" hidden>Desconectar</button>
@@ -100,7 +100,7 @@
       </section>
       <section id="connection" class="connection" aria-labelledby="connect-title">
         <h2 id="connect-title">Entrar com convite</h2>
-        <p id="intro">Use o código que seu amigo gerou no Nexo P2P.</p>
+        <p id="intro">Use o código que seu amigo gerou na Janjinha.</p>
         <form id="form">
           <label for="offer">Código do convite</label>
           <textarea id="offer" rows="4" spellcheck="false" maxlength="96000" placeholder="nx1.…" required></textarea>
@@ -148,7 +148,7 @@
       const address = URL.createObjectURL(blob);
       const download = document.createElement("a");
       download.href = address;
-      download.download = "nexo-espectador.log";
+      download.download = "janjinha-espectador.log";
       download.click();
       setTimeout(() => URL.revokeObjectURL(address), 1000);
     });
@@ -188,7 +188,7 @@
       ui.layout.classList.remove("watching");
       ui.connection.hidden = false;
       ui["connect-title"].textContent = "Entrar com convite";
-      ui.intro.textContent = "Use o código que seu amigo gerou no Nexo P2P.";
+      ui.intro.textContent = "Use o código que seu amigo gerou na Janjinha.";
       ui.form.hidden = false;
       ui.connect.disabled = false;
       ui.answer.hidden = true;
@@ -229,7 +229,7 @@
       if (offer?.kind !== "offer" || !/^[0-9a-f-]{36}$/.test(offer.id) ||
           typeof offer.sdp !== "string" || !offer.sdp.startsWith("v=0") ||
           !offer.sdp.includes("\na=candidate:")) {
-        throw new Error("O código precisa ser um convite do Nexo P2P.");
+        throw new Error("O código precisa ser um convite da Janjinha.");
       }
       return offer;
     }

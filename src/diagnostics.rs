@@ -39,7 +39,7 @@ impl Diagnostics {
         let log = Self::default();
         let now = DateTime::<Utc>::from(SystemTime::now());
         let name = format!(
-            "nexo-{}-{}.log",
+            "janjinha-{}-{}.log",
             now.format("%Y%m%d-%H%M%S-%3f"),
             std::process::id()
         );
@@ -47,13 +47,13 @@ impl Diagnostics {
         log.info(
             "app",
             format_args!(
-                "Nexo P2P {} · {}",
+                "Janjinha {} · {}",
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS
             ),
         );
         if log.0.lock().unwrap().disk.is_none() {
-            log.warn("app", "A gravação em arquivo está indisponível. O painel permite baixar o log desta sessão.");
+            log.warn("app", "A gravação em arquivo está indisponível. Copie o log desta sessão pela aba Diagnóstico.");
         }
         log
     }
@@ -142,13 +142,16 @@ impl DiskLog {
 }
 
 fn state_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("NEXO_LOG_DIR").filter(|dir| !dir.is_empty()) {
+    if let Some(dir) = std::env::var_os("JANJINHA_LOG_DIR")
+        .or_else(|| std::env::var_os("NEXO_LOG_DIR"))
+        .filter(|dir| !dir.is_empty())
+    {
         return Some(dir.into());
     }
     #[cfg(windows)]
     {
         return std::env::var_os("LOCALAPPDATA")
-            .map(|dir| PathBuf::from(dir).join("NexoP2P").join("Logs"));
+            .map(|dir| PathBuf::from(dir).join("Janjinha").join("Logs"));
     }
     #[cfg(not(windows))]
     std::env::var_os("XDG_STATE_HOME")
@@ -157,5 +160,5 @@ fn state_dir() -> Option<PathBuf> {
         .or_else(|| {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
         })
-        .map(|dir| dir.join("nexo-p2p"))
+        .map(|dir| dir.join("janjinha"))
 }

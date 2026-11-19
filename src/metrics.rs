@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -41,6 +41,13 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    pub fn started(&self) -> (bool, bool) {
+        (
+            self.counters.encoded.load(Relaxed) > 0,
+            self.counters.audio_buffers.load(Relaxed) > 0,
+        )
+    }
+
     pub fn attach(pipeline: &gst::Pipeline, encoded: &gst::Element) -> Result<Self> {
         let counters = Arc::new(Counters::default());
         let capture = pipeline
@@ -172,47 +179,108 @@ fn probe(
     Ok(())
 }
 
-pub fn poll_network(rtc: &gst::Element, id: String, log: Diagnostics) {
+#[derive(Clone, Copy, Default)]
+pub struct Link {
+    pub rtt_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub lost_packets: Option<i64>,
+    pub fraction_lost: Option<f64>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Network {
+    pub video: Link,
+    pub audio: Link,
+    pub kbps: Option<u32>,
+    traffic: Option<(Instant, u64)>,
+}
+
+pub type SharedNetwork = Arc<Mutex<Network>>;
+
+pub fn poll_network(
+    rtc: &gst::Element,
+    id: String,
+    log: Diagnostics,
+    snapshot: SharedNetwork,
+    incoming: bool,
+) {
+    let expected = if incoming {
+        WebRTCStatsType::InboundRtp
+    } else {
+        WebRTCStatsType::RemoteInboundRtp
+    };
+    let (traffic_kind, bytes_field) = if incoming {
+        (WebRTCStatsType::InboundRtp, "bytes-received")
+    } else {
+        (WebRTCStatsType::OutboundRtp, "bytes-sent")
+    };
     let promise = gst::Promise::with_change_func(move |reply| {
         let Ok(Some(stats)) = reply else { return };
+        let mut network = Network::default();
+        let mut bytes = None::<u64>;
         for (_, value) in stats.iter() {
             let Ok(stream) = value.get::<gst::Structure>() else {
                 continue;
             };
-            if stream.get::<WebRTCStatsType>("type").ok() != Some(WebRTCStatsType::RemoteInboundRtp)
-            {
+            let kind = stream.get::<WebRTCStatsType>("type").ok();
+            if kind == Some(traffic_kind) {
+                if let Ok(value) = stream.get::<u64>(bytes_field) {
+                    bytes = Some(bytes.unwrap_or(0).saturating_add(value));
+                }
+            }
+            if kind != Some(expected) {
                 continue;
             }
-            let media = match stream.get::<&str>("kind").ok() {
-                Some("video") => "vídeo",
-                Some("audio") => "áudio",
-                _ => "mídia",
+            let (media, link) = match stream.get::<&str>("kind").ok() {
+                Some("video") => ("vídeo", &mut network.video),
+                Some("audio") => ("áudio", &mut network.audio),
+                _ => continue,
             };
-            let rtt = milliseconds(&stream, "round-trip-time");
-            let jitter = milliseconds(&stream, "jitter");
-            let lost = stream
-                .get::<i64>("packets-lost")
-                .ok()
-                .map(|n| n.max(0).to_string());
-            if rtt.is_some() || jitter.is_some() || lost.is_some() {
+            *link = Link {
+                rtt_ms: milliseconds(&stream, "round-trip-time"),
+                jitter_ms: milliseconds(&stream, "jitter"),
+                lost_packets: stream.get::<i64>("packets-lost").ok().map(|n| n.max(0)),
+                fraction_lost: stream
+                    .get::<f64>("fraction-lost")
+                    .ok()
+                    .filter(|n| (0.0..=1.0).contains(n)),
+            };
+            if link.rtt_ms.is_some() || link.jitter_ms.is_some() || link.lost_packets.is_some() {
                 log.info(
                     "rede",
                     format_args!(
                         "amigo={id} {media} · RTT={} · jitter={} · pacotes perdidos={}",
-                        rtt.as_deref().unwrap_or("—"),
-                        jitter.as_deref().unwrap_or("—"),
-                        lost.as_deref().unwrap_or("—")
+                        link.rtt_ms
+                            .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms")),
+                        link.jitter_ms
+                            .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms")),
+                        link.lost_packets
+                            .map_or_else(|| "—".into(), |n| n.to_string()),
                     ),
                 );
             }
         }
+        let mut previous = snapshot.lock().unwrap();
+        if let Some(bytes) = bytes {
+            let time = Instant::now();
+            network.traffic = Some((time, bytes));
+            if let Some((start, last)) = previous.traffic {
+                if bytes >= last && time > start {
+                    network.kbps = Some(
+                        ((bytes - last) as f64 * 8.0 / (time - start).as_secs_f64() / 1000.0)
+                            .round() as u32,
+                    );
+                }
+            }
+        }
+        *previous = network;
     });
     rtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
 }
 
-fn milliseconds(stats: &gst::StructureRef, field: &str) -> Option<String> {
+fn milliseconds(stats: &gst::StructureRef, field: &str) -> Option<f64> {
     let seconds = stats.get::<f64>(field).ok()?;
-    (seconds.is_finite() && seconds >= 0.0).then(|| format!("{:.0} ms", 1000.0 * seconds))
+    (seconds.is_finite() && seconds >= 0.0).then_some(1000.0 * seconds)
 }
 
 pub fn report_candidates(side: &str, id: &str, sdp: &str, lan: bool, log: &Diagnostics) {

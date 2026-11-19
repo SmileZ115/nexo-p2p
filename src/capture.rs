@@ -29,32 +29,31 @@ impl Capture {
             Target::Test => {}
             #[cfg(windows)]
             Target::Windows { .. } => {
-                for component in [
-                    "d3d11screencapturesrc",
-                    "d3d11convert",
-                    "d3d11download",
-                    Self::windows_audio(),
-                ] {
+                for component in ["d3d11screencapturesrc", "d3d11convert", "d3d11download"] {
                     require(component)?;
                 }
             }
             #[cfg(target_os = "linux")]
             Target::X11 { .. } => {
                 require("ximagesrc")?;
-                require("pulsesrc")?;
             }
             #[cfg(target_os = "linux")]
             Target::Wayland => {
                 require("pipewiresrc")?;
-                require("pulsesrc")?;
                 log.info("portal", "Solicitando uma tela pelo seletor do sistema.");
                 let (portal, size) = Portal::open().await?;
                 if let Some((width, height)) = size {
                     capture.display.width = width;
                     capture.display.height = height;
                 }
+                log.info(
+                    "portal",
+                    format_args!(
+                        "Tela selecionada · nó PipeWire={} · esperando primeiro quadro",
+                        portal.node_id,
+                    ),
+                );
                 capture.portal = Some(portal);
-                log.info("portal", "Tela selecionada. Acesso ao PipeWire concedido.");
             }
         }
         #[cfg(not(target_os = "linux"))]
@@ -76,21 +75,12 @@ impl Capture {
                     .as_ref()
                     .context("A sessão de captura do Wayland terminou.")?;
                 Ok(format!(
-                    "pipewiresrc fd={} path={} do-timestamp=true keepalive-time=1000",
+                    "pipewiresrc fd={} path={} client-name=Janjinha do-timestamp=true always-copy=true keepalive-time=1000",
                     portal.fd.as_raw_fd(),
                     portal.node_id,
                 ))
             }
             Target::Test => unreachable!("The test pattern does not use a desktop capture source"),
-        }
-    }
-
-    #[cfg(windows)]
-    pub fn windows_audio() -> &'static str {
-        if gst::ElementFactory::find("wasapi2src").is_some() {
-            "wasapi2src"
-        } else {
-            "wasapisrc"
         }
     }
 }

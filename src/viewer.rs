@@ -1,0 +1,517 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail};
+use eframe::egui;
+use gst::prelude::*;
+use gst_video::prelude::*;
+use gst_webrtc::{
+    WebRTCICEConnectionState, WebRTCPeerConnectionState, WebRTCSDPType, WebRTCSessionDescription,
+};
+
+use crate::{
+    diagnostics::Diagnostics,
+    media::{self, STUN, rtc_request},
+    metrics,
+    signal::{Kind, Signal},
+};
+
+#[derive(Default)]
+struct Playback {
+    frame: Mutex<Option<gst::Sample>>,
+    error: Mutex<Option<String>>,
+    frames: AtomicU64,
+    replaced: AtomicU64,
+    audio: AtomicU64,
+    audio_peak: AtomicU32,
+    size: AtomicU64,
+    visible: AtomicBool,
+    audio_output: Mutex<AudioOutput>,
+    video_output: Mutex<VideoOutput>,
+    viewport: Mutex<egui::ViewportId>,
+}
+
+struct VideoOutput {
+    width: i32,
+    elements: Option<(gst::Element, gst::Element)>,
+}
+
+impl Default for VideoOutput {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            elements: None,
+        }
+    }
+}
+
+impl VideoOutput {
+    fn resize(&self) {
+        if let Some((_, filter)) = &self.elements {
+            let caps = gst::Caps::builder("video/x-raw")
+                .field("format", "RGBA")
+                .field("width", gst::IntRange::new(1, self.width))
+                .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
+                .build();
+            filter.set_property("caps", caps);
+        }
+    }
+}
+
+struct AudioOutput {
+    gain: f64,
+    muted: bool,
+    element: Option<gst::Element>,
+}
+
+impl Default for AudioOutput {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            muted: false,
+            element: None,
+        }
+    }
+}
+
+impl AudioOutput {
+    fn apply(&self) {
+        if let Some(element) = &self.element {
+            element.set_property("mute", self.muted);
+            element.set_property("volume", self.gain);
+        }
+    }
+}
+
+pub struct Viewer {
+    pipeline: gst::Pipeline,
+    rtc: gst::Element,
+    playback: Arc<Playback>,
+    id: String,
+    last_state: Option<(WebRTCPeerConnectionState, WebRTCICEConnectionState)>,
+    last_stats: Instant,
+    log: Diagnostics,
+    pub fps: u64,
+    pub audio_buffers: u64,
+    pub audio_dbfs: Option<f64>,
+    pub skipped_frames: u64,
+    pub network: metrics::SharedNetwork,
+}
+
+impl Viewer {
+    pub fn connect(
+        signal: Signal,
+        nick: String,
+        ui: egui::Context,
+        log: Diagnostics,
+    ) -> Result<(Self, String)> {
+        let sdp = gst_sdp::SDPMessage::parse_buffer(signal.sdp.as_bytes())
+            .context("O convite contém dados de conexão inválidos.")?;
+        let description = WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp);
+        let pipeline = gst::Pipeline::builder().name("viewer").build();
+        let rtc = gst::ElementFactory::make("webrtcbin")
+            .property_from_str("bundle-policy", "max-bundle")
+            .property("latency", 120_u32)
+            .build()?;
+        // The viewer starts ICE before the answer has been pasted on the host.
+        // Keep the libnice agent available during that manual exchange.
+        let ice = rtc.property::<gst::glib::Object>("ice-agent");
+        if ice.has_property("agent") {
+            let agent = ice.property::<gst::glib::Object>("agent");
+            if agent.has_property("idle-timeout") {
+                agent.set_property("idle-timeout", 60_000_u32);
+            }
+        }
+        if !signal.lan {
+            rtc.set_property("stun-server", STUN);
+        }
+        pipeline.add(&rtc)?;
+
+        let playback = Arc::new(Playback::default());
+        let weak = pipeline.downgrade();
+        let output = playback.clone();
+        rtc.connect_pad_added(move |_, pad| {
+            if pad.direction() != gst::PadDirection::Src {
+                return;
+            }
+            if let Some(pipeline) = weak.upgrade() {
+                if let Err(error) = attach(&pipeline, pad, &output, &ui) {
+                    *output.error.lock().unwrap() = Some(format!("{error:#}"));
+                }
+            }
+        });
+        let mut viewer = Self {
+            pipeline,
+            rtc,
+            playback,
+            id: signal.id.simple().to_string()[..8].to_owned(),
+            last_state: None,
+            last_stats: Instant::now(),
+            log,
+            fps: 0,
+            audio_buffers: 0,
+            audio_dbfs: None,
+            skipped_frames: 0,
+            network: Default::default(),
+        };
+        viewer.pipeline.set_state(gst::State::Playing)?;
+        metrics::report_candidates(
+            "convite recebido",
+            &viewer.id,
+            &signal.sdp,
+            signal.lan,
+            &viewer.log,
+        );
+        rtc_request(&viewer.rtc, "set-remote-description", &description)?;
+        let reply = rtc_request(&viewer.rtc, "create-answer", &None::<gst::Structure>)?
+            .context("O WebRTC não gerou a resposta.")?;
+        let answer = reply.get::<WebRTCSessionDescription>("answer")?;
+        rtc_request(&viewer.rtc, "set-local-description", &answer)?;
+        let sdp = media::local_sdp(&viewer.rtc, signal.lan)?;
+        metrics::report_candidates("resposta", &viewer.id, &sdp, signal.lan, &viewer.log);
+        let code = Signal {
+            kind: Kind::Answer,
+            sdp,
+            nick: Some(nick),
+            ..signal
+        }
+        .encode()?;
+        viewer.poll()?;
+        Ok((viewer, code))
+    }
+
+    pub fn frame(&self) -> Result<Option<egui::ColorImage>> {
+        let sample = self.playback.frame.lock().unwrap().take();
+        sample.as_ref().map(image).transpose()
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        if self.playback.visible.swap(visible, Relaxed) != visible {
+            if let Some((gate, _)) = &self.playback.video_output.lock().unwrap().elements {
+                gate.set_property("drop", !visible);
+            }
+            if !visible {
+                self.playback.frame.lock().unwrap().take();
+            }
+        }
+    }
+
+    pub fn set_viewport(&self, viewport: egui::ViewportId) {
+        *self.playback.viewport.lock().unwrap() = viewport;
+    }
+
+    pub fn set_render_width(&self, pixels: f32) {
+        // Limit the RGBA conversion and texture upload to the size of the tile.
+        // Coarse steps avoid renegotiation for each pixel when resizing the window.
+        let width = [384, 640, 960, 1280, 1920]
+            .into_iter()
+            .find(|&width| width as f32 >= pixels)
+            .unwrap_or(1920);
+        let mut video = self.playback.video_output.lock().unwrap();
+        if video.width != width {
+            video.width = width;
+            video.resize();
+        }
+    }
+
+    pub fn set_volume(&self, volume: u32, muted: bool) {
+        let mut output = self.playback.audio_output.lock().unwrap();
+        output.gain = f64::from(volume) / 100.0;
+        output.muted = muted;
+        output.apply();
+    }
+
+    pub fn video_size(&self) -> (u32, u32) {
+        let size = self.playback.size.load(Relaxed);
+        ((size >> 32) as u32, size as u32)
+    }
+
+    pub fn connected(&self) -> bool {
+        self.rtc
+            .property::<WebRTCPeerConnectionState>("connection-state")
+            == WebRTCPeerConnectionState::Connected
+    }
+
+    pub fn state(&self) -> &'static str {
+        use WebRTCPeerConnectionState::*;
+        match self
+            .rtc
+            .property::<WebRTCPeerConnectionState>("connection-state")
+        {
+            Connected => "Conectado",
+            Connecting => "Conectando…",
+            Disconnected => "Conexão interrompida",
+            Failed | Closed => "Conexão encerrada",
+            _ => "Aguardando o transmissor aceitar a resposta",
+        }
+    }
+
+    pub fn poll(&mut self) -> Result<()> {
+        if let Some(error) = self.playback.error.lock().unwrap().take() {
+            bail!("{error}");
+        }
+        if let Some(bus) = self.pipeline.bus() {
+            let mut latency_changed = false;
+            for message in bus.iter() {
+                match message.view() {
+                    gst::MessageView::Error(error) => {
+                        let source = error.src().map(|source| source.name()).unwrap_or_default();
+                        if source == "playback_audio" {
+                            bail!("Falha na reprodução de áudio · {}", error.error());
+                        }
+                        self.log.warn(
+                            "recepção",
+                            format_args!(
+                                "amigo={} GStreamer {:?}",
+                                self.id,
+                                error.error().domain()
+                            ),
+                        );
+                        bail!(
+                            "A reprodução foi interrompida. Confira o estado da conexão e os codecs."
+                        );
+                    }
+                    gst::MessageView::Eos(..) => bail!("A transmissão terminou."),
+                    gst::MessageView::Latency(..) => latency_changed = true,
+                    _ => {}
+                }
+            }
+            if latency_changed {
+                self.pipeline.call_async(|pipeline| {
+                    let _ = pipeline.recalculate_latency();
+                });
+            }
+        }
+        let state = self
+            .rtc
+            .property::<WebRTCPeerConnectionState>("connection-state");
+        let ice = self
+            .rtc
+            .property::<WebRTCICEConnectionState>("ice-connection-state");
+        if self.last_state != Some((state, ice)) {
+            if state == WebRTCPeerConnectionState::Connected
+                && self
+                    .last_state
+                    .is_none_or(|(previous, _)| previous != state)
+            {
+                self.last_stats = Instant::now();
+            }
+            self.log.info(
+                "webrtc",
+                format_args!("amigo={} recepção={state:?} · ICE={ice:?}", self.id),
+            );
+            self.last_state = Some((state, ice));
+        }
+        if matches!(
+            state,
+            WebRTCPeerConnectionState::Failed | WebRTCPeerConnectionState::Closed
+        ) {
+            bail!("A conexão P2P foi encerrada. Confira a rede e gere um novo convite.");
+        }
+        let elapsed = self.last_stats.elapsed();
+        if elapsed >= Duration::from_secs(6) && state == WebRTCPeerConnectionState::Connected {
+            let count = self.playback.frames.swap(0, Relaxed);
+            self.fps = (count as f64 / elapsed.as_secs_f64()).round() as u64;
+            let audio = self.playback.audio.swap(0, Relaxed);
+            self.audio_buffers = audio;
+            let peak = self.playback.audio_peak.swap(0, Relaxed);
+            self.audio_dbfs = (peak > 0).then(|| 20.0 * (f64::from(peak) / 32768.0).log10());
+            self.skipped_frames = self.playback.replaced.swap(0, Relaxed);
+            let level = self
+                .audio_dbfs
+                .map_or_else(|| "silêncio".to_owned(), |db| format!("{db:.1} dBFS"));
+            self.log.info(
+                "recepção",
+                format_args!(
+                    "amigo={} vídeo={} fps · quadros substituídos={} · áudio={} buffers · saída={level}",
+                    self.id, self.fps, self.skipped_frames, audio,
+                ),
+            );
+            metrics::poll_network(
+                &self.rtc,
+                self.id.clone(),
+                self.log.clone(),
+                self.network.clone(),
+                true,
+            );
+            self.last_stats = Instant::now();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
+        self.log.info(
+            "recepção",
+            format_args!("amigo={} recepção encerrada", self.id),
+        );
+    }
+}
+
+fn attach(
+    pipeline: &gst::Pipeline,
+    pad: &gst::Pad,
+    output: &Arc<Playback>,
+    ui: &egui::Context,
+) -> Result<()> {
+    let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
+    let format = caps
+        .structure(0)
+        .context("O fluxo recebido não informou o formato.")?;
+    let codec = format
+        .get::<String>("encoding-name")
+        .context("O fluxo recebido não informou o codec.")?;
+    let decode = match codec.as_str() {
+        "VP8" => "rtpvp8depay ! vp8dec",
+        "H264" if gst::ElementFactory::find("openh264dec").is_some() => {
+            "rtph264depay ! h264parse ! openh264dec"
+        }
+        "H264" if gst::ElementFactory::find("avdec_h264").is_some() => {
+            "rtph264depay ! h264parse ! avdec_h264"
+        }
+        "H264" => bail!(
+            "Decodificador H.264 indisponível. Use o pacote da Janjinha ou instale o plugin H.264 do GStreamer."
+        ),
+        "OPUS" => "rtpopusdepay ! opusdec",
+        _ => bail!("O convite trouxe um codec de mídia incompatível."),
+    };
+    let branch = if codec == "OPUS" {
+        let sink = if cfg!(windows) {
+            "wasapi2sink name=playback_audio async=false"
+        } else {
+            // RTP has already been paced by the WebRTC jitter buffer. Write PCM
+            // into the PulseAudio/PipeWire sink as it arrives.
+            "pulsesink name=playback_audio async=false sync=false"
+        };
+        format!(
+            "queue ! {decode} ! audioconvert ! audioresample ! \
+             audio/x-raw,format=S16LE,rate=48000,channels=2 ! volume name=playback_volume ! {sink}"
+        )
+    } else {
+        format!(
+            "queue ! {decode} ! valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
+             videoconvertscale ! capsfilter name=video_size ! \
+             appsink name=frames sync=true async=false max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false"
+        )
+    };
+    let bin = gst::parse::bin_from_description(&branch, true)
+        .context("Falha ao preparar a reprodução.")?;
+    if let Some(sink) = bin.by_name("frames").and_downcast::<gst_app::AppSink>() {
+        let gate = bin
+            .by_name("video_gate")
+            .context("Controle de vídeo indisponível.")?;
+        let filter = bin
+            .by_name("video_size")
+            .context("Ajuste de vídeo indisponível.")?;
+        let counters = Arc::downgrade(output);
+        gate.static_pad("sink")
+            .context("Entrada de vídeo indisponível.")?
+            .add_probe(gst::PadProbeType::BUFFER, move |pad, _| {
+                let Some(counters) = counters.upgrade() else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                if let Some(caps) = pad.current_caps() {
+                    if let Some(format) = caps.structure(0) {
+                        if let (Ok(width), Ok(height)) =
+                            (format.get::<i32>("width"), format.get::<i32>("height"))
+                        {
+                            counters
+                                .size
+                                .store(((width as u64) << 32) | (height as u64), Relaxed);
+                        }
+                    }
+                }
+                counters.frames.fetch_add(1, Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        {
+            let mut video = output.video_output.lock().unwrap();
+            gate.set_property("drop", !output.visible.load(Relaxed));
+            video.elements = Some((gate, filter));
+            video.resize();
+        }
+        let output = output.clone();
+        let ui = ui.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                    if output.visible.load(Relaxed) {
+                        if output.frame.lock().unwrap().replace(sample).is_some() {
+                            output.replaced.fetch_add(1, Relaxed);
+                        }
+                        ui.request_repaint_of(*output.viewport.lock().unwrap());
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+    } else {
+        let element = bin
+            .by_name("playback_volume")
+            .context("Controle de volume indisponível.")?;
+        {
+            let mut audio = output.audio_output.lock().unwrap();
+            audio.element = Some(element);
+            audio.apply();
+        }
+        let output = output.clone();
+        bin.by_name("playback_audio")
+            .and_then(|sink| sink.static_pad("sink"))
+            .context("Saída de áudio indisponível.")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                output.audio.fetch_add(1, Relaxed);
+                if let Some(samples) = info.buffer().and_then(|buffer| buffer.map_readable().ok()) {
+                    let peak = samples
+                        .as_slice()
+                        .chunks_exact(2)
+                        .map(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs())
+                        .max()
+                        .unwrap_or(0);
+                    output.audio_peak.fetch_max(u32::from(peak), Relaxed);
+                }
+                gst::PadProbeReturn::Ok
+            });
+    }
+    pipeline.add(&bin)?;
+    bin.sync_state_with_parent()?;
+    pad.link(
+        &bin.static_pad("sink")
+            .context("Entrada de reprodução indisponível.")?,
+    )?;
+    Ok(())
+}
+
+fn image(sample: &gst::Sample) -> Result<egui::ColorImage> {
+    let caps = sample.caps().context("Formato de vídeo indisponível.")?;
+    let info = gst_video::VideoInfo::from_caps(caps)?;
+    let buffer = sample.buffer().context("Quadro de vídeo vazio.")?;
+    let frame = gst_video::VideoFrameRef::from_buffer_ref_readable(buffer, &info)?;
+    let data = frame.plane_data(0)?;
+    let size = [frame.width() as usize, frame.height() as usize];
+    let row_bytes = size[0] * 4;
+    let stride =
+        usize::try_from(frame.plane_stride()[0]).context("Formato de imagem incompatível.")?;
+    if stride == row_bytes {
+        let pixels = data
+            .get(..row_bytes * size[1])
+            .context("Quadro de vídeo incompleto.")?;
+        return Ok(egui::ColorImage::from_rgba_premultiplied(size, pixels));
+    }
+    let mut pixels = Vec::with_capacity(row_bytes * size[1]);
+    for row in 0..size[1] {
+        let start = row * stride;
+        pixels.extend_from_slice(
+            data.get(start..start + row_bytes)
+                .context("Quadro de vídeo incompleto.")?,
+        );
+    }
+    Ok(egui::ColorImage::from_rgba_premultiplied(size, &pixels))
+}
