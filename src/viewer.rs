@@ -206,12 +206,22 @@ impl Viewer {
         let playback = Arc::new(Playback::default());
         let weak = pipeline.downgrade();
         let output = playback.clone();
+        let id = signal.id.simple().to_string()[..8].to_owned();
+        let receive_log = log.clone();
+        let peer = id.clone();
         rtc.connect_pad_added(move |_, pad| {
             if pad.direction() != gst::PadDirection::Src {
                 return;
             }
             if let Some(pipeline) = weak.upgrade() {
                 if let Err(error) = attach(&pipeline, pad, &output, &ui) {
+                    receive_log.warn(
+                        "recepção",
+                        format_args!(
+                            "amigo={peer} · conexão de {} ao receptor: {error:#}",
+                            pad.name(),
+                        ),
+                    );
                     *output.error.lock().unwrap() = Some(format!("{error:#}"));
                 }
             }
@@ -220,7 +230,7 @@ impl Viewer {
             pipeline,
             rtc,
             playback,
-            id: signal.id.simple().to_string()[..8].to_owned(),
+            id,
             last_state: None,
             last_stats: Instant::now(),
             log,
@@ -338,17 +348,26 @@ impl Viewer {
                 match message.view() {
                     gst::MessageView::Error(error) => {
                         let source = error.src().map(|source| source.name()).unwrap_or_default();
-                        if source == "playback_audio" {
-                            bail!("Falha na reprodução de áudio · {}", error.error());
-                        }
+                        let gst_error = error.error();
+                        let debug = error.debug();
+                        let flow = debug
+                            .as_deref()
+                            .and_then(|details| details.split_once("streaming stopped, reason "))
+                            .and_then(|(_, reason)| reason.split_ascii_whitespace().next())
+                            .unwrap_or("indisponível");
                         self.log.warn(
                             "recepção",
                             format_args!(
-                                "amigo={} GStreamer {:?}",
+                                "amigo={} · elemento={source} · {gst_error} · domínio={:?} · fluxo={:?} · recurso={:?} · motivo={flow}",
                                 self.id,
-                                error.error().domain()
+                                gst_error.domain(),
+                                gst_error.kind::<gst::StreamError>(),
+                                gst_error.kind::<gst::ResourceError>(),
                             ),
                         );
+                        if matches!(source.as_str(), "playback_audio" | "playback_audio_queue") {
+                            bail!("Falha na reprodução de áudio · {gst_error}");
+                        }
                         bail!(
                             "A reprodução foi interrompida. Confira o estado da conexão e os codecs."
                         );
@@ -443,6 +462,62 @@ impl Drop for Viewer {
     }
 }
 
+fn audio_branch(sink: &str) -> String {
+    // Meter and adjust the Opus decoder's S16LE output. Convert after the
+    // volume so the device can negotiate its own mix format and sample rate.
+    format!(
+        "queue name=playback_audio_queue max-size-buffers=6 max-size-bytes=0 max-size-time=60000000 leaky=downstream ! \
+         rtpopusdepay ! opusdec ! volume name=playback_volume ! audioconvert ! audioresample ! {sink}"
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn playback_audio_negotiates_the_output_device_format() -> Result<()> {
+    gst::init()?;
+    let audio = audio_branch(
+        "audio/x-raw,format=F32LE,rate=44100,channels=1 ! fakesink name=device sync=false",
+    );
+    let pipeline = gst::parse::launch(&format!(
+        "audiotestsrc is-live=true num-buffers=24 samplesperbuffer=480 ! \
+         audio/x-raw,format=S16LE,rate=48000,channels=2 ! opusenc frame-size=10 ! rtpopuspay ! {audio}"
+    ))?
+    .downcast::<gst::Pipeline>()
+    .expect("audio playback test pipeline");
+    let result = (|| -> Result<()> {
+        pipeline.set_state(gst::State::Playing)?;
+        let message = pipeline
+            .bus()
+            .unwrap()
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(5),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .context("The audio pipeline did not finish")?;
+        if let gst::MessageView::Error(error) = message.view() {
+            bail!(
+                "Audio playback failed: {} · {:?}",
+                error.error(),
+                error.debug()
+            );
+        }
+        let caps = pipeline
+            .by_name("device")
+            .unwrap()
+            .static_pad("sink")
+            .unwrap()
+            .current_caps()
+            .context("The output device did not negotiate audio")?;
+        let pcm = caps.structure(0).unwrap();
+        assert_eq!(pcm.get::<&str>("format")?, "F32LE");
+        assert_eq!(pcm.get::<i32>("rate")?, 44_100);
+        assert_eq!(pcm.get::<i32>("channels")?, 1);
+        Ok(())
+    })();
+    pipeline.set_state(gst::State::Null)?;
+    result
+}
+
 fn attach(
     pipeline: &gst::Pipeline,
     pad: &gst::Pad,
@@ -456,20 +531,6 @@ fn attach(
     let codec = format
         .get::<String>("encoding-name")
         .context("O fluxo recebido não informou o codec.")?;
-    let decode = match codec.as_str() {
-        "VP8" => "rtpvp8depay ! vp8dec",
-        "H264" if gst::ElementFactory::find("openh264dec").is_some() => {
-            "rtph264depay ! h264parse ! openh264dec"
-        }
-        "H264" if gst::ElementFactory::find("avdec_h264").is_some() => {
-            "rtph264depay ! h264parse ! avdec_h264"
-        }
-        "H264" => bail!(
-            "Decodificador H.264 indisponível. Use o pacote do Janjinha ou instale o plugin H.264 do GStreamer."
-        ),
-        "OPUS" => "rtpopusdepay ! opusdec",
-        _ => bail!("O convite trouxe um codec de mídia incompatível."),
-    };
     let branch = if codec == "OPUS" {
         let sink = if cfg!(windows) {
             "wasapi2sink name=playback_audio async=false low-latency=true processing-deadline=0"
@@ -478,13 +539,23 @@ fn attach(
             // into the PulseAudio/PipeWire sink as it arrives.
             "pulsesink name=playback_audio async=false sync=false buffer-time=40000 latency-time=10000"
         };
-        format!(
-            "queue max-size-buffers=6 max-size-bytes=0 max-size-time=60000000 leaky=downstream ! {decode} ! audioconvert ! audioresample ! \
-             audio/x-raw,format=S16LE,rate=48000,channels=2 ! volume name=playback_volume ! {sink}"
-        )
+        audio_branch(sink)
     } else {
+        let decode = match codec.as_str() {
+            "VP8" => "rtpvp8depay ! vp8dec",
+            "H264" if gst::ElementFactory::find("openh264dec").is_some() => {
+                "rtph264depay ! h264parse ! openh264dec"
+            }
+            "H264" if gst::ElementFactory::find("avdec_h264").is_some() => {
+                "rtph264depay ! h264parse ! avdec_h264"
+            }
+            "H264" => bail!(
+                "Decodificador H.264 indisponível. Use o pacote do Janjinha ou instale o plugin H.264 do GStreamer."
+            ),
+            _ => bail!("O convite trouxe um codec de mídia incompatível."),
+        };
         format!(
-            "queue max-size-buffers=128 max-size-bytes=0 max-size-time=80000000 leaky=downstream ! {decode} ! \
+            "queue name=playback_video_queue max-size-buffers=128 max-size-bytes=0 max-size-time=80000000 leaky=downstream ! {decode} ! \
              valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
              queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
              videoconvertscale ! capsfilter name=video_size ! \
@@ -547,28 +618,28 @@ fn attach(
         let element = bin
             .by_name("playback_volume")
             .context("Controle de volume indisponível.")?;
+        let meter = element
+            .static_pad("src")
+            .context("Medidor de áudio indisponível.")?;
         {
             let mut audio = output.audio_output.lock().unwrap();
             audio.element = Some(element);
             audio.apply();
         }
         let output = output.clone();
-        bin.by_name("playback_audio")
-            .and_then(|sink| sink.static_pad("sink"))
-            .context("Saída de áudio indisponível.")?
-            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                output.audio.fetch_add(1, Relaxed);
-                if let Some(samples) = info.buffer().and_then(|buffer| buffer.map_readable().ok()) {
-                    let peak = samples
-                        .as_slice()
-                        .chunks_exact(2)
-                        .map(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs())
-                        .max()
-                        .unwrap_or(0);
-                    output.audio_peak.fetch_max(u32::from(peak), Relaxed);
-                }
-                gst::PadProbeReturn::Ok
-            });
+        meter.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            output.audio.fetch_add(1, Relaxed);
+            if let Some(samples) = info.buffer().and_then(|buffer| buffer.map_readable().ok()) {
+                let peak = samples
+                    .as_slice()
+                    .chunks_exact(2)
+                    .map(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
+                output.audio_peak.fetch_max(u32::from(peak), Relaxed);
+            }
+            gst::PadProbeReturn::Ok
+        });
     }
     pipeline.add(&bin)?;
     bin.sync_state_with_parent()?;
