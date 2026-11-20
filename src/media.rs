@@ -112,6 +112,7 @@ pub struct Broadcast {
     audio: Option<gst::Element>,
     raw_video: gst::Element,
     video_layers: Vec<VideoLayer>,
+    rate_limit: Option<RateLimit>,
     setup: BroadcastOptions,
     captured_audio: Option<audio::Source>,
     codec: Codec,
@@ -246,6 +247,37 @@ impl FrameRate {
     }
 }
 
+type RateLimit = Arc<Mutex<Option<FrameRate>>>;
+
+fn limit_frame_rate(pad: &gst::Pad, fps: Option<u32>) -> Result<RateLimit> {
+    let limit = Arc::new(Mutex::new(fps.map(FrameRate::new)));
+    let control = limit.clone();
+    let clock = Instant::now();
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        let mut limiter = control.lock().unwrap();
+        let Some(rate) = limiter.as_mut() else {
+            return gst::PadProbeReturn::Ok;
+        };
+        let timestamp = info
+            .buffer()
+            .and_then(|buffer| buffer.pts())
+            .map_or_else(Instant::now, |pts| {
+                clock + Duration::from_nanos(pts.nseconds())
+            });
+        if !rate.accepts(timestamp) {
+            return gst::PadProbeReturn::Drop;
+        }
+        if let Some(buffer) = info.buffer_mut() {
+            buffer
+                .make_mut()
+                .set_duration(gst::ClockTime::from_nseconds(rate.period.as_nanos() as u64));
+        }
+        gst::PadProbeReturn::Ok
+    })
+    .context("Não foi possível configurar o limite de FPS.")?;
+    Ok(limit)
+}
+
 #[cfg(test)]
 #[test]
 fn frame_rate_paces_capture_and_discards_after_a_stall() {
@@ -255,6 +287,11 @@ fn frame_rate_paces_capture_and_discards_after_a_stall() {
         .filter(|frame| rate.accepts(start + Duration::from_nanos(frame * 1_000_000_000 / 60)))
         .count();
     assert_eq!(count, 60);
+    let mut film = FrameRate::new(24);
+    let frames = (0..360)
+        .filter(|frame| film.accepts(start + Duration::from_nanos(frame * 1_000_000_000 / 60)))
+        .count();
+    assert_eq!(frames, 144);
     let after_stall = start + Duration::from_secs(5);
     assert!(rate.accepts(after_stall));
     assert!(!rate.accepts(after_stall + Duration::from_millis(1)));
@@ -503,14 +540,15 @@ impl Broadcast {
                 opus.kbps * 1000,
             )
         });
-        let main_profile = if matches!(options.quality, Quality::Auto { .. }) {
+        let automatic = matches!(options.quality, Quality::Auto { .. });
+        let main_profile = if automatic {
             let scaler = if download.is_empty() {
                 "videoconvertscale"
             } else {
                 "d3d11convert"
             };
             format!(
-                "videorate drop-only=true ! {scaler} ! capsfilter name=main_size caps={} ! ",
+                "{scaler} ! capsfilter name=main_size caps={} ! ",
                 main_caps(preset, codec),
             )
         } else {
@@ -601,6 +639,17 @@ impl Broadcast {
             })
             .context("Falha ao preparar a temporização do PipeWire.")?;
         }
+        // A desktop or camera can send variable-rate video even with a fixed
+        // target. Keep the source caps and pace the encoder on the buffer PTS.
+        let rate_limit = if automatic {
+            let pad = pipeline
+                .by_name("encoder_queue")
+                .and_then(|queue| queue.static_pad("src"))
+                .context("Fila do codificador indisponível.")?;
+            Some(limit_frame_rate(&pad, None)?)
+        } else {
+            None
+        };
         let video = pipeline.by_name("video").context("Vídeo indisponível.")?;
         let metrics = Metrics::attach(&pipeline, &video)?;
         let preview = Preview::attach(&pipeline, options.preview)?;
@@ -613,6 +662,7 @@ impl Broadcast {
                 .by_name("raw_video")
                 .context("Vídeo bruto indisponível.")?,
             video_layers: Vec::new(),
+            rate_limit,
             setup: options.clone(),
             captured_audio: audio.cloned(),
             pipeline,
@@ -818,7 +868,15 @@ impl Broadcast {
                     && (self.preset.width, self.preset.height, self.preset.fps)
                         != (profile.width, profile.height, profile.fps)
                 {
-                    size.set_property_from_str("caps", &main_caps(profile, self.codec));
+                    if (self.preset.width, self.preset.height) != (profile.width, profile.height) {
+                        size.set_property_from_str("caps", &main_caps(profile, self.codec));
+                    }
+                    if self.preset.fps != profile.fps
+                        && let Some(limit) = &self.rate_limit
+                    {
+                        *limit.lock().unwrap() =
+                            (profile.fps < self.nominal.fps).then(|| FrameRate::new(profile.fps));
+                    }
                     self.preset = profile;
                 }
                 self.log.info(
@@ -1041,9 +1099,8 @@ impl VideoLayer {
         } = preset;
         let bin = gst::parse::bin_from_description(
             &format!(
-                "queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-                 {download}videorate drop-only=true ! \
-                 videoconvertscale ! capsfilter name=layer_size caps=video/x-raw,format=I420,width={width},height={height},framerate={fps}/1,pixel-aspect-ratio=1/1 ! \
+                "queue name=layer_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+                 {download}videoconvertscale ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 ! \
                  {encoder}"
             ),
             true,
@@ -1052,30 +1109,10 @@ impl VideoLayer {
             .static_pad("sink")
             .context("Entrada do perfil indisponível.")?;
         let output = bin
-            .by_name("layer_size")
-            .and_then(|size| size.static_pad("src"))
+            .by_name("layer_queue")
+            .and_then(|queue| queue.static_pad("src"))
             .context("Saída do perfil indisponível.")?;
-        // Use media timestamps so the rate limit survives bursts from a live
-        // source without dropping frames merely because they arrived late.
-        let clock = Instant::now();
-        let rate = Mutex::new(FrameRate::new(fps));
-        output
-            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                let allowed = info
-                    .buffer()
-                    .and_then(|buffer| buffer.pts())
-                    .is_none_or(|pts| {
-                        rate.lock()
-                            .unwrap()
-                            .accepts(clock + Duration::from_nanos(pts.nseconds()))
-                    });
-                if allowed {
-                    gst::PadProbeReturn::Ok
-                } else {
-                    gst::PadProbeReturn::Drop
-                }
-            })
-            .context("Não foi possível configurar o limite de FPS.")?;
+        limit_frame_rate(&output, Some(fps))?;
         let tee = gst::ElementFactory::make("tee")
             .property("allow-not-linked", true)
             .build()?;
@@ -1472,8 +1509,8 @@ fn main_caps(preset: Preset, codec: Codec) -> String {
         ""
     };
     format!(
-        "video/x-raw{memory},width={},height={},framerate={}/1,pixel-aspect-ratio=1/1",
-        preset.width, preset.height, preset.fps
+        "video/x-raw{memory},width={},height={},pixel-aspect-ratio=1/1",
+        preset.width, preset.height
     )
 }
 
