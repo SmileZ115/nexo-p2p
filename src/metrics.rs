@@ -192,6 +192,7 @@ pub struct Network {
     pub video: Link,
     pub audio: Link,
     pub kbps: Option<u32>,
+    pub sampled_at: Option<Instant>,
     traffic: Option<(Instant, u64)>,
 }
 
@@ -261,8 +262,9 @@ pub fn poll_network(
             }
         }
         let mut previous = snapshot.lock().unwrap();
+        let time = Instant::now();
+        network.sampled_at = Some(time);
         if let Some(bytes) = bytes {
-            let time = Instant::now();
             network.traffic = Some((time, bytes));
             if let Some((start, last)) = previous.traffic {
                 if bytes >= last && time > start {

@@ -8,8 +8,8 @@ Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.6.0-linux-x86_64.AppImage
-./Janjinha-0.6.0-linux-x86_64.AppImage
+chmod +x Janjinha-0.7.0-linux-x86_64.AppImage
+./Janjinha-0.7.0-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
@@ -17,21 +17,27 @@ Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao
 ## Sala, transmissões e convidados
 
 1. Escolha seu nick e clique em **Criar sala**. O nick fica salvo e pode ser alterado em **Configurações → Perfil**.
-2. Use **Copiar convite**. Seus amigos podem colar o mesmo link em **Entrar em uma sala**.
-3. Qualquer participante pode abrir **Transmitir** na barra inferior e escolher a fonte de vídeo, a qualidade e o áudio. No Wayland, escolha a tela ou janela no seletor do sistema.
+2. Clique na seta de convite no canto inferior direito. O Janjinha mostra **Convite copiado**. Seus amigos podem colar o link em **Entrar em uma sala**.
+3. Abra **Transmitir** para escolher tela, janela ou webcam, além da qualidade e da fonte de áudio. No Wayland, escolha a tela ou janela no seletor do sistema.
 4. As transmissões ao vivo aparecem na grade com o botão **Assistir à transmissão**. Ative **Entrar automaticamente** em **Configurações → Geral** para iniciar a recepção assim que uma transmissão aparecer.
 
 **Salas recentes** guarda as salas que você criou ou visitou. O criador pode reabrir uma sala com o mesmo convite usando as configurações salvas no computador. Os convidados podem voltar quando a sala estiver aberta. Se o endereço de uma sala local mudar, copie o convite atualizado.
 
-Todos precisam do Janjinha 0.5 ou posterior para entrar pelo link. Em um desktop Linux com a associação `janjinha://` registrada, o link também abre o aplicativo.
+O convite curto funciona no Janjinha 0.7 ou posterior. Para quem usa uma versão entre 0.5 e 0.6, clique com o botão direito na seta e escolha **Copiar convite para versões antigas**. Em um desktop Linux com a associação `janjinha://` registrada, o link também abre o aplicativo.
+
+**Configurações → Geral** permite desligar os avisos sonoros de entrada e saída da sala e das suas transmissões.
 
 ### Várias capturas e a grade
 
 Use **+ Nova captura** para transmitir outras telas ou janelas ao mesmo tempo. Cada captura aparece na sala com seu áudio e seus controles de encerramento. O portal Wayland determina quais fontes estão disponíveis. Para compartilhar abas diferentes do navegador, abra cada aba em uma janela própria e selecione essas janelas em capturas separadas.
 
+As webcams compatíveis aparecem na lista **Fonte de vídeo**. O Janjinha usa Video4Linux2 no Linux e Media Foundation no Windows, com formatos RAW e MJPEG. A fonte de áudio é escolhida separadamente.
+
 Abra a captura ativa em **Transmitir** e escolha **Trocar vídeo** ou **Trocar áudio**. O Janjinha prepara a fonte e reconecta automaticamente quem já está assistindo. A troca pode interromper o vídeo por alguns segundos.
 
 A grade pode reproduzir até oito transmissões de amigos ao mesmo tempo. Uma transmissão ocupa a área principal e duas dividem o espaço. A grade se reorganiza conforme surgem mais transmissões. Arraste o título de um cartão para mudar a ordem. Ative **Mostrar minha transmissão na grade** para adicionar uma prévia local silenciosa. Ocultar essa prévia mantém os espectadores conectados.
+
+Use o botão de minimizar no cabeçalho de um cartão que ainda mostra **Assistir à transmissão**. O cartão recolhido tem atalhos para assistir ou expandi-lo.
 
 Passe o mouse sobre o vídeo para mostrar os controles.
 
@@ -65,7 +71,9 @@ Em **Configurações → Desempenho**, **Testar desempenho** mede a codificaçã
 
 Em **Configurações → Áudio**, escolha o perfil Opus, o bitrate, mono ou estéreo, correção de perdas (FEC) e economia durante o silêncio (DTX). Em **Vídeo**, escolha VP8, OpenH264 ou Automático. O modo automático tenta H.264 por VA-API no Linux e Media Foundation no Windows quando há um codificador compatível.
 
-Cada captura usa um codificador principal e uma conexão por espectador. Quem escolhe o mesmo perfil reduzido compartilha um codificador, que só fica ativo enquanto houver espectadores desse perfil. Em **Interface**, escolha um dos temas claros ou escuros.
+Cada captura usa um codificador principal e uma conexão por espectador. A resolução e o FPS escolhidos são individuais. Cada perfil reduzido em uso acrescenta uma codificação compartilhada pelos espectadores daquele perfil. A carga de upload soma as conexões, e o ajuste automático de bitrate leva em conta o upload disponível. Em **Interface**, escolha um dos temas claros ou escuros.
+
+O Janjinha limita a fila de quadros antes da codificação e usa blocos de áudio Opus de 10 ms. O receptor ajusta o buffer WebRTC conforme o jitter e a perda de pacotes. O painel **Estatísticas** mostra o tamanho desse buffer. O atraso até aparecer na tela também depende da captura, da rede, da decodificação e da saída do espectador.
 
 Os relays comunitários do Iroh conectam os participantes à sala quando necessário. A comunicação da sala é criptografada e transporta presença, catálogo e negociação. O vídeo e o áudio usam a conexão direta WebRTC com auxílio de STUN. O aplicativo dispensa VPN, conta, domínio e hospedagem própria. Alguns NATs, CGNATs ou firewalls podem impedir a conexão direta de mídia. Use `--lan` para montar uma sala na mesma rede e testar sem consultar os serviços externos. [Iroh](https://www.iroh.computer/)
 
@@ -117,7 +125,7 @@ Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os 
 
 ```sh
 python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-root /caminho/do/pipewire
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.6.0-linux-x86_64.AppImage
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.7.0-linux-x86_64.AppImage
 ```
 
 Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O script usa `objdump` para incluir as dependências DLL e os plugins usados.

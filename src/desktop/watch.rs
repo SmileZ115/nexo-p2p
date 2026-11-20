@@ -17,7 +17,7 @@ use crate::{
 use super::{
     broadcast_stats, card, primary_button,
     rooms::Live,
-    style::{Icon, bandwidth, control_icon, palette, popup, stats_header},
+    style::{Icon, bandwidth, control_icon, icon, palette, popup, stats_header},
 };
 
 const MAX_STREAMS: usize = 8;
@@ -70,6 +70,7 @@ struct Stream {
     muted: bool,
     mute_all: bool,
     quality: ViewQuality,
+    collapsed: bool,
     volume_open: bool,
     popup: Option<egui::Id>,
 }
@@ -99,6 +100,7 @@ enum LayoutMode {
 
 enum Action {
     Join(StreamKey, ViewQuality),
+    Collapse(Uuid, bool),
     Maximize(Uuid),
     Grid,
     Fullscreen(Uuid),
@@ -155,6 +157,7 @@ impl WatchGrid {
                     muted: true,
                     mute_all: self.mute_all,
                     quality: ViewQuality::Original,
+                    collapsed: false,
                     volume_open: false,
                     popup: None,
                 });
@@ -203,6 +206,7 @@ impl WatchGrid {
                 muted: false,
                 mute_all: self.mute_all,
                 quality: ViewQuality::Original,
+                collapsed: false,
                 volume_open: false,
                 popup: None,
             });
@@ -351,10 +355,15 @@ impl WatchGrid {
                 },
             );
         } else {
-            let height = ui.available_height();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| action = self.grid(ui, height));
+            action = self.collapsed_cards(ui);
+            if self.streams.iter().any(|stream| !stream.is_collapsed()) {
+                let height = ui.available_height();
+                let grid_action = egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.grid(ui, height))
+                    .inner;
+                action = action.or(grid_action);
+            }
         }
         if let Some(action) = action {
             self.apply(ui.ctx(), action);
@@ -404,8 +413,58 @@ impl WatchGrid {
         }
     }
 
+    fn collapsed_cards(&self, ui: &mut egui::Ui) -> Option<Action> {
+        if !self.streams.iter().any(Stream::is_collapsed) {
+            return None;
+        }
+        let mut action = None;
+        let colors = palette(ui.ctx());
+        egui::ScrollArea::horizontal()
+            .id_salt("streams-recolhidas")
+            .max_height(44.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for stream in self.streams.iter().filter(|stream| stream.is_collapsed()) {
+                        ui.push_id(stream.id, |ui| {
+                            egui::Frame::new()
+                                .fill(colors.mantle)
+                                .stroke(egui::Stroke::new(1.0_f32, colors.border))
+                                .corner_radius(8)
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            Vec2::new(162.0, 26.0),
+                                            egui::Label::new(&stream.name).truncate(),
+                                        )
+                                        .on_hover_text(&stream.name);
+                                        if icon(ui, Icon::Play, "Assistir à transmissão", false)
+                                            .clicked()
+                                        {
+                                            action = stream.watch_action();
+                                        }
+                                        if icon(ui, Icon::Restore, "Expandir cartão", false)
+                                            .clicked()
+                                        {
+                                            action = Some(Action::Collapse(stream.id, false));
+                                        }
+                                    });
+                                });
+                        });
+                    }
+                });
+            });
+        ui.add_space(5.0);
+        action
+    }
+
     fn grid(&mut self, ui: &mut egui::Ui, height: f32) -> Option<Action> {
-        let total = self.streams.len();
+        let mut streams: Vec<_> = self
+            .streams
+            .iter_mut()
+            .filter(|stream| !stream.is_collapsed())
+            .collect();
+        let total = streams.len();
         let fitted = ((ui.available_width() / 276.0) as usize).clamp(1, 4);
         let balanced = match total {
             1 => 1,
@@ -418,7 +477,7 @@ impl WatchGrid {
         let gap = 9.0;
         let row_height = ((height - gap * (rows - 1) as f32) / rows as f32).max(190.0);
         let mut action = None;
-        for (row_index, row) in self.streams.chunks_mut(columns).enumerate() {
+        for (row_index, row) in streams.chunks_mut(columns).enumerate() {
             if row_index > 0 {
                 ui.add_space(gap);
             }
@@ -433,17 +492,44 @@ impl WatchGrid {
                             ui.set_min_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 4.0;
                             let top = ui.cursor().top();
-                            ui.dnd_drag_source(ui.id().with("drag"), id, |ui| {
-                                ui.horizontal(|ui| stream.heading(ui));
-                            })
-                            .response
-                            .on_hover_text("Arraste o título para reorganizar a grade");
+                            let minimized = ui
+                                .horizontal(|ui| {
+                                    let title = |ui: &mut egui::Ui| {
+                                        ui.dnd_drag_source(ui.id().with("drag"), id, |ui| {
+                                            stream.heading(ui)
+                                        })
+                                        .response
+                                        .on_hover_text("Arraste o título para reorganizar a grade");
+                                    };
+                                    if matches!(stream.connection, State::Idle) {
+                                        let width = (ui.available_width()
+                                            - 28.0
+                                            - ui.spacing().item_spacing.x)
+                                            .max(0.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(width, 28.0),
+                                            Layout::left_to_right(Align::Center),
+                                            title,
+                                        );
+                                        icon(ui, Icon::Minimize, "Minimizar cartão", false)
+                                            .clicked()
+                                    } else {
+                                        title(ui);
+                                        false
+                                    }
+                                })
+                                .inner;
                             let heading = ui.cursor().top() - top;
                             let size = Vec2::new(
                                 ui.available_width(),
                                 (row_height - padding - heading).max(110.0),
                             );
-                            stream.tile(ui, size, LayoutMode::Grid, floating)
+                            let tile_action = stream.tile(ui, size, LayoutMode::Grid, floating);
+                            if minimized {
+                                Some(Action::Collapse(id, true))
+                            } else {
+                                tile_action
+                            }
                         });
                         if let Some(from) = dropped.filter(|from| **from != id) {
                             action = Some(Action::Reorder {
@@ -463,6 +549,11 @@ impl WatchGrid {
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Join(key, quality) => self.events.push(WatchEvent::Join { key, quality }),
+            Action::Collapse(id, collapsed) => {
+                if let Some(stream) = self.streams.iter_mut().find(|stream| stream.id == id) {
+                    stream.collapsed = collapsed;
+                }
+            }
             Action::Maximize(id) => {
                 self.focused = Some(id);
                 if self.pip == Some(id) {
@@ -672,6 +763,16 @@ impl WatchGrid {
 }
 
 impl Stream {
+    fn is_collapsed(&self) -> bool {
+        self.collapsed && matches!(self.connection, State::Idle)
+    }
+
+    fn watch_action(&self) -> Option<Action> {
+        self.remote
+            .as_ref()
+            .map(|remote| Action::Join(remote.key, self.quality))
+    }
+
     fn request(&self) -> Option<Uuid> {
         self.remote.as_ref().and_then(|remote| remote.request)
     }
@@ -766,10 +867,14 @@ impl Stream {
         let video = self.video(ui, size, floating);
         if let State::Idle = self.connection {
             let button = Rect::from_center_size(video.rect.center(), Vec2::new(170.0, 34.0));
-            return ui
+            return if ui
                 .put(button, primary_button(ui, "Assistir à transmissão"))
                 .clicked()
-                .then(|| Action::Join(self.remote.as_ref().unwrap().key, self.quality));
+            {
+                self.watch_action()
+            } else {
+                None
+            };
         }
         if let State::Failed(error) = &self.connection {
             let button = Rect::from_center_size(
@@ -1059,6 +1164,7 @@ impl Stream {
                 .or(network.audio.lost_packets)
                 .map_or_else(|| "—".into(), |lost| lost.to_string());
             items.push(format!("Jitter {jitter} · Pacotes perdidos {loss}"));
+            items.push(format!("Buffer de reprodução · {} ms", viewer.buffer_ms()));
             let peak = viewer
                 .audio_dbfs
                 .map_or_else(|| "Silêncio".into(), |db| format!("{db:.1} dBFS"));

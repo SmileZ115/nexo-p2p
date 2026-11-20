@@ -1,3 +1,4 @@
+mod cues;
 mod rooms;
 mod style;
 mod watch;
@@ -684,7 +685,8 @@ impl Desktop {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let side = (ui.available_width() - 148.0) / 2.0;
+                    let controls = 4.0 * 28.0 + 5.0 * ui.spacing().item_spacing.x;
+                    let side = (ui.available_width() - controls) / 2.0;
                     ui.allocate_ui_with_layout(
                         Vec2::new(side, 28.0),
                         Layout::left_to_right(Align::Center),
@@ -767,6 +769,33 @@ impl Desktop {
                     {
                         self.watch.toggle_mute_all();
                     }
+                    if self.rooms.active() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let copied = ui.id().with("convite-copiado");
+                            let recent = ui
+                                .data(|data| data.get_temp::<Instant>(copied))
+                                .is_some_and(|time| time.elapsed() < Duration::from_secs(2));
+                            let label = if recent {
+                                "Convite copiado"
+                            } else {
+                                "Copiar convite"
+                            };
+                            let invite = icon(ui, Icon::Send, label, recent);
+                            let mut legacy = false;
+                            invite.context_menu(|ui| {
+                                if ui.button("Copiar convite para versões antigas").clicked() {
+                                    legacy = true;
+                                    ui.close_menu();
+                                }
+                            });
+                            if (invite.clicked() || legacy) && self.rooms.copy_invite(ctx, legacy) {
+                                ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
+                            }
+                            if recent {
+                                ui.weak("Convite copiado");
+                            }
+                        });
+                    }
                 });
             });
     }
@@ -803,6 +832,7 @@ impl Desktop {
                 match settings.tab {
                     SettingsTab::General => {
                         ui.checkbox(&mut settings.preferences.auto_watch, "Entrar automaticamente nas transmissões da sala");
+                        ui.checkbox(&mut settings.preferences.room_sounds, "Sons de entrada e saída");
                         ui.separator();
                         ui.label(RichText::new("Pasta de logs").strong());
                         if let Some(path) = self.host.log.directory() {
@@ -943,6 +973,7 @@ impl eframe::App for Desktop {
             &mut self.watch,
             &self.preferences.nick,
             self.preferences.auto_watch,
+            self.preferences.room_sounds,
         );
         if !self.rooms.active() {
             self.transmit_open = false;

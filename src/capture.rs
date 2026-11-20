@@ -1,26 +1,27 @@
 #[cfg(target_os = "linux")]
-use std::{
-    os::fd::{AsRawFd, OwnedFd},
-    sync::Arc,
-};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
 
-#[cfg(target_os = "linux")]
-use anyhow::Context;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::{
+    camera,
     diagnostics::Diagnostics,
     display::{Display, Target},
+    media::Preset,
 };
 
 pub struct Capture {
     pub display: Display,
+    pub camera: Option<Arc<camera::Feed>>,
+    camera_device: Option<gst::Device>,
     #[cfg(target_os = "linux")]
     portal: Option<Portal>,
 }
 
 pub struct CaptureSource {
     display: Display,
+    camera: Option<Arc<camera::Feed>>,
     #[cfg(target_os = "linux")]
     portal: Option<(Arc<PortalSession>, u32)>,
 }
@@ -29,6 +30,8 @@ impl CaptureSource {
     pub async fn reopen(self) -> Result<Capture> {
         let capture = Capture {
             display: self.display,
+            camera: self.camera,
+            camera_device: None,
             #[cfg(target_os = "linux")]
             portal: match self.portal {
                 Some((session, node_id)) => {
@@ -50,6 +53,7 @@ impl Capture {
     pub fn source(&self) -> CaptureSource {
         CaptureSource {
             display: self.display.clone(),
+            camera: self.camera.clone(),
             #[cfg(target_os = "linux")]
             portal: self
                 .portal
@@ -59,15 +63,28 @@ impl Capture {
     }
 
     pub async fn prepare(display: Display, log: &Diagnostics) -> Result<Self> {
-        let capture = Self {
+        let mut capture = Self {
             display,
+            camera: None,
+            camera_device: None,
             #[cfg(target_os = "linux")]
             portal: None,
         };
-        #[cfg(target_os = "linux")]
-        let mut capture = capture;
         match capture.display.target {
             Target::Test => {}
+            Target::Camera { key } => {
+                capture.camera_device = Some(
+                    tokio::task::spawn_blocking(move || {
+                        camera::devices()
+                            .into_iter()
+                            .find(|(id, _)| *id == key)
+                            .map(|(_, device)| device)
+                    })
+                    .await?
+                    .context("Webcam indisponível. Atualize a lista de fontes.")?,
+                );
+                log.info("captura", "Preparando a fonte da webcam.");
+            }
             #[cfg(windows)]
             Target::Windows { .. } => {
                 for component in ["d3d11screencapturesrc", "d3d11convert", "d3d11download"] {
@@ -90,9 +107,14 @@ impl Capture {
                 capture.portal = Some(portal);
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = log;
         Ok(capture)
+    }
+
+    pub fn start_camera(&mut self, profile: Preset) -> Result<()> {
+        if let Some(device) = self.camera_device.take() {
+            self.camera = Some(Arc::new(camera::Feed::open(device, profile)?));
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
@@ -119,7 +141,9 @@ impl Capture {
                     portal.node_id,
                 ))
             }
-            Target::Test => unreachable!("The test pattern does not use a desktop capture source"),
+            Target::Test | Target::Camera { .. } => {
+                unreachable!("Expected a desktop capture source")
+            }
         }
     }
 

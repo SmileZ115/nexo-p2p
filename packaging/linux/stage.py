@@ -13,8 +13,8 @@ MULTIARCH = "x86_64-linux-gnu"
 NSS_MODULES = ("libsoftokn3.so", "libfreeblpriv3.so", "libfreebl3.so", "libnssdbm3.so", "libnssckbi.so")
 PLUGINS = (
     "app", "audioconvert", "audioresample", "audiotestsrc", "coreelements", "dtls",
-    "nice", "openh264", "opus", "pipewire", "pulseaudio", "rtp", "rtpmanager", "sctp", "srtp",
-    "va", "videoconvertscale", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx", "webrtc", "ximagesrc",
+    "jpeg", "nice", "openh264", "opus", "pipewire", "pulseaudio", "rtp", "rtpmanager", "sctp", "srtp",
+    "va", "video4linux2", "videoconvertscale", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx", "webrtc", "ximagesrc",
 )
 # Audio/video servers and the display belong to the desktop session. Their
 # client libraries stay with the host to match the system's own configuration.

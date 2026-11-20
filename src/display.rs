@@ -1,8 +1,12 @@
+use gst::prelude::*;
 use serde::Serialize;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Test,
+    Camera {
+        key: u64,
+    },
     #[cfg(windows)]
     Windows {
         handle: u64,
@@ -25,6 +29,7 @@ impl Target {
     pub fn name(self) -> &'static str {
         match self {
             Self::Test => "teste",
+            Self::Camera { .. } => "Webcam",
             #[cfg(windows)]
             Self::Windows { window: true, .. } => "Windows · Janela",
             #[cfg(windows)]
@@ -60,7 +65,11 @@ impl Display {
             return "Tela ou janela escolhida no sistema".into();
         }
         if let Some(title) = &self.title {
-            return format!("Janela · {title}");
+            return if matches!(self.target, Target::Camera { .. }) {
+                format!("Webcam · {title}")
+            } else {
+                format!("Janela · {title}")
+            };
         }
         let primary = if self.primary { " · principal" } else { "" };
         format!(
@@ -84,7 +93,19 @@ pub fn list(test_pattern: bool) -> Vec<Display> {
             target: Target::Test,
         }];
     }
-    platform_displays()
+    let mut displays = platform_displays();
+    for (key, camera) in crate::camera::devices() {
+        displays.push(Display {
+            id: displays.len(),
+            width: 0,
+            height: 0,
+            primary: false,
+            system_picker: false,
+            title: Some(camera.display_name().to_string()),
+            target: Target::Camera { key },
+        });
+    }
+    displays
 }
 
 #[cfg(windows)]

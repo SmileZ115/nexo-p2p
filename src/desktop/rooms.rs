@@ -21,7 +21,9 @@ use crate::{
 };
 
 use super::{
-    code_edit, primary_button,
+    code_edit,
+    cues::{Cue, Cues},
+    primary_button,
     style::palette,
     watch::{WatchEvent, WatchGrid},
 };
@@ -97,6 +99,8 @@ pub struct Rooms {
     generation: Uuid,
     room: Option<Room>,
     recent: Vec<RecentRoom>,
+    cues: Cues,
+    heard_viewers: HashMap<(Uuid, Uuid), Instant>,
     receptions: HashMap<StreamKey, Reception>,
     transmissions: HashMap<(Uuid, Uuid), Transmission>,
     dismissed: HashSet<StreamKey>,
@@ -110,6 +114,7 @@ pub struct Rooms {
 impl Rooms {
     pub fn new(host: Arc<Host>, runtime: Handle) -> Self {
         let (tx, rx) = mpsc::channel();
+        let cues = Cues::new(&runtime, host.log.clone());
         let mut recent: Vec<RecentRoom> = read_config(RECENT_FILE);
         recent.truncate(RECENT_LIMIT);
         Self {
@@ -120,6 +125,8 @@ impl Rooms {
             generation: Uuid::new_v4(),
             room: None,
             recent,
+            cues,
+            heard_viewers: HashMap::new(),
             receptions: HashMap::new(),
             transmissions: HashMap::new(),
             dismissed: HashSet::new(),
@@ -172,6 +179,7 @@ impl Rooms {
         watch.sync_catalogue(ctx, &[]);
         self.receptions.clear();
         self.transmissions.clear();
+        self.heard_viewers.clear();
         self.dismissed.clear();
         self.generation = Uuid::new_v4();
         self.open = true;
@@ -196,6 +204,7 @@ impl Rooms {
         watch: &mut WatchGrid,
         nick: &str,
         auto_watch: bool,
+        room_sounds: bool,
     ) {
         self.prune_transmissions(status);
         while let Ok((generation, task)) = self.rx.try_recv() {
@@ -230,6 +239,20 @@ impl Rooms {
             match event {
                 RoomEvent::State { members } => {
                     if let Some(room) = &mut self.room {
+                        if room_sounds && !room.members.is_empty() {
+                            if members.iter().any(|member| {
+                                member.id != room.id
+                                    && room.members.iter().all(|previous| previous.id != member.id)
+                            }) {
+                                self.cues.play(Cue::RoomJoined);
+                            }
+                            if room.members.iter().any(|member| {
+                                member.id != room.id
+                                    && members.iter().all(|next| next.id != member.id)
+                            }) {
+                                self.cues.play(Cue::RoomLeft);
+                            }
+                        }
                         room.members = members;
                     }
                     self.reconcile(ctx, status, watch);
@@ -245,6 +268,7 @@ impl Rooms {
             self.error = Some("A conexão com a sala foi encerrada.".into());
             return;
         }
+        self.viewer_cues(status, room_sounds);
         for event in watch.take_events() {
             self.watch_event(ctx, watch, event);
         }
@@ -279,6 +303,36 @@ impl Rooms {
                     }
                 }
             }
+        }
+    }
+
+    fn viewer_cues(&mut self, status: &Status, enabled: bool) {
+        let now = Instant::now();
+        let mut joined = false;
+        for (&(member, _), transmission) in &self.transmissions {
+            let connected = status.broadcasts.iter().any(|stream| {
+                stream.id == transmission.stream
+                    && stream
+                        .peers
+                        .iter()
+                        .any(|peer| Some(peer.id) == transmission.peer && peer.state == "connected")
+            });
+            if connected {
+                joined |= self
+                    .heard_viewers
+                    .insert((transmission.stream, member), now)
+                    .is_none();
+            }
+        }
+        let before = self.heard_viewers.len();
+        // A change of quality briefly reconnects the same spectator.
+        self.heard_viewers
+            .retain(|_, seen| now.duration_since(*seen) < Duration::from_secs(2));
+        if enabled && joined {
+            self.cues.play(Cue::ViewerJoined);
+        }
+        if enabled && self.heard_viewers.len() < before {
+            self.cues.play(Cue::ViewerLeft);
         }
     }
 
@@ -850,9 +904,6 @@ impl Rooms {
                     .color(palette(ui.ctx()).accent),
             );
             ui.weak(format!("{participants} na sala"));
-            if ui.small_button("Copiar convite").clicked() {
-                self.copy_invite(ui.ctx());
-            }
         });
         if let Some(error) = self.error.clone() {
             ui.horizontal_wrapped(|ui| {
@@ -864,11 +915,18 @@ impl Rooms {
         }
     }
 
-    fn copy_invite(&mut self, ctx: &egui::Context) {
-        if let Some(room) = &self.room {
-            match room.invite_link() {
-                Ok(link) => ctx.copy_text(link),
-                Err(error) => self.error = Some(error.to_string()),
+    pub fn copy_invite(&mut self, ctx: &egui::Context, legacy: bool) -> bool {
+        let Some(room) = &self.room else {
+            return false;
+        };
+        match room.invite_link(legacy) {
+            Ok(link) => {
+                ctx.copy_text(link);
+                true
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                false
             }
         }
     }
@@ -902,22 +960,16 @@ impl Rooms {
                             .join(", "),
                     );
                     ui.add_space(8.0);
-                    let creator = room.creator;
-                    ui.horizontal(|ui| {
-                        if ui.add(primary_button(ui, "Copiar convite")).clicked() {
-                            self.copy_invite(ctx);
-                        }
-                        if ui
-                            .button(if creator {
-                                "Encerrar sala"
-                            } else {
-                                "Sair da sala"
-                            })
-                            .clicked()
-                        {
-                            action = Some(RoomAction::Leave);
-                        }
-                    });
+                    if ui
+                        .button(if room.creator {
+                            "Encerrar sala"
+                        } else {
+                            "Sair da sala"
+                        })
+                        .clicked()
+                    {
+                        action = Some(RoomAction::Leave);
+                    }
                 } else if self.busy {
                     ui.horizontal(|ui| {
                         ui.spinner();

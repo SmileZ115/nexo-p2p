@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
@@ -26,7 +26,8 @@ use crate::{
     signal,
 };
 
-pub const LINK_PREFIX: &str = "janjinha://sala/1/";
+const LINK_PREFIX: &str = "janjinha://sala/2/";
+const LEGACY_LINK_PREFIX: &str = "janjinha://sala/1/";
 const ALPN: &[u8] = b"janjinha/sala/1";
 const MAX_LINK: usize = 8192;
 const MAX_FRAME: usize = 192 * 1024;
@@ -34,6 +35,10 @@ const MAX_MEMBERS: usize = 24;
 pub const MAX_STREAMS_PER_MEMBER: usize = 24;
 const QUEUE: usize = 96;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
+
+pub fn is_invite(input: &str) -> bool {
+    input.starts_with(LINK_PREFIX) || input.starts_with(LEGACY_LINK_PREFIX)
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct LiveStream {
@@ -128,13 +133,25 @@ impl Invite {
     fn parse(input: &str) -> Result<Self> {
         let input = input.trim();
         ensure!(input.len() <= MAX_LINK, "O convite é grande demais.");
+        let legacy = input.starts_with(LEGACY_LINK_PREFIX);
         let encoded = input
-            .strip_prefix(LINK_PREFIX)
+            .strip_prefix(if legacy {
+                LEGACY_LINK_PREFIX
+            } else {
+                LINK_PREFIX
+            })
             .context("Cole um link de sala do Janjinha.")?;
         let data = URL_SAFE_NO_PAD
             .decode(encoded)
             .context("O link da sala está incompleto.")?;
-        let invite: Self = serde_json::from_slice(&data).context("Link de sala inválido.")?;
+        let invite: Self = if legacy {
+            serde_json::from_slice(&data).context("Link de sala inválido.")?
+        } else {
+            let (invite, trailing) =
+                postcard::take_from_bytes(&data).map_err(|_| anyhow!("Link de sala inválido."))?;
+            ensure!(trailing.is_empty(), "Link de sala inválido.");
+            invite
+        };
         ensure!(
             !invite.access.is_nil() && !invite.host.addrs.is_empty(),
             "Link de sala inválido."
@@ -142,11 +159,16 @@ impl Invite {
         Ok(invite)
     }
 
-    fn link(&self) -> Result<String> {
-        Ok(format!(
-            "{LINK_PREFIX}{}",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)
-        ))
+    fn link(&self, legacy: bool) -> Result<String> {
+        let (prefix, bytes) = if legacy {
+            (LEGACY_LINK_PREFIX, serde_json::to_vec(self)?)
+        } else {
+            (
+                LINK_PREFIX,
+                postcard::to_allocvec(self).map_err(|error| anyhow!(error))?,
+            )
+        };
+        Ok(format!("{prefix}{}", URL_SAFE_NO_PAD.encode(bytes)))
     }
 }
 
@@ -207,7 +229,7 @@ impl Room {
         log: Diagnostics,
     ) -> Result<Self> {
         let Some(owner) = recent.owner else {
-            return Self::join(recent.invite.link()?, nick, lan, log).await;
+            return Self::join(recent.invite.link(false)?, nick, lan, log).await;
         };
         ensure!(
             owner.key.public() == recent.invite.host.id,
@@ -359,8 +381,8 @@ impl Room {
         }
     }
 
-    pub fn invite_link(&self) -> Result<String> {
-        self.current_invite().link()
+    pub fn invite_link(&self, legacy: bool) -> Result<String> {
+        self.current_invite().link(legacy)
     }
 
     pub fn bookmark(&self) -> RecentRoom {
@@ -684,6 +706,33 @@ mod tests {
     use iroh::Watcher;
     use tokio::time::sleep;
 
+    #[test]
+    fn short_invite_round_trips_direct_addresses_and_relay() -> Result<()> {
+        let invite = Invite {
+            host: EndpointAddr::new(SecretKey::generate().public())
+                .with_ip_addr("192.168.0.2:49152".parse()?)
+                .with_ip_addr("[2001:db8::2]:49153".parse()?)
+                .with_relay_url("https://use1-1.relay.n0.iroh.link./".parse()?),
+            access: Uuid::new_v4(),
+            lan: false,
+        };
+        let short = invite.link(false)?;
+        let legacy = invite.link(true)?;
+        assert!(
+            short.len() < legacy.len() * 2 / 3,
+            "{} vs {}",
+            short.len(),
+            legacy.len()
+        );
+        for link in [short, legacy] {
+            let read = Invite::parse(&link)?;
+            assert_eq!(read.host, invite.host);
+            assert_eq!(read.access, invite.access);
+            assert_eq!(read.lan, invite.lan);
+        }
+        Ok(())
+    }
+
     async fn next(room: &mut Room, predicate: impl Fn(&RoomEvent) -> bool) -> RoomEvent {
         timeout(Duration::from_secs(10), async {
             loop {
@@ -704,7 +753,7 @@ mod tests {
     {
         let log = Diagnostics::default();
         let mut host = Room::create("Jogo".into(), "Lia".into(), true, log.clone()).await?;
-        let link = host.invite_link()?;
+        let link = host.invite_link(false)?;
         let first = LiveStream {
             id: Uuid::new_v4(),
             title: "Tela".into(),
@@ -751,7 +800,7 @@ mod tests {
     async fn a_saved_room_reopens_with_its_existing_invitation() -> Result<()> {
         let log = Diagnostics::default();
         let room = Room::create("Jogo".into(), "Lia".into(), true, log.clone()).await?;
-        let link = room.invite_link()?;
+        let link = room.invite_link(false)?;
         let saved: RecentRoom = serde_json::from_slice(&serde_json::to_vec(&room.bookmark())?)?;
         assert!(saved.owned());
         room.close().await;
@@ -775,9 +824,9 @@ mod tests {
     async fn a_room_requires_its_invitation_secret() -> Result<()> {
         let log = Diagnostics::default();
         let room = Room::create("Jogo".into(), "Lia".into(), true, log.clone()).await?;
-        let mut invalid = Invite::parse(&room.invite_link()?)?;
+        let mut invalid = Invite::parse(&room.invite_link(false)?)?;
         invalid.access = Uuid::new_v4();
-        let error = Room::join(invalid.link()?, "Visitante".into(), true, log)
+        let error = Room::join(invalid.link(false)?, "Visitante".into(), true, log)
             .await
             .err()
             .expect("the invalid secret was accepted");
@@ -803,10 +852,10 @@ mod tests {
                 failures.join(" / ")
             );
         }
-        let mut invite = Invite::parse(&host.invite_link()?)?;
+        let mut invite = Invite::parse(&host.invite_link(false)?)?;
         invite.host.addrs.retain(|address| address.is_relay());
         assert!(!invite.host.addrs.is_empty());
-        let mut guest = Room::join(invite.link()?, "Bia".into(), false, log).await?;
+        let mut guest = Room::join(invite.link(false)?, "Bia".into(), false, log).await?;
         next(
             &mut guest,
             |packet| matches!(packet, RoomEvent::State { members } if members.len() == 2),

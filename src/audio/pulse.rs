@@ -114,7 +114,7 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
     Ok(match source {
         Source::System => {
             require("pulsesrc")?;
-            "pulsesrc name=capture_audio client-name=Janjinha device=@DEFAULT_MONITOR@ buffer-time=60000 latency-time=10000".into()
+            "pulsesrc name=capture_audio client-name=Janjinha device=@DEFAULT_MONITOR@ buffer-time=30000 latency-time=10000".into()
         }
         Source::Application(_) => {
             require("appsrc")?;

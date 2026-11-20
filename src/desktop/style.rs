@@ -152,6 +152,10 @@ pub enum Icon {
     Grid,
     Fullscreen,
     ExitFullscreen,
+    Minimize,
+    Restore,
+    Play,
+    Send,
     Audio,
     Muted,
     Stats,
@@ -262,6 +266,28 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             path(&[(10.5, 1.0), (10.5, 5.5), (15.0, 5.5)]);
             path(&[(1.0, 10.5), (5.5, 10.5), (5.5, 15.0)]);
             path(&[(10.5, 15.0), (10.5, 10.5), (15.0, 10.5)]);
+        }
+        Icon::Minimize => path(&[(3.0, 8.0), (13.0, 8.0)]),
+        Icon::Restore => {
+            outline(1.5, 3.0, 13.0, 10.0, 2.0);
+            path(&[(6.0, 8.0), (8.0, 6.0), (10.0, 8.0)]);
+        }
+        Icon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![pos(4.5, 2.5), pos(13.0, 8.0), pos(4.5, 13.5)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Send => {
+            path(&[
+                (14.8, 1.8),
+                (9.8, 14.6),
+                (7.0, 9.0),
+                (1.4, 6.4),
+                (14.8, 1.8),
+            ]);
+            path(&[(7.0, 9.0), (14.8, 1.8)]);
         }
         Icon::Grid => {
             for (x, y) in [(1.0, 1.0), (8.8, 1.0), (1.0, 8.8), (8.8, 8.8)] {

@@ -202,6 +202,45 @@ struct VideoLayer {
     preset: Preset,
 }
 
+struct FrameRate {
+    period: Duration,
+    next: Option<Instant>,
+}
+
+impl FrameRate {
+    fn new(fps: u32) -> Self {
+        Self {
+            period: Duration::from_secs(1) / fps,
+            next: None,
+        }
+    }
+
+    fn accepts(&mut self, now: Instant) -> bool {
+        let deadline = self.next.get_or_insert(now);
+        if now < *deadline {
+            return false;
+        }
+        // Preserve the cadence through small timing variations. After a stall,
+        // advance the deadline so the source cannot catch up by sending a burst.
+        *deadline = (*deadline + self.period).max(now + self.period / 2);
+        true
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn frame_rate_paces_capture_and_discards_after_a_stall() {
+    let start = Instant::now();
+    let mut rate = FrameRate::new(30);
+    let count = (0..120)
+        .filter(|frame| rate.accepts(start + Duration::from_nanos(frame * 1_000_000_000 / 60)))
+        .count();
+    assert_eq!(count, 60);
+    let after_stall = start + Duration::from_secs(5);
+    assert!(rate.accepts(after_stall));
+    assert!(!rate.accepts(after_stall + Duration::from_millis(1)));
+}
+
 pub fn record_runtime(log: &Diagnostics) {
     let record = |kind, elements: &[&str]| {
         let entries: Vec<_> = elements
@@ -282,7 +321,6 @@ impl Broadcast {
         options: BroadcastOptions,
         log: Diagnostics,
     ) -> Result<Self> {
-        #[cfg(target_os = "linux")]
         let mut capture = capture;
         let test = matches!(capture.display.target, Target::Test);
         let threads =
@@ -298,6 +336,8 @@ impl Broadcast {
                 capture.display.height,
             )
         };
+        let camera_profile = preset(&capture, gpu);
+        capture.start_camera(camera_profile)?;
         let audio_pipeline = if test {
             "audiotestsrc name=capture_audio is-live=true freq=440 volume=0.15".into()
         } else {
@@ -408,6 +448,7 @@ impl Broadcast {
         let loss = if fec { 5 } else { 0 };
         let description = format!(
             "{video} ! tee name=raw_video ! \
+             queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
              {encoder} ! tee name=video allow-not-linked=true ! \
              queue max-size-buffers=2 leaky=downstream ! fakesink sync=false async=false \
              raw_video. ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
@@ -416,7 +457,7 @@ impl Broadcast {
              appsink name=preview_frames max-buffers=1 drop=true sync=false async=false enable-last-sample=false wait-on-eos=false \
              {audio_pipeline} ! audioconvert ! audioresample ! \
              capsfilter name=audio_pcm caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels={channels} ! \
-             opusenc audio-type={opus_mode} bitrate={} inband-fec={fec} dtx={dtx} packet-loss-percentage={loss} ! \
+             opusenc audio-type={opus_mode} frame-size=10 bitrate={} inband-fec={fec} dtx={dtx} packet-loss-percentage={loss} ! \
              tee name=audio allow-not-linked=true ! \
              queue max-size-buffers=4 leaky=downstream ! fakesink sync=false async=false",
             opus.kbps * 1000,
@@ -424,6 +465,13 @@ impl Broadcast {
         let pipeline = gst::parse::launch(&description)?
             .downcast::<gst::Pipeline>()
             .map_err(|_| anyhow!("Falha ao montar a captura."))?;
+        if let Some(camera) = &capture.camera {
+            let source = pipeline
+                .by_name("capture_video")
+                .and_downcast::<gst_app::AppSrc>()
+                .context("Entrada da webcam indisponível.")?;
+            camera.subscribe(&source)?;
+        }
         let factory = |name| {
             pipeline
                 .by_name(name)
@@ -468,7 +516,11 @@ impl Broadcast {
                 .build();
             source.set_property("stream-properties", properties);
             let nominal = gst::ClockTime::from_nseconds(1_000_000_000 / u64::from(preset.fps));
+            let rate = Mutex::new(FrameRate::new(preset.fps));
             pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
+                if !rate.lock().unwrap().accepts(Instant::now()) {
+                    return gst::PadProbeReturn::Drop;
+                }
                 let time = pad
                     .parent_element()
                     .and_then(|source| source.current_running_time());
@@ -669,11 +721,9 @@ impl Broadcast {
         if let Some(adaptive) = &mut self.adaptive {
             let mut viewers = 0;
             let mut loss = 0.0_f64;
-            for peer in self
-                .peers
-                .iter()
-                .filter(|peer| matches!(peer.last_state, "connected" | "connecting"))
-            {
+            for peer in self.peers.iter().filter(|peer| {
+                peer.video_layer.is_none() && matches!(peer.last_state, "connected" | "connecting")
+            }) {
                 viewers += 1;
                 loss = loss.max(
                     peer.network
@@ -896,18 +946,14 @@ impl VideoLayer {
             .context("Fila do perfil indisponível.")?;
         // PipeWire can negotiate variable-rate video. Enforce the limit even
         // when videorate has no fixed rate to use.
-        let period = Duration::from_secs(1) / fps;
-        let next_frame = Mutex::new(None);
+        let rate = Mutex::new(FrameRate::new(fps));
         output
             .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-                let now = Instant::now();
-                let mut next_frame = next_frame.lock().unwrap();
-                let deadline = next_frame.get_or_insert(now);
-                if now < *deadline {
-                    return gst::PadProbeReturn::Drop;
+                if rate.lock().unwrap().accepts(Instant::now()) {
+                    gst::PadProbeReturn::Ok
+                } else {
+                    gst::PadProbeReturn::Drop
                 }
-                *deadline = (*deadline + period).max(now + period / 2);
-                gst::PadProbeReturn::Ok
             })
             .context("Não foi possível configurar o limite de FPS.")?;
         let tee = gst::ElementFactory::make("tee")
@@ -966,10 +1012,11 @@ impl Peer {
         } else {
             format!(" stun-server={STUN}")
         };
-        let queue =
-            "queue max-size-time=180000000 max-size-bytes=0 max-size-buffers=0 leaky=downstream";
         let description = format!(
-            "webrtcbin name=rtc bundle-policy=max-bundle latency=80{stun}              {queue} name=video_in ! {} ! rtc.              {queue} name=audio_in ! rtpopuspay pt=111 mtu=1200 !              application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=111 ! rtc.",
+            "webrtcbin name=rtc bundle-policy=max-bundle latency=80{stun} \
+             queue name=video_in max-size-time=60000000 max-size-bytes=0 max-size-buffers=3 leaky=downstream ! {} ! rtc. \
+             queue name=audio_in max-size-time=60000000 max-size-bytes=0 max-size-buffers=6 leaky=downstream ! \
+             rtpopuspay pt=111 mtu=1200 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=111 ! rtc.",
             codec.rtp_pipeline(),
         );
         let bin = gst::parse::bin_from_description(&description, false)?;
@@ -1425,6 +1472,23 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
         Target::Test => format!(
             "videotestsrc name=capture_video is-live=true pattern=ball ! video/x-raw,format=I420,width={width},height={height},framerate={fps}/1"
         ),
+        Target::Camera { .. } => {
+            let format = if matches!(codec, Codec::H264Gpu) {
+                "NV12"
+            } else {
+                "I420"
+            };
+            let upload = if cfg!(windows) && matches!(codec, Codec::H264Gpu) {
+                " ! d3d11upload ! video/x-raw(memory:D3D11Memory),format=NV12"
+            } else {
+                ""
+            };
+            format!(
+                "appsrc name=capture_video is-live=true format=time do-timestamp=true max-buffers=1 leaky-type=downstream ! \
+                 {queue} ! videorate max-rate={fps} drop-only=true ! videoconvertscale add-borders=true ! \
+                 video/x-raw,format={format},width={width},height={height},pixel-aspect-ratio=1/1{upload}"
+            )
+        }
         #[cfg(windows)]
         Target::Windows { handle, window } => {
             let target = if window {
@@ -1446,13 +1510,10 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
         #[cfg(target_os = "linux")]
         Target::X11 { .. } | Target::X11Window { .. } | Target::Wayland => {
             let source = capture.linux_video()?;
-            let (raw_caps, capture_rate) = if capture.display.target.uses_picker() {
-                (
-                    "video/x-raw".into(),
-                    format!("videorate drop-only=true max-rate={fps} ! "),
-                )
+            let raw_caps = if capture.display.target.uses_picker() {
+                "video/x-raw".into()
             } else {
-                (format!("video/x-raw,framerate={fps}/1"), String::new())
+                format!("video/x-raw,framerate={fps}/1")
             };
             let format = if matches!(codec, Codec::H264Gpu) {
                 "NV12"
@@ -1461,7 +1522,7 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
             };
             format!(
                 "{source} name=capture_video ! {raw_caps} ! {queue} ! \
-                {capture_rate}videoconvertscale add-borders=true ! video/x-raw,format={format},width={width},height={height},pixel-aspect-ratio=1/1"
+                videoconvertscale add-borders=true ! video/x-raw,format={format},width={width},height={height},pixel-aspect-ratio=1/1"
             )
         }
     })

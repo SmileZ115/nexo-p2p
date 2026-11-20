@@ -101,6 +101,70 @@ pub struct Viewer {
     pub audio_dbfs: Option<f64>,
     pub skipped_frames: u64,
     pub network: metrics::SharedNetwork,
+    playout: Playout,
+}
+
+struct Playout {
+    latency: u32,
+    sampled_at: Option<Instant>,
+    lost: Option<i64>,
+}
+
+impl Playout {
+    fn new(lan: bool) -> Self {
+        Self {
+            latency: if lan { 35 } else { 55 },
+            sampled_at: None,
+            lost: None,
+        }
+    }
+
+    fn adjust(&mut self, sample: metrics::Network) -> Option<u32> {
+        if sample.sampled_at == self.sampled_at {
+            return None;
+        }
+        self.sampled_at = sample.sampled_at;
+        let links = [sample.video, sample.audio];
+        let jitter = links
+            .iter()
+            .filter_map(|link| link.jitter_ms)
+            .reduce(f64::max)?;
+        let lost = links
+            .iter()
+            .filter_map(|link| link.lost_packets)
+            .reduce(i64::saturating_add);
+        let mut target = (25.0 + 4.0 * jitter).ceil().clamp(25.0, 180.0) as u32;
+        if let Some(lost) = lost {
+            if self
+                .lost
+                .replace(lost)
+                .is_some_and(|previous| lost.saturating_sub(previous) >= 3)
+            {
+                target = target.max((self.latency + 20).min(180));
+            }
+        }
+        let target = target.max(self.latency.saturating_sub(8));
+        if target.abs_diff(self.latency) < 3 {
+            return None;
+        }
+        self.latency = target;
+        Some(target)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn playout_buffer_grows_with_jitter_and_recovers_gradually() {
+    let mut playout = Playout::new(true);
+    let now = Instant::now();
+    let mut sample = metrics::Network::default();
+    sample.video.jitter_ms = Some(25.0);
+    sample.sampled_at = Some(now);
+    assert_eq!(playout.adjust(sample), Some(125));
+    assert_eq!(playout.adjust(sample), None);
+    sample.sampled_at = Some(now + Duration::from_secs(6));
+    sample.video.jitter_ms = Some(1.0);
+    assert_eq!(playout.adjust(sample), Some(117));
 }
 
 impl Viewer {
@@ -114,10 +178,17 @@ impl Viewer {
             .context("O convite contém dados de conexão inválidos.")?;
         let description = WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp);
         let pipeline = gst::Pipeline::builder().name("viewer").build();
+        let playout = Playout::new(signal.lan);
         let rtc = gst::ElementFactory::make("webrtcbin")
             .property_from_str("bundle-policy", "max-bundle")
-            .property("latency", 120_u32)
+            .property("latency", playout.latency)
             .build()?;
+        if let Some(rtpbin) = rtc
+            .downcast_ref::<gst::Bin>()
+            .and_then(|bin| bin.by_name("rtpbin"))
+        {
+            rtpbin.set_property("drop-on-latency", true);
+        }
         // The viewer starts ICE before the answer has been pasted on the host.
         // Keep the libnice agent available during that manual exchange.
         let ice = rtc.property::<gst::glib::Object>("ice-agent");
@@ -158,7 +229,15 @@ impl Viewer {
             audio_dbfs: None,
             skipped_frames: 0,
             network: Default::default(),
+            playout,
         };
+        viewer.log.info(
+            "recepção",
+            format_args!(
+                "amigo={} buffer WebRTC inicial={} ms",
+                viewer.id, viewer.playout.latency,
+            ),
+        );
         viewer.pipeline.set_state(gst::State::Playing)?;
         metrics::report_candidates(
             "convite recebido",
@@ -229,6 +308,10 @@ impl Viewer {
     pub fn video_size(&self) -> (u32, u32) {
         let size = self.playback.size.load(Relaxed);
         ((size >> 32) as u32, size as u32)
+    }
+
+    pub fn buffer_ms(&self) -> u32 {
+        self.playout.latency
     }
 
     pub fn state(&self) -> &'static str {
@@ -307,6 +390,17 @@ impl Viewer {
         ) {
             bail!("A conexão P2P foi encerrada. Confira a rede e gere um novo convite.");
         }
+        let network = *self.network.lock().unwrap();
+        if let Some(latency) = self.playout.adjust(network) {
+            self.rtc.set_property("latency", latency);
+            self.pipeline.call_async(|pipeline| {
+                let _ = pipeline.recalculate_latency();
+            });
+            self.log.info(
+                "recepção",
+                format_args!("amigo={} buffer WebRTC ajustado para {latency} ms", self.id,),
+            );
+        }
         let elapsed = self.last_stats.elapsed();
         if elapsed >= Duration::from_secs(6) && state == WebRTCPeerConnectionState::Connected {
             let count = self.playback.frames.swap(0, Relaxed);
@@ -378,21 +472,23 @@ fn attach(
     };
     let branch = if codec == "OPUS" {
         let sink = if cfg!(windows) {
-            "wasapi2sink name=playback_audio async=false"
+            "wasapi2sink name=playback_audio async=false low-latency=true processing-deadline=0"
         } else {
             // RTP has already been paced by the WebRTC jitter buffer. Write PCM
             // into the PulseAudio/PipeWire sink as it arrives.
-            "pulsesink name=playback_audio async=false sync=false"
+            "pulsesink name=playback_audio async=false sync=false buffer-time=40000 latency-time=10000"
         };
         format!(
-            "queue ! {decode} ! audioconvert ! audioresample ! \
+            "queue max-size-buffers=6 max-size-bytes=0 max-size-time=60000000 leaky=downstream ! {decode} ! audioconvert ! audioresample ! \
              audio/x-raw,format=S16LE,rate=48000,channels=2 ! volume name=playback_volume ! {sink}"
         )
     } else {
         format!(
-            "queue ! {decode} ! valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
+            "queue max-size-buffers=128 max-size-bytes=0 max-size-time=80000000 leaky=downstream ! {decode} ! \
+             valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
+             queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
              videoconvertscale ! capsfilter name=video_size ! \
-             appsink name=frames sync=true async=false max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false"
+             appsink name=frames sync=true async=false processing-deadline=0 max-lateness=40000000 qos=true max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false"
         )
     };
     let bin = gst::parse::bin_from_description(&branch, true)

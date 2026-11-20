@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
+mod camera;
 mod capture;
 mod desktop;
 mod diagnostics;
@@ -198,7 +199,7 @@ impl Options {
                 "--lan" => options.lan = true,
                 "--test-pattern" => options.test_pattern = true,
                 "--no-browser" => options.no_browser = true,
-                link if link.starts_with(room::LINK_PREFIX) && options.room_invite.is_none() => {
+                link if room::is_invite(link) && options.room_invite.is_none() => {
                     options.room_invite = Some(arg);
                 }
                 _ => bail!(

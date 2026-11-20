@@ -104,6 +104,7 @@ pub struct Preferences {
     pub theme: Theme,
     pub performance: Option<Performance>,
     pub auto_watch: bool,
+    pub room_sounds: bool,
     pub log_directory: Option<PathBuf>,
 }
 
@@ -117,6 +118,7 @@ impl Default for Preferences {
             theme: Theme::default(),
             performance: None,
             auto_watch: false,
+            room_sounds: true,
             log_directory: None,
         }
     }
