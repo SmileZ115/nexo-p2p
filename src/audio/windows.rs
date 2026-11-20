@@ -39,6 +39,7 @@ pub(super) fn applications() -> Result<Vec<App>> {
             let label = name.map_or_else(|| title.clone(), |name| format!("{name} · {title}"));
             Some(App {
                 label,
+                icon: None,
                 target: Target { pid, created },
             })
         })

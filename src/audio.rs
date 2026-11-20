@@ -5,6 +5,8 @@ mod platform;
 #[path = "audio/windows.rs"]
 mod platform;
 
+use std::path::PathBuf;
+
 use anyhow::Result;
 
 #[cfg(target_os = "linux")]
@@ -13,6 +15,7 @@ pub use platform::{AppCapture, record_environment};
 #[derive(Clone)]
 pub struct App {
     pub label: String,
+    pub icon: Option<PathBuf>,
     target: platform::Target,
 }
 

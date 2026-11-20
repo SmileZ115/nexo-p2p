@@ -4,17 +4,17 @@ Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop
 
 ## Abrir
 
-- **Windows 11**. Extraia todo o ZIP e abra `Janjinha.exe`. Se o Windows informar que falta `VCRUNTIME140.dll` ou `MSVCP140.dll`, instale o Microsoft Visual C++ Redistributable x64. [Download oficial](https://aka.ms/vc14/vc_redist.x64.exe)
+- **Windows 11**. Baixe o `Setup.exe`, confirme a instalação e abra o Janjinha pelo menu Iniciar. O instalador coloca o aplicativo e o runtime de mídia em `Program Files\Janjinha`, cria atalhos e registra o desinstalador em **Aplicativos instalados**. Se o Windows informar que falta `VCRUNTIME140.dll` ou `MSVCP140.dll`, instale o Microsoft Visual C++ Redistributable x64. [Download oficial](https://aka.ms/vc14/vc_redist.x64.exe)
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.9.0-linux-x86_64.AppImage
-./Janjinha-0.9.0-linux-x86_64.AppImage
+chmod +x Janjinha-0.10.0-linux-x86_64.AppImage
+./Janjinha-0.10.0-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
 
-O ZIP para Windows distribui um executável sem assinatura Authenticode. O SmartScreen pode mostrar um aviso de reputação ou de editor desconhecido. O SHA-256 do ZIP está na Release para conferir a integridade do download. Se o Histórico de proteção registrar uma detecção de malware, anote o nome da ameaça e o arquivo afetado para investigação. [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
+O instalador para Windows não tem assinatura Authenticode. O SmartScreen pode mostrar um aviso de reputação ou de editor desconhecido. O SHA-256 do `Setup.exe` está na Release para conferir a integridade do download. Se o Histórico de proteção registrar uma detecção de malware, anote o nome da ameaça e o arquivo afetado para investigação. [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
 
 ## Sala, transmissões e convidados
 
@@ -55,7 +55,7 @@ Passe o mouse sobre o vídeo de um amigo para mostrar os controles de visualiza�
 - **Sem áudio** envia apenas vídeo e dispensa acesso à saída de áudio.
 - **Sistema inteiro** captura a mixagem da saída padrão, como o fone ou os alto-falantes em uso.
 - **Um aplicativo** captura o som do aplicativo escolhido. Para assistir a um filme em chamada, escolha o player ou o navegador em que o filme toca. Deixe o Discord em um aplicativo separado.
-- **Linux**. Comece a reprodução e clique em **Atualizar aplicativos** se o player não aparecer. A lista mostra os fluxos de reprodução. Se o app tiver mais de um, selecione o do filme. Se o fluxo acabar e o player abrir outro, clique com o botão direito na prévia e escolha **Trocar áudio**.
+- **Linux**. Comece a reprodução e clique em **Atualizar aplicativos** se o player não aparecer. Os fluxos do PipeWire-Pulse são agrupados pelo aplicativo, casos genéricos como `WEBRTC VoiceEngine` usam o nome real do processo e o seletor mostra o ícone instalado quando disponível. Se o fluxo acabar e o player abrir outro, clique com o botão direito na prévia e escolha **Trocar áudio**.
 - **Windows 11**. Abra a janela do player e escolha-o na lista. A captura usa o áudio do processo e dos seus subprocessos.
 
 Se o filme e o Discord estiverem misturados no mesmo fluxo de áudio ou no mesmo processo, use aplicativos separados para isolá-los.
@@ -78,7 +78,7 @@ Os relays comunitários do Iroh conectam os participantes à sala quando necess�
 
 O Janjinha grava automaticamente os eventos de captura, conexão e mídia durante a sessão. O início do log registra a versão do sistema, a sessão gráfica e o compositor, CPU, RAM, GPUs e drivers detectáveis, além das versões dos componentes de captura e áudio. Cada captura registra o perfil solicitado, os elementos usados e os formatos negociados. A recepção registra o codec, o formato de vídeo decodificado, o formato da saída de áudio e as filas cheias. As métricas de RTP indicam perdas, jitter e pedidos de recuperação por faixa quando o backend fornece os dados. Veja ou copie a pasta de logs em **Configurações → Geral**. Os horários do log usam UTC. Os códigos de convite e o conteúdo transmitido ficam fora do log.
 
-Em **Configurações → Geral**, use **Abrir pasta de logs** para encontrar os registros. **Preparar relatório** salva um arquivo de diagnóstico local. Você pode abri-lo para revisão e anexá-lo a uma issue. O atalho do GitHub requer acesso ao repositório privado.
+Em **Configurações → Geral**, use **Abrir pasta de logs** para encontrar os registros. **Preparar relatório** salva um arquivo de diagnóstico local e abre um campo para descrever o erro. **Abrir issue no GitHub** leva essa descrição para uma nova issue; anexe o `.txt` revisado antes de enviar. Como o repositório é privado, o navegador precisa estar conectado a uma conta autorizada.
 
 
 Abra **Estatísticas** no cartão da grade ou nas opções de uma captura ativa para consultar os dados da transmissão.
@@ -125,11 +125,12 @@ Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os 
 
 ```sh
 python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-root /caminho/do/pipewire
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.9.0-linux-x86_64.AppImage
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.10.0-linux-x86_64.AppImage
 ```
 
-Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O script usa `objdump` para incluir as dependências DLL e os plugins usados.
+Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O estágio usa `objdump` para incluir as dependências DLL e os plugins usados. Em seguida, gere o instalador com NSIS.
 
 ```sh
 python3 packaging/windows/stage.py target/release/janjinha.exe /caminho/do/gstreamer Janjinha
+python3 packaging/windows/installer.py Janjinha Janjinha-0.10.0-Windows-x64-Setup.exe
 ```

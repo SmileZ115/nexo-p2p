@@ -46,6 +46,8 @@ struct Desktop {
     transmit_open: bool,
     settings: Option<Settings>,
     report: Option<PathBuf>,
+    report_message: String,
+    report_error: Option<String>,
     preparing_report: bool,
     preferences: Preferences,
     capture_kind: display::Kind,
@@ -58,6 +60,7 @@ struct Desktop {
     nick_input: String,
     sound: AudioChoice,
     sources: Vec<audio::App>,
+    source_icons: Vec<Option<egui::TextureHandle>>,
     source: Option<usize>,
     loading_sources: bool,
     source_error: Option<String>,
@@ -143,6 +146,8 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 transmit_open: false,
                 settings: None,
                 report: None,
+                report_message: String::new(),
+                report_error: None,
                 preparing_report: false,
                 capture_kind: display::Kind::Screen,
                 camera_available: false,
@@ -158,6 +163,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 sound: AudioChoice::System,
                 preferences,
                 sources: Vec::new(),
+                source_icons: Vec::new(),
                 source: None,
                 loading_sources: false,
                 source_error: None,
@@ -257,7 +263,7 @@ impl Desktop {
         self.submit(ctx, async move { Event::Broadcast(task.await) });
     }
 
-    fn events(&mut self) {
+    fn events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Displays(displays) => {
@@ -273,9 +279,16 @@ impl Desktop {
                 Event::Sources(result) => {
                     self.loading_sources = false;
                     match result {
-                        Ok(sources) => self.sources = sources,
+                        Ok(sources) => {
+                            self.source_icons = sources
+                                .iter()
+                                .map(|source| load_source_icon(ctx, source))
+                                .collect();
+                            self.sources = sources;
+                        }
                         Err(error) => {
                             self.sources.clear();
+                            self.source_icons.clear();
                             self.source_error = Some(format!("{error:#}"));
                             self.host.log.warn(
                                 "áudio",
@@ -322,7 +335,11 @@ impl Desktop {
                 Event::Report(result) => {
                     self.preparing_report = false;
                     match result {
-                        Ok(path) => self.report = Some(path),
+                        Ok(path) => {
+                            self.report = Some(path);
+                            self.report_message.clear();
+                            self.report_error = None;
+                        }
                         Err(error) => {
                             let message = format!("Falha ao preparar o relatório · {error:#}");
                             self.host.log.warn("relatório", &message);
@@ -598,12 +615,36 @@ impl Desktop {
                     .source
                     .and_then(|index| self.sources.get(index))
                     .map_or("Selecione o aplicativo", |source| &source.label);
+                if let Some(texture) = self
+                    .source
+                    .and_then(|index| self.source_icons.get(index))
+                    .and_then(Option::as_ref)
+                {
+                    ui.image((texture.id(), Vec2::splat(22.0)));
+                } else {
+                    ui.allocate_space(Vec2::splat(22.0));
+                }
                 egui::ComboBox::from_id_salt("audio-source")
-                    .width(290.0)
+                    .width(260.0)
                     .selected_text(label)
                     .show_ui(ui, |ui| {
                         for (index, source) in self.sources.iter().enumerate() {
-                            ui.selectable_value(&mut self.source, Some(index), &source.label);
+                            ui.horizontal(|ui| {
+                                if let Some(texture) =
+                                    self.source_icons.get(index).and_then(Option::as_ref)
+                                {
+                                    ui.image((texture.id(), Vec2::splat(20.0)));
+                                } else {
+                                    ui.allocate_space(Vec2::splat(20.0));
+                                }
+                                if ui
+                                    .selectable_label(self.source == Some(index), &source.label)
+                                    .clicked()
+                                {
+                                    self.source = Some(index);
+                                    ui.memory_mut(|memory| memory.close_popup());
+                                }
+                            });
                         }
                     });
                 if ui
@@ -994,47 +1035,83 @@ impl Desktop {
         }
     }
     fn report_window(&mut self, ctx: &egui::Context) {
-        let Some(path) = &self.report else { return };
+        let Some(path) = self.report.clone() else {
+            return;
+        };
         let mut open = true;
         egui::Window::new("Relatório de diagnóstico")
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
+            .resizable(true)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(410.0);
+                ui.set_width(470.0);
                 ui.label("Revise o arquivo com os dados técnicos da sessão antes de anexá-lo à issue.");
                 ui.weak(path.to_string_lossy());
+                ui.separator();
+                ui.label(RichText::new("O que aconteceu?").strong());
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.report_message)
+                        .hint_text("Descreva o erro, o que você estava fazendo e o que esperava que acontecesse.")
+                        .char_limit(1_600)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.weak("O repositório é privado. O navegador precisa estar conectado a uma conta com acesso ao projeto.");
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Abrir relatório").clicked() {
-                        if let Err(error) = open_path(path) {
+                        if let Err(error) = open_path(&path) {
                             self.host.log.warn("relatório", format_args!("Falha ao abrir o arquivo · {error}"));
-                            if let Some(settings) = &mut self.settings {
-                                settings.error = Some(format!("Falha ao abrir o relatório · {error}"));
-                            }
+                            self.report_error = Some(format!("Falha ao abrir o relatório · {error}"));
                         }
                     }
                     if ui.button("Copiar caminho").clicked() {
                         ctx.copy_text(path.to_string_lossy().into_owned());
                     }
-                    if ui.add(primary_button(ui, "Abrir issue no GitHub")).clicked() {
-                        ctx.open_url(egui::OpenUrl::new_tab(concat!(
-                            "https://github.com/SmileZ115/nexo-p2p/issues/new?",
-                            "title=Relat%C3%B3rio%20do%20Janjinha&body=",
-                            "Descreva%20o%20que%20aconteceu%20e%20anexe%20o%20relat%C3%B3rio%20.txt%20revisado."
-                        )));
+                    let described = !self.report_message.trim().is_empty();
+                    if ui
+                        .add_enabled(described, primary_button(ui, "Abrir issue no GitHub"))
+                        .on_disabled_hover_text("Escreva uma mensagem sobre o erro primeiro.")
+                        .clicked()
+                    {
+                        let url = report_issue_url(&self.report_message, &path);
+                        match open_url(&url) {
+                            Ok(()) => {
+                                self.report_error = None;
+                                self.host.log.info(
+                                    "relatório",
+                                    format_args!(
+                                        "Formulário de issue aberto · arquivo={} · descrição={} caracteres",
+                                        path.file_name().unwrap_or_default().to_string_lossy(),
+                                        self.report_message.chars().count(),
+                                    ),
+                                );
+                            }
+                            Err(error) => {
+                                let message = format!("Falha ao abrir o GitHub · {error}");
+                                self.host.log.warn("relatório", &message);
+                                self.report_error = Some(message);
+                            }
+                        }
                     }
                 });
+                if let Some(error) = &self.report_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                } else if !self.report_message.is_empty() {
+                    ui.weak("No GitHub, anexe o arquivo .txt ao formulário antes de enviar.");
+                }
             });
         if !open {
             self.report = None;
+            self.report_message.clear();
+            self.report_error = None;
         }
     }
 }
 
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.events();
+        self.events(ctx);
         if self.preferences.nick.is_empty() {
             self.identity(ctx);
             return;
@@ -1123,6 +1200,67 @@ fn open_path(path: &Path) -> std::io::Result<()> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+fn open_url(url: &str) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut command = Command::new("explorer.exe");
+    #[cfg(not(windows))]
+    let mut command = Command::new("xdg-open");
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPDIR").is_some() {
+        command.env_remove("LD_LIBRARY_PATH");
+        command.env_remove("LD_PRELOAD");
+        command.env_remove("GST_PLUGIN_PATH");
+        command.env_remove("GST_PLUGIN_SYSTEM_PATH");
+    }
+    let mut child = command.arg(url).spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn report_issue_url(message: &str, report: &Path) -> String {
+    let filename = report.file_name().unwrap_or_default().to_string_lossy();
+    let body = format!(
+        "## O que aconteceu\n\n{}\n\n## Relatório de diagnóstico\n\nAnexarei o arquivo `{filename}` a esta issue antes de enviá-la.\n\nVersão: Janjinha {}",
+        message.trim(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    format!(
+        "https://github.com/SmileZ115/nexo-p2p/issues/new?title={}&body={}",
+        percent_encode(&format!(
+            "Relatório do Janjinha {}",
+            env!("CARGO_PKG_VERSION")
+        )),
+        percent_encode(&body),
+    )
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn load_source_icon(ctx: &egui::Context, source: &audio::App) -> Option<egui::TextureHandle> {
+    let path = source.icon.as_ref()?;
+    let image = image::open(path).ok()?.thumbnail(64, 64).into_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    let pixels = image.into_raw();
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+    Some(ctx.load_texture(
+        format!("audio-app:{}:{}", source.label, path.display()),
+        image,
+        egui::TextureOptions::LINEAR,
+    ))
 }
 
 pub(super) fn broadcast_stats(ui: &mut egui::Ui, status: &media::BroadcastStatus) {

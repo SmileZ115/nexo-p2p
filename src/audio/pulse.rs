@@ -1,5 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
+    env, fs,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
@@ -88,26 +91,224 @@ pub fn record_environment(log: &Diagnostics) {
 pub(super) fn applications() -> Result<Vec<App>> {
     let stop = AtomicBool::new(false);
     let mut pulse = Pulse::connect(&stop)?;
-    pulse.query(&stop, |context, result| {
+    let streams = pulse.query(&stop, |context, result| {
         context.introspect().get_sink_input_info_list(move |item| {
             result.read(item, |input| {
-                let app = input
+                let application = input.proplist.get_str(properties::APPLICATION_NAME);
+                let binary = input
                     .proplist
-                    .get_str(properties::APPLICATION_NAME)
-                    .or_else(|| {
-                        input
-                            .proplist
-                            .get_str(properties::APPLICATION_PROCESS_BINARY)
-                    })
-                    .or_else(|| input.name.as_deref().map(str::to_owned))
-                    .unwrap_or_else(|| "Aplicativo".into());
-                App {
-                    label: format!("{app} · fluxo {}", input.index),
+                    .get_str(properties::APPLICATION_PROCESS_BINARY);
+                let process = input.proplist.get_str(properties::APPLICATION_PROCESS_ID);
+                let fallback = input.name.as_deref().map(str::to_owned);
+                let (key, label) = application_identity(
+                    application.as_deref(),
+                    binary.as_deref(),
+                    process.as_deref(),
+                    fallback.as_deref(),
+                );
+                Candidate {
+                    key,
+                    label,
+                    icon_name: input
+                        .proplist
+                        .get_str(properties::APPLICATION_ICON_NAME)
+                        .or(binary),
                     target: Target::from(input),
+                    score: (!input.corked, !input.mute, input.index),
                 }
             })
         })
-    })
+    })?;
+    let mut applications = HashMap::<String, Candidate>::new();
+    for candidate in streams {
+        applications
+            .entry(candidate.key.clone())
+            .and_modify(|current| {
+                if candidate.score > current.score {
+                    current.target = candidate.target.clone();
+                    current.score = candidate.score;
+                }
+                if current.icon_name.is_none() {
+                    current.icon_name = candidate.icon_name.clone();
+                }
+            })
+            .or_insert(candidate);
+    }
+    Ok(applications
+        .into_values()
+        .map(|candidate| App {
+            icon: find_application_icon(
+                candidate.icon_name.as_deref(),
+                &candidate.key,
+                &candidate.label,
+            ),
+            label: candidate.label,
+            target: candidate.target,
+        })
+        .collect())
+}
+
+struct Candidate {
+    key: String,
+    label: String,
+    icon_name: Option<String>,
+    target: Target,
+    score: (bool, bool, u32),
+}
+
+fn application_identity(
+    application: Option<&str>,
+    binary: Option<&str>,
+    process: Option<&str>,
+    fallback: Option<&str>,
+) -> (String, String) {
+    let binary = binary.map(clean_binary).filter(|name| !name.is_empty());
+    let application = application.map(str::trim).filter(|name| !name.is_empty());
+    let generic = application.is_none_or(generic_stream_name);
+    let label = if generic {
+        binary
+            .as_deref()
+            .map(pretty_application_name)
+            .or_else(|| fallback.map(str::to_owned))
+            .unwrap_or_else(|| "Aplicativo".into())
+    } else {
+        application.unwrap().to_owned()
+    };
+    let identity = binary
+        .filter(|name| name != "electron")
+        .unwrap_or_else(|| label.to_lowercase());
+    let key = if identity == "aplicativo" {
+        process.map_or(identity.clone(), |pid| format!("{identity}-{pid}"))
+    } else {
+        identity
+    };
+    (key, label)
+}
+
+fn clean_binary(binary: &str) -> String {
+    let binary = Path::new(binary)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    binary
+        .strip_suffix(".exe")
+        .or_else(|| binary.strip_suffix("-bin"))
+        .unwrap_or(&binary)
+        .to_owned()
+}
+
+fn generic_stream_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_lowercase().as_str(),
+        "webrtc voiceengine"
+            | "browser audio output"
+            | "default audio output"
+            | "audio output"
+            | "audio stream"
+            | "unknown"
+    )
+}
+
+fn pretty_application_name(binary: &str) -> String {
+    match binary {
+        "discord" => "Discord".into(),
+        "discordcanary" => "Discord Canary".into(),
+        "discordptb" => "Discord PTB".into(),
+        "zen" | "zen-browser" => "Zen".into(),
+        "firefox" => "Firefox".into(),
+        "chromium" => "Chromium".into(),
+        "chrome" | "google-chrome" | "google-chrome-stable" => "Google Chrome".into(),
+        "brave" | "brave-browser" => "Brave".into(),
+        "spotify" => "Spotify".into(),
+        "steamwebhelper" => "Steam".into(),
+        name => {
+            let mut title = name.replace(['-', '_'], " ");
+            if let Some(first) = title.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            title
+        }
+    }
+}
+
+fn find_application_icon(icon_name: Option<&str>, key: &str, label: &str) -> Option<PathBuf> {
+    let mut names = Vec::new();
+    for name in [icon_name, Some(key), Some(label)] {
+        let Some(name) = name.map(str::trim).filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let path = Path::new(name);
+        if path.is_absolute() && path.is_file() {
+            return Some(path.to_path_buf());
+        }
+        let name = path.file_stem()?.to_string_lossy().to_lowercase();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    icon_roots()
+        .into_iter()
+        .find_map(|root| find_png(&root, &names, 0))
+}
+
+fn icon_roots() -> Vec<PathBuf> {
+    let mut data = Vec::new();
+    if let Some(path) = env::var_os("XDG_DATA_HOME") {
+        data.push(PathBuf::from(path));
+    } else if let Some(home) = env::var_os("HOME") {
+        data.push(PathBuf::from(home).join(".local/share"));
+    }
+    for path in env::var_os("XDG_DATA_DIRS")
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into())
+        .to_string_lossy()
+        .split(':')
+        .filter(|path| !path.is_empty())
+    {
+        data.push(PathBuf::from(path));
+    }
+    if let Some(home) = env::var_os("HOME") {
+        data.push(PathBuf::from(home).join(".local/share/flatpak/exports/share"));
+    }
+    data.push(PathBuf::from("/var/lib/flatpak/exports/share"));
+    let mut roots = Vec::new();
+    for path in data {
+        for child in ["pixmaps", "icons"] {
+            let root = path.join(child);
+            if root.is_dir() && !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+    }
+    roots
+}
+
+fn find_png(directory: &Path, names: &[String], depth: u8) -> Option<PathBuf> {
+    if depth > 5 {
+        return None;
+    }
+    let entries = fs::read_dir(directory).ok()?;
+    let mut children = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            children.push(path);
+            continue;
+        }
+        if path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+            && path.file_stem().is_some_and(|stem| {
+                let stem = stem.to_string_lossy();
+                names.iter().any(|name| stem.eq_ignore_ascii_case(name))
+            })
+        {
+            return Some(path);
+        }
+    }
+    children
+        .into_iter()
+        .find_map(|child| find_png(&child, names, depth + 1))
 }
 
 pub(super) fn pipeline(source: &Source) -> Result<String> {
@@ -426,4 +627,35 @@ fn push(source: &gst_app::AppSrc, samples: Vec<u8>) -> Result<()> {
         .push_buffer(buffer)
         .context("A entrada de áudio do aplicativo foi encerrada.")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::application_identity;
+
+    #[test]
+    fn browser_streams_share_one_application_identity() {
+        let browser = application_identity(
+            Some("Browser Audio output"),
+            Some("zen-bin"),
+            Some("100"),
+            None,
+        );
+        let tab = application_identity(Some("Zen"), Some("zen-bin"), Some("200"), None);
+        assert_eq!(browser, ("zen".into(), "Zen".into()));
+        assert_eq!(tab, ("zen".into(), "Zen".into()));
+    }
+
+    #[test]
+    fn discord_voice_engine_uses_the_process_name() {
+        assert_eq!(
+            application_identity(
+                Some("WEBRTC VoiceEngine"),
+                Some("Discord"),
+                Some("321"),
+                None,
+            ),
+            ("discord".into(), "Discord".into())
+        );
+    }
 }
