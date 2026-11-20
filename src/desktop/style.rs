@@ -146,7 +146,6 @@ pub enum Icon {
     Broadcast,
     Room,
     Settings,
-    Quality,
     Pip,
     Focus,
     Grid,
@@ -158,7 +157,6 @@ pub enum Icon {
     Send,
     Audio,
     Muted,
-    Stats,
     Leave,
     Close,
 }
@@ -238,12 +236,6 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.add(egui::Shape::closed_line(gear, stroke));
             painter.circle_stroke(center, 2.35, stroke);
         }
-        Icon::Quality => {
-            path(&[(1.0, 4.5), (15.0, 4.5)]);
-            path(&[(1.0, 11.5), (15.0, 11.5)]);
-            painter.circle_filled(pos(5.0, 4.5), 2.2, color);
-            painter.circle_filled(pos(11.0, 11.5), 2.2, color);
-        }
         Icon::Pip => {
             outline(0.5, 2.0, 15.0, 12.0, 2.5);
             painter.rect_filled(
@@ -312,15 +304,6 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 curve([(12.4, 2.9), (15.6, 5.4), (15.6, 10.6), (12.4, 13.1)]);
             }
         }
-        Icon::Stats => {
-            for (x, top) in [(1.6, 9.5), (6.5, 5.8), (11.4, 2.1)] {
-                painter.rect_filled(
-                    Rect::from_min_size(pos(x, top), Vec2::new(3.0, 14.8 - top)),
-                    1.0,
-                    color,
-                );
-            }
-        }
         Icon::Leave => {
             curve([(0.7, 8.0), (2.2, 5.8), (3.5, 4.7), (5.3, 4.1)]);
             curve([(0.7, 8.0), (3.2, 12.3), (7.8, 14.3), (11.5, 11.8)]);
@@ -365,6 +348,7 @@ pub fn stats_header(ui: &mut egui::Ui, title: &str, copy: &str) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon(ui, Icon::Close, "Fechar estatísticas", false).clicked() {
                 ui.memory_mut(|memory| memory.close_popup());
+                ui.close_menu();
             }
             if ui.button("Copiar").clicked() {
                 ui.ctx().copy_text(copy.to_owned());

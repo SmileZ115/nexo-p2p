@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::{
     diagnostics::Diagnostics,
+    display::Kind as CaptureKind,
     media::BroadcastStatus,
     quality::{Resolution, ViewFps, ViewQuality, ViewSource},
     room::StreamKey,
@@ -17,7 +18,7 @@ use crate::{
 use super::{
     broadcast_stats, card, primary_button,
     rooms::Live,
-    style::{Icon, bandwidth, control_icon, icon, palette, popup, stats_header},
+    style::{Icon, bandwidth, control_icon, icon, palette, stats_header},
 };
 
 const MAX_STREAMS: usize = 8;
@@ -47,6 +48,13 @@ pub enum WatchEvent {
     },
 }
 
+pub(super) enum LocalAction {
+    Audio(Uuid),
+    Video(Uuid, CaptureKind),
+    Stop(Uuid),
+    RemoveViewer(Uuid, Uuid),
+}
+
 pub struct WatchGrid {
     streams: Vec<Stream>,
     runtime: Handle,
@@ -57,6 +65,8 @@ pub struct WatchGrid {
     fullscreen: bool,
     pip: Option<Uuid>,
     events: Vec<WatchEvent>,
+    local_actions: Vec<LocalAction>,
+    camera_available: bool,
     mute_all: bool,
 }
 
@@ -72,7 +82,6 @@ struct Stream {
     quality: ViewQuality,
     collapsed: bool,
     volume_open: bool,
-    popup: Option<egui::Id>,
 }
 
 struct Remote {
@@ -109,6 +118,7 @@ enum Action {
     Leave(Uuid),
     Retry(Uuid),
     Quality(Uuid, ViewQuality),
+    Local(LocalAction),
 }
 
 impl WatchGrid {
@@ -124,6 +134,8 @@ impl WatchGrid {
             fullscreen: false,
             pip: None,
             events: Vec::new(),
+            local_actions: Vec::new(),
+            camera_available: false,
             mute_all: false,
         }
     }
@@ -159,7 +171,6 @@ impl WatchGrid {
                     quality: ViewQuality::Original,
                     collapsed: false,
                     volume_open: false,
-                    popup: None,
                 });
             }
         }
@@ -208,7 +219,6 @@ impl WatchGrid {
                 quality: ViewQuality::Original,
                 collapsed: false,
                 volume_open: false,
-                popup: None,
             });
         }
         self.check_layout(ctx);
@@ -274,7 +284,8 @@ impl WatchGrid {
         }
         for stream in &mut self.streams {
             let in_pip = self.pip == Some(stream.id);
-            let visible = in_pip || self.focused.is_none_or(|id| id == stream.id);
+            let visible =
+                !stream.is_collapsed() && (in_pip || self.focused.is_none_or(|id| id == stream.id));
             let viewport = if in_pip {
                 pip_viewport()
             } else {
@@ -325,6 +336,10 @@ impl WatchGrid {
         }
     }
 
+    pub(super) fn set_camera_available(&mut self, available: bool) {
+        self.camera_available = available;
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
         if let Some(id) = self.focused {
@@ -339,7 +354,7 @@ impl WatchGrid {
                     LayoutMode::Focus
                 };
                 let size = Vec2::new(ui.available_width(), ui.available_height().max(90.0));
-                action = stream.tile(ui, size, mode, floating);
+                action = stream.tile(ui, size, mode, floating, self.camera_available);
                 if ui.input(|input| input.key_pressed(Key::F11)) {
                     action = Some(Action::Fullscreen(id));
                 }
@@ -389,7 +404,7 @@ impl WatchGrid {
         let action = ctx.show_viewport_immediate(pip_viewport(), builder, |ctx, class| {
             let content = |ui: &mut egui::Ui| {
                 let size = ui.available_size();
-                stream.tile(ui, size, LayoutMode::Pip, false)
+                stream.tile(ui, size, LayoutMode::Pip, false, self.camera_available)
             };
             if class == egui::ViewportClass::Embedded {
                 let mut visible = true;
@@ -438,8 +453,9 @@ impl WatchGrid {
                                             egui::Label::new(&stream.name).truncate(),
                                         )
                                         .on_hover_text(&stream.name);
-                                        if icon(ui, Icon::Play, "Assistir à transmissão", false)
-                                            .clicked()
+                                        if stream.remote.is_some()
+                                            && icon(ui, Icon::Play, "Assistir à transmissão", false)
+                                                .clicked()
                                         {
                                             action = stream.watch_action();
                                         }
@@ -524,7 +540,13 @@ impl WatchGrid {
                                 ui.available_width(),
                                 (row_height - padding - heading).max(110.0),
                             );
-                            let tile_action = stream.tile(ui, size, LayoutMode::Grid, floating);
+                            let tile_action = stream.tile(
+                                ui,
+                                size,
+                                LayoutMode::Grid,
+                                floating,
+                                self.camera_available,
+                            );
                             if minimized {
                                 Some(Action::Collapse(id, true))
                             } else {
@@ -548,10 +570,22 @@ impl WatchGrid {
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
+            Action::Local(action) => self.queue_local_action(action),
             Action::Join(key, quality) => self.events.push(WatchEvent::Join { key, quality }),
             Action::Collapse(id, collapsed) => {
                 if let Some(stream) = self.streams.iter_mut().find(|stream| stream.id == id) {
                     stream.collapsed = collapsed;
+                }
+                if collapsed {
+                    if self.pip == Some(id) {
+                        self.pip = None;
+                    }
+                    if self.focused == Some(id) {
+                        self.focused = None;
+                        if self.fullscreen {
+                            self.set_fullscreen(ctx, false);
+                        }
+                    }
                 }
             }
             Action::Maximize(id) => {
@@ -637,7 +671,6 @@ impl WatchGrid {
                 std::mem::replace(&mut stream.connection, State::Idle),
             );
             stream.texture = None;
-            stream.popup = None;
             stream.volume_open = false;
         } else {
             if let State::Local(status) = &stream.connection {
@@ -653,6 +686,14 @@ impl WatchGrid {
             egui::ViewportId::ROOT,
             egui::ViewportCommand::Fullscreen(active),
         );
+    }
+
+    pub(super) fn queue_local_action(&mut self, action: LocalAction) {
+        self.local_actions.push(action);
+    }
+
+    pub(super) fn take_local_actions(&mut self) -> Vec<LocalAction> {
+        std::mem::take(&mut self.local_actions)
     }
 
     pub fn take_events(&mut self) -> Vec<WatchEvent> {
@@ -764,7 +805,7 @@ impl WatchGrid {
 
 impl Stream {
     fn is_collapsed(&self) -> bool {
-        self.collapsed && matches!(self.connection, State::Idle)
+        self.collapsed && matches!(self.connection, State::Idle | State::Local(_))
     }
 
     fn watch_action(&self) -> Option<Action> {
@@ -863,6 +904,7 @@ impl Stream {
         size: Vec2,
         mode: LayoutMode,
         floating: bool,
+        camera_available: bool,
     ) -> Option<Action> {
         let video = self.video(ui, size, floating);
         if let State::Idle = self.connection {
@@ -897,15 +939,67 @@ impl Stream {
             });
         }
 
-        let open = self
-            .popup
-            .is_some_and(|id| ui.memory(|memory| memory.is_popup_open(id)));
-        if ui.rect_contains_pointer(video.rect) || open {
-            self.toolbar(ui, video.rect, mode, floating)
-        } else {
-            self.volume_open = false;
-            None
+        let mut action = None;
+        video.context_menu(|ui| {
+            ui.set_min_width(160.0);
+            if let State::Local(status) = &self.connection {
+                action = self
+                    .local_menu(ui, status, camera_available)
+                    .map(Action::Local);
+            } else {
+                ui.menu_button("Qualidade", |ui| {
+                    let limits = ui.id().with("limites");
+                    if let Some(quality) = self.quality_menu(ui, limits) {
+                        ui.data_mut(|data| data.remove::<ViewQuality>(limits));
+                        ui.close_menu();
+                        action = Some(Action::Quality(self.id, quality));
+                    }
+                });
+                ui.menu_button("Estatísticas", |ui| self.stats(ui));
+            }
+        });
+        if action.is_none() && !video.context_menu_opened() && ui.rect_contains_pointer(video.rect)
+        {
+            return self.toolbar(ui, video.rect, mode, floating);
         }
+        self.volume_open = false;
+        action
+    }
+
+    fn local_menu(
+        &self,
+        ui: &mut egui::Ui,
+        status: &BroadcastStatus,
+        camera_available: bool,
+    ) -> Option<LocalAction> {
+        let id = self.id;
+        let mut action = None;
+        ui.menu_button("Trocar vídeo", |ui| {
+            for &kind in CaptureKind::available(camera_available) {
+                if ui.button(kind.title()).clicked() {
+                    action = Some(LocalAction::Video(id, kind));
+                    ui.close_menu();
+                }
+            }
+        });
+        if ui.button("Trocar áudio").clicked() {
+            action = Some(LocalAction::Audio(id));
+            ui.close_menu();
+        }
+        ui.menu_button("Estatísticas", |ui| broadcast_stats(ui, status));
+        if !status.peers.is_empty() {
+            ui.menu_button("Espectadores", |ui| {
+                for peer in &status.peers {
+                    let short = peer.id.simple().to_string();
+                    let nick = peer.nick.as_deref().unwrap_or(&short[..8]);
+                    if ui.button(format!("Remover {nick}")).clicked() {
+                        action = Some(LocalAction::RemoveViewer(id, peer.id));
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+        action
     }
 
     fn toolbar(
@@ -915,7 +1009,15 @@ impl Stream {
         mode: LayoutMode,
         floating: bool,
     ) -> Option<Action> {
-        let count = if self.remote.is_some() { 7.0 } else { 5.0 };
+        let own = matches!(self.connection, State::Local(_));
+        let audio = !own && self.viewer().is_none_or(|viewer| viewer.has_audio);
+        let count = if own {
+            6.0
+        } else if audio {
+            5.0
+        } else {
+            4.0
+        };
         let width = count * 28.0 + (count - 1.0) * 2.0 + 6.0;
         let rect = Rect::from_center_size(
             egui::pos2(video.center().x, video.bottom() - 23.0),
@@ -985,49 +1087,22 @@ impl Stream {
                 {
                     action = Some(Action::Fullscreen(self.id));
                 }
-                if self.remote.is_some() {
+                if audio {
                     self.volume_control(ui, video);
-                    let quality = control_icon(
-                        ui,
-                        Icon::Quality,
-                        "Qualidade da transmissão",
-                        self.quality != ViewQuality::Original,
-                    )
-                    .on_hover_text("Qualidade da transmissão");
-                    if quality.clicked() {
-                        self.popup = Some(quality.id.with("popup"));
-                        ui.data_mut(|data| data.remove::<ViewQuality>(quality.id.with("limits")));
-                    }
-                    popup(ui, &quality, true, |ui| {
-                        if let Some(preset) = self.quality_menu(ui, quality.id.with("limits")) {
-                            ui.memory_mut(|memory| memory.close_popup());
-                            action = Some(Action::Quality(self.id, preset));
-                        }
-                    });
                 }
-                let stats = control_icon(ui, Icon::Stats, "Estatísticas", false)
-                    .on_hover_text("Estatísticas");
-                if stats.clicked() {
-                    self.popup = Some(stats.id.with("popup"));
+                if own && icon(ui, Icon::Minimize, "Minimizar prévia", false).clicked() {
+                    action = Some(Action::Collapse(self.id, true));
                 }
-                popup(ui, &stats, true, |ui| self.stats(ui));
-                let leave_label = if self.remote.is_some() {
-                    "Sair da transmissão"
+                let leave = if own {
+                    "Sair da prévia"
                 } else {
-                    "Ocultar minha prévia"
+                    "Sair da transmissão"
                 };
-                if control_icon(ui, Icon::Leave, leave_label, false)
-                    .on_hover_text(leave_label)
-                    .clicked()
-                {
-                    if self
-                        .popup
-                        .take()
-                        .is_some_and(|id| ui.memory(|memory| memory.is_popup_open(id)))
-                    {
-                        ui.memory_mut(|memory| memory.close_popup());
-                    }
+                if icon(ui, Icon::Leave, leave, false).clicked() {
                     action = Some(Action::Leave(self.id));
+                }
+                if own && icon(ui, Icon::Close, "Encerrar transmissão", false).clicked() {
+                    action = Some(Action::Local(LocalAction::Stop(self.id)));
                 }
             });
         action
@@ -1141,15 +1216,13 @@ impl Stream {
     }
 
     fn stats(&self, ui: &mut egui::Ui) {
-        if let State::Local(status) = &self.connection {
-            return broadcast_stats(ui, status);
-        }
         ui.set_min_width(297.0);
         let mut items = vec![self.status().to_owned()];
         if let Some(viewer) = self.viewer() {
             let (width, height) = viewer.video_size();
             if width > 0 {
                 items.push(format!("Recebendo {width} × {height} · {} fps", viewer.fps));
+                items.push(format!("Na interface · {} fps", viewer.render_fps));
             }
             let network = *viewer.network.lock().unwrap();
             items.push(format!("Taxa recebida · {}", bandwidth(network.kbps)));
@@ -1163,10 +1236,14 @@ impl Stream {
                 items.push(format!("{media} · jitter {jitter} · perda {loss}"));
             }
             items.push(format!("Buffer de reprodução · {} ms", viewer.buffer_ms()));
-            let peak = viewer
-                .audio_dbfs
-                .map_or_else(|| "Silêncio".into(), |db| format!("{db:.1} dBFS"));
-            items.push(format!("Pico de áudio · {peak}"));
+            if viewer.has_audio {
+                let peak = viewer
+                    .audio_dbfs
+                    .map_or_else(|| "Silêncio".into(), |db| format!("{db:.1} dBFS"));
+                items.push(format!("Pico de áudio · {peak}"));
+            } else {
+                items.push("Sem faixa de áudio".into());
+            }
         }
         let report = format!("{}\n{}", self.name, items.join("\n"));
         stats_header(ui, &self.name, &report);

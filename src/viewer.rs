@@ -26,6 +26,7 @@ struct Playback {
     frame: Mutex<Option<gst::Sample>>,
     error: Mutex<Option<String>>,
     frames: AtomicU64,
+    rendered: AtomicU64,
     replaced: AtomicU64,
     audio: AtomicU64,
     audio_peak: AtomicU32,
@@ -99,6 +100,8 @@ pub struct Viewer {
     last_stats: Instant,
     log: Diagnostics,
     pub fps: u64,
+    pub render_fps: u64,
+    pub has_audio: bool,
     pub audio_buffers: u64,
     pub audio_dbfs: Option<f64>,
     pub skipped_frames: u64,
@@ -185,6 +188,7 @@ impl Viewer {
     ) -> Result<(Self, String)> {
         let sdp = gst_sdp::SDPMessage::parse_buffer(signal.sdp.as_bytes())
             .context("O convite contém dados de conexão inválidos.")?;
+        let has_audio = sdp.medias().any(|media| media.media() == Some("audio"));
         let description = WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp);
         let pipeline = gst::Pipeline::builder().name("viewer").build();
         let playout = Playout::new(signal.lan);
@@ -244,6 +248,8 @@ impl Viewer {
             last_stats: Instant::now(),
             log,
             fps: 0,
+            render_fps: 0,
+            has_audio,
             audio_buffers: 0,
             audio_dbfs: None,
             skipped_frames: 0,
@@ -253,7 +259,7 @@ impl Viewer {
         viewer.log.info(
             "recepção",
             format_args!(
-                "amigo={} buffer WebRTC inicial={} ms",
+                "amigo={} buffer WebRTC inicial={} ms · áudio negociado={has_audio}",
                 viewer.id, viewer.playout.latency,
             ),
         );
@@ -285,7 +291,11 @@ impl Viewer {
 
     pub fn frame(&self) -> Result<Option<egui::ColorImage>> {
         let sample = self.playback.frame.lock().unwrap().take();
-        sample.as_ref().map(image).transpose()
+        let frame = sample.as_ref().map(image).transpose()?;
+        if frame.is_some() {
+            self.playback.rendered.fetch_add(1, Relaxed);
+        }
+        Ok(frame)
     }
 
     pub fn set_visible(&self, visible: bool) {
@@ -306,10 +316,10 @@ impl Viewer {
     pub fn set_render_width(&self, pixels: f32) {
         // Limit the RGBA conversion and texture upload to the size of the tile.
         // Coarse steps avoid renegotiation for each pixel when resizing the window.
-        let width = [384, 640, 960, 1280, 1920]
+        let width = [384, 640, 960, 1280, 1920, 2560, 3840]
             .into_iter()
             .find(|&width| width as f32 >= pixels)
-            .unwrap_or(1920);
+            .unwrap_or(3840);
         let mut video = self.playback.video_output.lock().unwrap();
         if video.width != width {
             video.width = width;
@@ -444,23 +454,32 @@ impl Viewer {
         let elapsed = self.last_stats.elapsed();
         if elapsed >= Duration::from_secs(3) && state == WebRTCPeerConnectionState::Connected {
             let count = self.playback.frames.swap(0, Relaxed);
-            self.fps = (count as f64 / elapsed.as_secs_f64()).round() as u64;
+            let rate = |count| (count as f64 / elapsed.as_secs_f64()).round() as u64;
+            self.fps = rate(count);
+            self.render_fps = rate(self.playback.rendered.swap(0, Relaxed));
             let audio = self.playback.audio.swap(0, Relaxed);
             self.audio_buffers = audio;
             let peak = self.playback.audio_peak.swap(0, Relaxed);
             self.audio_dbfs = (peak > 0).then(|| 20.0 * (f64::from(peak) / 32768.0).log10());
             self.skipped_frames = self.playback.replaced.swap(0, Relaxed);
-            let level = self
-                .audio_dbfs
-                .map_or_else(|| "silêncio".to_owned(), |db| format!("{db:.1} dBFS"));
+            let level = self.audio_dbfs.map_or_else(
+                || {
+                    if self.has_audio {
+                        "silêncio".to_owned()
+                    } else {
+                        "sem faixa de áudio".to_owned()
+                    }
+                },
+                |db| format!("{db:.1} dBFS"),
+            );
             let (width, height) = self.video_size();
             let audio_overruns = self.playback.audio_overruns.swap(0, Relaxed);
             let video_overruns = self.playback.video_overruns.swap(0, Relaxed);
             self.log.info(
                 "recepção",
                 format_args!(
-                    "amigo={} · vídeo={width}×{height} a {} fps · quadros substituídos={} · fila de vídeo cheia={video_overruns} · áudio={audio} buffers · fila de áudio cheia={audio_overruns} · nível={level}",
-                    self.id, self.fps, self.skipped_frames,
+                    "amigo={} · vídeo={width}×{height} a {} fps · interface={} fps · quadros substituídos={} · fila de vídeo cheia={video_overruns} · áudio={audio} buffers · fila de áudio cheia={audio_overruns} · nível={level}",
+                    self.id, self.fps, self.render_fps, self.skipped_frames,
                 ),
             );
             metrics::poll_network(
@@ -568,7 +587,9 @@ fn attach(
     );
     let branch = if codec == "OPUS" {
         let sink = if cfg!(windows) {
-            "wasapi2sink name=playback_audio async=false low-latency=true processing-deadline=0"
+            // RTP is already paced by the jitter buffer. Keep the device
+            // ring buffer independent of the timestamp and clock of the video.
+            "wasapi2sink name=playback_audio async=false sync=false provide-clock=false low-latency=false buffer-time=40000 latency-time=10000"
         } else {
             // RTP has already been paced by the WebRTC jitter buffer. Write PCM
             // into the PulseAudio/PipeWire sink as it arrives.
@@ -594,7 +615,7 @@ fn attach(
              valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
              queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
              videoconvertscale ! capsfilter name=video_size ! \
-             appsink name=frames sync=true async=false processing-deadline=0 max-lateness=40000000 qos=true max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false"
+             appsink name=frames sync=false async=false max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false"
         )
     };
     let bin = gst::parse::bin_from_description(&branch, true)

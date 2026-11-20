@@ -5,20 +5,23 @@ mod watch;
 
 use std::{
     future::Future,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
 
 use anyhow::{Result, anyhow};
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
+use futures_util::StreamExt;
+use gst::prelude::DeviceMonitorExt;
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
 use crate::{
-    Host, SourceChange, Start, Status, audio, cancel_capture, display, media,
+    Host, SourceChange, Start, Status, audio, camera, cancel_capture, display, media,
     preferences::{OpusMode, Preferences, Theme, VideoEncoder},
-    quality::{Performance, Resolution, VideoProfile},
+    quality::{self, Performance},
     signal, start_broadcast, stop_stream,
 };
 
@@ -26,10 +29,13 @@ use style::{Icon, bandwidth, icon, palette, popup, stats_header};
 
 enum Event {
     Displays(Vec<display::Display>),
+    CameraAvailable(bool),
     Sources(Result<Vec<audio::App>>),
     Capture(Result<Uuid>),
     Broadcast(Result<()>),
-    Performance(Uuid, Result<(Performance, Option<String>)>),
+    Performance(Result<Performance>),
+    Upload(Result<u32>),
+    Report(Result<PathBuf>),
 }
 
 struct Desktop {
@@ -39,19 +45,18 @@ struct Desktop {
     rx: mpsc::Receiver<Event>,
     transmit_open: bool,
     settings: Option<Settings>,
+    report: Option<PathBuf>,
+    preparing_report: bool,
     preferences: Preferences,
-    managed_stream: Option<Uuid>,
-    title: String,
-    preview: bool,
+    capture_kind: display::Kind,
+    camera_available: bool,
+    upload_kbps: Option<u32>,
     capture_busy: bool,
     screens: Vec<display::Display>,
     screen: usize,
-    video: VideoProfile,
-    adaptive: bool,
-    live_quality: Option<(VideoProfile, bool)>,
     change: Option<SourceChange>,
     nick_input: String,
-    per_app: bool,
+    sound: AudioChoice,
     sources: Vec<audio::App>,
     source: Option<usize>,
     loading_sources: bool,
@@ -75,14 +80,18 @@ enum SettingsTab {
     Audio,
     Video,
     Interface,
-    Performance,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AudioChoice {
+    Off,
+    System,
+    Application,
 }
 
 struct Settings {
     preferences: Preferences,
     tab: SettingsTab,
-    testing: Option<Uuid>,
-    test_error: Option<String>,
     log_input: String,
     error: Option<String>,
 }
@@ -133,18 +142,20 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 rx,
                 transmit_open: false,
                 settings: None,
-                managed_stream: None,
-                title: String::new(),
-                preview: false,
+                report: None,
+                preparing_report: false,
+                capture_kind: display::Kind::Screen,
+                camera_available: false,
+                upload_kbps: preferences
+                    .performance
+                    .as_ref()
+                    .and_then(|report| report.upload_kbps),
                 capture_busy: false,
                 screens: Vec::new(),
                 screen: 0,
-                video: preferences.recommended(),
-                adaptive: true,
-                live_quality: None,
                 change: None,
                 nick_input: String::new(),
-                per_app: false,
+                sound: AudioChoice::System,
                 preferences,
                 sources: Vec::new(),
                 source: None,
@@ -160,7 +171,8 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 show_failure: false,
                 last_poll: Instant::now(),
             };
-            app.refresh_displays(&cc.egui_ctx);
+            app.test_performance(&cc.egui_ctx);
+            app.monitor_cameras(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -174,6 +186,39 @@ impl Desktop {
         self.runtime.spawn(async move {
             let _ = tx.send(task.await);
             ctx.request_repaint();
+        });
+    }
+
+    fn monitor_cameras(&self, ctx: &egui::Context) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        let mut quit = self.host.exit.subscribe();
+        self.runtime.spawn(async move {
+            let Ok(Some(monitor)) = tokio::task::spawn_blocking(camera::start_monitor).await else {
+                return;
+            };
+            let bus = monitor.bus();
+            let mut changes = bus.stream_filtered(&[
+                gst::MessageType::DeviceAdded,
+                gst::MessageType::DeviceRemoved,
+                gst::MessageType::DeviceChanged,
+            ]);
+            let mut previous = None;
+            loop {
+                let available = !camera::monitored_devices(&monitor).is_empty();
+                if previous != Some(available) {
+                    if tx.send(Event::CameraAvailable(available)).is_err() {
+                        break;
+                    }
+                    previous = Some(available);
+                    ctx.request_repaint();
+                }
+                tokio::select! {
+                    _ = quit.changed() => break,
+                    message = changes.next() => if message.is_none() { break; },
+                }
+            }
+            monitor.stop();
         });
     }
 
@@ -213,13 +258,17 @@ impl Desktop {
     }
 
     fn events(&mut self) {
-        for event in self.rx.try_iter() {
+        while let Ok(event) = self.rx.try_recv() {
             match event {
                 Event::Displays(displays) => {
                     self.screens = displays;
                     if !self.screens.iter().any(|display| display.id == self.screen) {
                         self.screen = self.screens.first().map_or(0, |display| display.id);
                     }
+                }
+                Event::CameraAvailable(available) => {
+                    self.camera_available = available;
+                    self.watch.set_camera_available(available);
                 }
                 Event::Sources(result) => {
                     self.loading_sources = false;
@@ -235,30 +284,60 @@ impl Desktop {
                         }
                     }
                 }
-                Event::Performance(token, result) => {
-                    if let Some(settings) = self
-                        .settings
-                        .as_mut()
-                        .filter(|settings| settings.testing == Some(token))
-                    {
-                        settings.testing = None;
-                        match result {
-                            Ok((performance, warning)) => {
-                                settings.preferences.performance = Some(performance);
-                                settings.test_error = warning;
+                Event::Performance(result) => match result {
+                    Ok(mut report) => {
+                        self.host.log.info(
+                            "desempenho",
+                            format_args!(
+                                "Teste inicial · encoder={} · {} fps a 1080p · núcleos={}",
+                                report.encoder, report.encoder_fps, report.threads
+                            ),
+                        );
+                        report.upload_kbps = self.upload_kbps;
+                        self.preferences.performance = Some(report);
+                        self.cache_performance();
+                    }
+                    Err(error) => self.host.log.warn(
+                        "desempenho",
+                        format_args!("Falha no teste de codificação · {error:#}"),
+                    ),
+                },
+                Event::Upload(result) => match result {
+                    Ok(kbps) => {
+                        self.upload_kbps = Some(kbps);
+                        self.host.log.info(
+                            "desempenho",
+                            format_args!("Teste inicial · upload={kbps} kb/s"),
+                        );
+                        if let Some(report) = self.preferences.performance.as_mut() {
+                            report.upload_kbps = Some(kbps);
+                            self.cache_performance();
+                        }
+                    }
+                    Err(error) => self.host.log.warn(
+                        "desempenho",
+                        format_args!("Falha no teste de upload · {error:#}"),
+                    ),
+                },
+                Event::Report(result) => {
+                    self.preparing_report = false;
+                    match result {
+                        Ok(path) => self.report = Some(path),
+                        Err(error) => {
+                            let message = format!("Falha ao preparar o relatório · {error:#}");
+                            self.host.log.warn("relatório", &message);
+                            if let Some(settings) = &mut self.settings {
+                                settings.error = Some(message);
                             }
-                            Err(error) => settings.test_error = Some(format!("{error:#}")),
                         }
                     }
                 }
                 Event::Capture(result) => {
                     self.capture_busy = false;
                     match result {
-                        Ok(id) => {
-                            self.managed_stream = Some(id);
-                            if self.change.take().is_none() {
-                                self.title.clear();
-                            }
+                        Ok(_) => {
+                            self.transmit_open = false;
+                            self.change = None;
                         }
                         Err(error) => self.host_error = Some(format!("{error:#}")),
                     }
@@ -275,65 +354,95 @@ impl Desktop {
         }
     }
 
+    fn test_performance(&self, ctx: &egui::Context) {
+        let (encoder, hardware) = (self.preferences.encoder, self.preferences.hardware);
+        self.submit(ctx, async move {
+            Event::Performance(
+                tokio::task::spawn_blocking(move || media::test_performance(encoder, hardware))
+                    .await
+                    .map_err(Into::into)
+                    .and_then(|result| result),
+            )
+        });
+        if !self.host.options.lan && !self.host.options.test_pattern {
+            self.submit(ctx, async {
+                Event::Upload(
+                    tokio::task::spawn_blocking(quality::measure_upload)
+                        .await
+                        .map_err(Into::into)
+                        .and_then(|result| result),
+                )
+            });
+        }
+    }
+
+    fn cache_performance(&mut self) {
+        if let Some(settings) = &mut self.settings {
+            settings.preferences.performance = self.preferences.performance.clone();
+        }
+        if let Err(error) = self.preferences.save() {
+            self.host.log.warn(
+                "desempenho",
+                format_args!("Falha ao salvar o resultado do teste · {error}"),
+            );
+        }
+    }
+
+    fn open_capture(
+        &mut self,
+        ctx: &egui::Context,
+        kind: display::Kind,
+        change: Option<SourceChange>,
+    ) {
+        self.close_settings(ctx);
+        self.rooms.open = false;
+        self.host_error = None;
+        self.transmit_open = true;
+        self.capture_kind = kind;
+        self.change = change;
+        if matches!(change, Some(SourceChange::Audio { .. })) {
+            self.sound = if self.status.broadcasts.iter().any(|status| {
+                Some(status.id) == change.map(SourceChange::id) && status.audio_enabled
+            }) {
+                AudioChoice::System
+            } else {
+                AudioChoice::Off
+            };
+        } else {
+            self.screen = usize::MAX;
+            self.screens.clear();
+            self.refresh_displays(ctx);
+        }
+    }
+
     fn transmit_window(&mut self, ctx: &egui::Context) {
         let mut open = self.transmit_open;
-        egui::Window::new("Transmitir")
+        let title = match self.change {
+            Some(SourceChange::Audio { .. }) => "Trocar áudio",
+            Some(SourceChange::Video { .. }) => "Trocar vídeo",
+            _ => self.capture_kind.action(),
+        };
+        egui::Window::new(title)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .default_width(535.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_width(535.0_f32.min((ctx.screen_rect().width() - 36.0).max(260.0)));
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.screen_rect().height() - 104.0).max(220.0))
-                    .show(ui, |ui| self.transmit_content(ui));
+                ui.set_width(465.0_f32.min((ctx.screen_rect().width() - 36.0).max(260.0)));
+                self.transmit_content(ui);
             });
         self.transmit_open = open;
     }
 
     fn transmit_content(&mut self, ui: &mut egui::Ui) {
-        let was_selected = self.managed_stream;
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.managed_stream, None, "+ Nova captura");
-            for broadcast in &self.status.broadcasts {
-                ui.selectable_value(
-                    &mut self.managed_stream,
-                    Some(broadcast.id),
-                    &broadcast.title,
-                )
-                .on_hover_text(format!("{} · {}", broadcast.source, broadcast.title));
-            }
-        });
-        if self.managed_stream != was_selected {
-            self.change = None;
-            self.host_error = None;
-        }
-        ui.separator();
         if self.capture_busy || self.status.starting {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(
-                    if matches!(self.change, Some(SourceChange::Quality { .. })) {
-                        "Aplicando qualidade…"
-                    } else {
-                        "Preparando a captura…"
-                    },
-                );
+                ui.label("Preparando a captura…");
                 if self.status.starting && ui.button("Cancelar").clicked() {
                     self.runtime.spawn(cancel_capture(self.host.clone()));
                 }
             });
-        } else if self.change.is_some() {
-            self.capture_settings(ui);
-        } else if let Some(status) = self
-            .status
-            .broadcasts
-            .iter()
-            .find(|item| Some(item.id) == self.managed_stream)
-            .cloned()
-        {
-            ui.push_id(status.id, |ui| self.active_broadcast(ui, &status));
         } else {
             self.capture_settings(ui);
         }
@@ -344,106 +453,81 @@ impl Desktop {
 
     fn capture_settings(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let changing_quality = matches!(self.change, Some(SourceChange::Quality { .. }));
-        let use_video =
-            !changing_quality && !matches!(self.change, Some(SourceChange::Audio { .. }));
-        let use_audio =
-            !changing_quality && !matches!(self.change, Some(SourceChange::Video { .. }));
+        let use_video = !matches!(self.change, Some(SourceChange::Audio { .. }));
+        let use_audio = !matches!(self.change, Some(SourceChange::Video { .. }));
+        let screens = self
+            .screens
+            .iter()
+            .filter(|screen| screen.target.supports(self.capture_kind));
+        if !screens.clone().any(|screen| screen.id == self.screen) {
+            self.screen = screens
+                .clone()
+                .next()
+                .map_or(usize::MAX, |screen| screen.id);
+        }
+        let target = screens
+            .clone()
+            .find(|screen| screen.id == self.screen)
+            .map(|screen| screen.target);
         if use_video {
             self.video_source(ui);
-        }
-        if self.change.is_none() {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.title)
-                    .hint_text("Nome da transmissão (opcional)")
-                    .char_limit(48)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(10.0);
-            quality_controls(
-                ui,
-                &mut self.video,
-                &mut self.adaptive,
-                self.preferences.recommended(),
-            );
-            ui.add_space(9.0);
-        } else if changing_quality {
-            let (video, adaptive) = self.live_quality.as_mut().unwrap();
-            quality_controls(ui, video, adaptive, self.preferences.recommended());
-            ui.weak(
-                "Ao mudar a resolução ou os FPS, os espectadores se reconectam automaticamente.",
-            );
+            ui.add_space(6.0);
         }
         if use_audio {
             self.audio_source(ui);
         }
-        let audio = if !use_audio || self.host.options.test_pattern || !self.per_app {
-            Some(audio::Source::System)
-        } else {
-            self.source
+        let audio = match self.sound {
+            AudioChoice::Application if use_audio => self
+                .source
                 .and_then(|index| self.sources.get(index))
                 .cloned()
-                .map(audio::Source::Application)
+                .map(audio::Source::Application),
+            _ => Some(audio::Source::System),
         };
         ui.add_space(8.0);
-        if self.change.is_none() {
-            ui.checkbox(&mut self.preview, "Mostrar minha transmissão na grade")
-                .on_hover_text("A prévia local é silenciosa.");
-        }
-        ui.horizontal(|ui| {
-            let button = match self.change {
-                Some(SourceChange::Quality { .. }) => "Aplicar qualidade",
-                Some(_) => "Trocar fonte",
-                None => "Iniciar transmissão",
+        let button = if self.change.is_some() {
+            "Trocar fonte"
+        } else {
+            "Iniciar transmissão"
+        };
+        if ui
+            .add_enabled(
+                audio.is_some() && (!use_video || target.is_some()),
+                primary_button(ui, button),
+            )
+            .clicked()
+            && let Some(audio) = audio
+        {
+            let start = Start {
+                display: self.screen,
+                preset: "auto".into(),
+                upload_kbps: if self.host.options.lan {
+                    None
+                } else {
+                    self.upload_kbps
+                },
+                performance: self.preferences.performance.clone(),
+                nick: self.preferences.nick.clone(),
+                title: String::new(),
+                hardware: Some(self.preferences.hardware),
+                target,
+                kind: Some(self.capture_kind),
+                preview: true,
+                custom: None,
+                adaptive: false,
+                encoder: self.preferences.encoder,
+                opus: self.preferences.opus,
+                change: self.change,
+                sound: self.sound != AudioChoice::Off,
+                audio,
             };
-            if ui
-                .add_enabled(
-                    audio.is_some() && (!use_video || !self.screens.is_empty()),
-                    primary_button(ui, button),
-                )
-                .clicked()
-            {
-                if let Some(audio) = audio {
-                    let (video, adaptive) = self
-                        .live_quality
-                        .filter(|_| changing_quality)
-                        .unwrap_or((self.video, self.adaptive));
-                    let start = Start {
-                        display: self.screen,
-                        preset: "720p30".into(),
-                        upload_kbps: self
-                            .preferences
-                            .performance
-                            .as_ref()
-                            .and_then(|report| report.upload_kbps),
-                        nick: self.preferences.nick.clone(),
-                        title: self.title.clone(),
-                        hardware: Some(self.preferences.hardware),
-                        target: self
-                            .screens
-                            .iter()
-                            .find(|screen| screen.id == self.screen)
-                            .map(|screen| screen.target),
-                        preview: self.preview,
-                        custom: Some(video),
-                        adaptive,
-                        encoder: self.preferences.encoder,
-                        opus: self.preferences.opus,
-                        change: self.change,
-                        audio,
-                    };
-                    let host = self.host.clone();
-                    self.capture_busy = true;
-                    self.host_error = None;
-                    self.submit(&ctx, async move {
-                        Event::Capture(start_broadcast(host, start).await)
-                    });
-                }
-            }
-            if self.change.is_some() && ui.button("Voltar").clicked() {
-                self.change = None;
-            }
-        });
+            let host = self.host.clone();
+            self.capture_busy = true;
+            self.host_error = None;
+            self.submit(&ctx, async move {
+                Event::Capture(start_broadcast(host, start).await)
+            });
+        }
     }
 
     fn video_source(&mut self, ui: &mut egui::Ui) {
@@ -456,14 +540,22 @@ impl Desktop {
                 .find(|screen| screen.id == self.screen)
                 .map_or_else(
                     || "Nenhuma fonte disponível".to_owned(),
-                    display::Display::label,
+                    |display| display.label(self.capture_kind),
                 );
             egui::ComboBox::from_id_salt("screen")
                 .width(290.0)
                 .selected_text(label)
                 .show_ui(ui, |ui| {
-                    for screen in &self.screens {
-                        ui.selectable_value(&mut self.screen, screen.id, screen.label());
+                    for screen in self
+                        .screens
+                        .iter()
+                        .filter(|screen| screen.target.supports(self.capture_kind))
+                    {
+                        ui.selectable_value(
+                            &mut self.screen,
+                            screen.id,
+                            screen.label(self.capture_kind),
+                        );
                     }
                 });
             if ui.button("Atualizar fontes").clicked() {
@@ -475,141 +567,84 @@ impl Desktop {
             .iter()
             .any(|screen| screen.id == self.screen && screen.system_picker)
         {
-            ui.weak("Escolha uma tela ou janela no seletor do Wayland.");
+            ui.weak(match self.capture_kind {
+                display::Kind::Window => "Escolha a janela do aplicativo no seletor do Wayland.",
+                _ => "Escolha a tela no seletor do Wayland.",
+            });
         }
     }
 
     fn audio_source(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         ui.label(RichText::new("Fonte de áudio").strong());
-        if self.host.options.test_pattern {
-            ui.label("Tom estéreo de teste");
-        } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(&mut self.sound, AudioChoice::Off, "Sem áudio");
+            if self.host.options.test_pattern {
+                ui.radio_value(&mut self.sound, AudioChoice::System, "Tom estéreo de teste");
+                return;
+            }
+            ui.radio_value(&mut self.sound, AudioChoice::System, "Sistema inteiro");
+            if ui
+                .radio_value(&mut self.sound, AudioChoice::Application, "Um aplicativo")
+                .changed()
+                && !self.loading_sources
+            {
+                self.refresh_sources(&ctx);
+            }
+        });
+        if self.sound == AudioChoice::Application {
             ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut self.per_app, false, "Sistema inteiro");
+                let label = self
+                    .source
+                    .and_then(|index| self.sources.get(index))
+                    .map_or("Selecione o aplicativo", |source| &source.label);
+                egui::ComboBox::from_id_salt("audio-source")
+                    .width(290.0)
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (index, source) in self.sources.iter().enumerate() {
+                            ui.selectable_value(&mut self.source, Some(index), &source.label);
+                        }
+                    });
                 if ui
-                    .radio_value(&mut self.per_app, true, "Um aplicativo")
-                    .changed()
-                    && !self.loading_sources
+                    .add_enabled(
+                        !self.loading_sources,
+                        egui::Button::new("Atualizar aplicativos"),
+                    )
+                    .clicked()
                 {
                     self.refresh_sources(&ctx);
                 }
-            });
-            if self.per_app {
-                ui.horizontal_wrapped(|ui| {
-                    let label = self
-                        .source
-                        .and_then(|index| self.sources.get(index))
-                        .map_or("Selecione o aplicativo", |source| &source.label);
-                    egui::ComboBox::from_id_salt("audio-source")
-                        .width(290.0)
-                        .selected_text(label)
-                        .show_ui(ui, |ui| {
-                            for (index, source) in self.sources.iter().enumerate() {
-                                ui.selectable_value(&mut self.source, Some(index), &source.label);
-                            }
-                        });
-                    if ui
-                        .add_enabled(
-                            !self.loading_sources,
-                            egui::Button::new("Atualizar aplicativos"),
-                        )
-                        .clicked()
-                    {
-                        self.refresh_sources(&ctx);
-                    }
-                    if self.loading_sources {
-                        ui.spinner();
-                    }
-                });
-                if let Some(error) = &self.source_error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                } else if cfg!(target_os = "linux") {
-                    ui.weak("Inicie o som no aplicativo e atualize a lista se ele não aparecer.");
-                } else {
-                    ui.weak("Abra a janela do aplicativo que você quer compartilhar.");
+                if self.loading_sources {
+                    ui.spinner();
                 }
+            });
+            if let Some(error) = &self.source_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            } else if cfg!(target_os = "linux") {
+                ui.weak("Inicie o som no aplicativo e atualize a lista se ele não aparecer.");
+            } else {
+                ui.weak("Abra a janela do aplicativo que você quer compartilhar.");
             }
         }
     }
 
-    fn active_broadcast(&mut self, ui: &mut egui::Ui, status: &media::BroadcastStatus) {
-        let stream = status.id;
-        let mut preview = status.preview.enabled();
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&status.title).strong());
-            ui.colored_label(palette(ui.ctx()).accent, "Transmitindo");
-            let stats = icon(ui, Icon::Stats, "Estatísticas da transmissão", false);
-            popup(ui, &stats, false, |ui| broadcast_stats(ui, status));
-        });
-        ui.label(format!(
-            "{} × {} · {} fps · {} · áudio da fonte {}",
-            status.preset.width,
-            status.preset.height,
-            status.preset.fps,
-            status.codec,
-            status.audio_source
-        ));
-        if let Some(sample) = status.metrics {
-            let audio = sample
-                .audio_dbfs
-                .map_or_else(|| "silêncio".into(), |db| format!("{db:.0} dBFS"));
-            ui.weak(format!(
-                "{} fps codificados · {} kb/s · áudio {audio}",
-                sample.encoded_fps, sample.video_kbps
-            ));
-        }
-        if ui
-            .checkbox(&mut preview, "Mostrar minha transmissão na grade")
-            .changed()
-        {
-            status.preview.set_enabled(preview);
-            self.watch
-                .sync_local(ui.ctx(), &self.status.broadcasts, &self.preferences.nick);
-        }
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Ajustar qualidade").clicked() {
-                self.change = Some(SourceChange::Quality { id: stream });
-                self.live_quality = Some((status.profile, status.automatic));
-            }
-            if ui.button("Trocar vídeo").clicked() {
-                self.change = Some(SourceChange::Video { id: stream });
-                self.refresh_displays(ui.ctx());
-            }
-            if ui.button("Trocar áudio").clicked() {
-                self.change = Some(SourceChange::Audio { id: stream });
-                if self.per_app && !self.host.options.test_pattern {
-                    self.refresh_sources(ui.ctx());
+    fn local_actions(&mut self, ctx: &egui::Context) {
+        for action in self.watch.take_local_actions() {
+            match action {
+                watch::LocalAction::Audio(id) => {
+                    self.open_capture(ctx, display::Kind::Screen, Some(SourceChange::Audio { id }))
+                }
+                watch::LocalAction::Video(id, kind) => {
+                    self.open_capture(ctx, kind, Some(SourceChange::Video { id }))
+                }
+                watch::LocalAction::Stop(id) => {
+                    self.host_action(ctx, stop_stream(self.host.clone(), id))
+                }
+                watch::LocalAction::RemoveViewer(stream, peer) => {
+                    self.rooms.remove_viewer(stream, peer)
                 }
             }
-            if ui
-                .add_enabled(!self.host_busy, egui::Button::new("Encerrar transmissão"))
-                .clicked()
-            {
-                self.host_action(ui.ctx(), stop_stream(self.host.clone(), stream));
-            }
-            if self.host_busy {
-                ui.spinner();
-            }
-        });
-        if !status.peers.is_empty() {
-            ui.add_space(8.0);
-            ui.separator();
-            ui.label(RichText::new("Espectadores").strong());
-        }
-        for peer in &status.peers {
-            ui.horizontal_wrapped(|ui| {
-                let short = peer.id.simple().to_string();
-                ui.label(format!(
-                    "{} · {}",
-                    peer.nick.as_deref().unwrap_or(&short[..8]),
-                    peer_state(peer.state)
-                ));
-                if ui.small_button("Remover").clicked() {
-                    self.rooms.remove_viewer(stream, peer.id);
-                }
-            });
         }
     }
 
@@ -623,13 +658,6 @@ impl Desktop {
         }
         self.watch
             .sync_local(ctx, &self.status.broadcasts, &self.preferences.nick);
-        if self
-            .managed_stream
-            .is_some_and(|id| !self.status.broadcasts.iter().any(|item| item.id == id))
-        {
-            self.managed_stream = None;
-            self.change = None;
-        }
         if self.status.error != self.seen_failure {
             self.seen_failure = self.status.error.clone();
             self.show_failure = self.seen_failure.is_some();
@@ -706,29 +734,17 @@ impl Desktop {
                         1 => "Transmitir · 1 ativa".to_owned(),
                         count => format!("Transmitir · {count} ativas"),
                     };
-                    if icon(
+                    let transmit = icon(
                         ui,
                         Icon::Broadcast,
                         &transmit_hint,
                         self.transmit_open || !self.status.broadcasts.is_empty(),
-                    )
-                    .clicked()
-                    {
+                    );
+                    if self.rooms.active() {
+                        self.capture_menu(ui, &transmit);
+                    } else if transmit.clicked() {
                         self.close_settings(ctx);
-                        if !self.rooms.active() {
-                            self.rooms.open = true;
-                            return;
-                        }
-                        self.transmit_open = !self.transmit_open;
-                        self.rooms.open = false;
-                        if self.transmit_open {
-                            self.managed_stream = None;
-                            self.change = None;
-                            self.refresh_displays(ctx);
-                            if self.per_app && self.sources.is_empty() && !self.loading_sources {
-                                self.refresh_sources(ctx);
-                            }
-                        }
+                        self.rooms.open = true;
                     }
                     if icon(ui, Icon::Room, "Sala", self.rooms.open).clicked() {
                         self.transmit_open = false;
@@ -742,8 +758,6 @@ impl Desktop {
                         self.settings = self.settings.is_none().then(|| Settings {
                             preferences: self.preferences.clone(),
                             tab: SettingsTab::default(),
-                            testing: None,
-                            test_error: None,
                             log_input: self
                                 .preferences
                                 .log_directory
@@ -784,14 +798,7 @@ impl Desktop {
                                 "Copiar convite"
                             };
                             let invite = icon(ui, Icon::Send, label, recent);
-                            let mut legacy = false;
-                            invite.context_menu(|ui| {
-                                if ui.button("Copiar convite para versões antigas").clicked() {
-                                    legacy = true;
-                                    ui.close_menu();
-                                }
-                            });
-                            if (invite.clicked() || legacy) && self.rooms.copy_invite(ctx, legacy) {
+                            if invite.clicked() && self.rooms.copy_invite(ctx) {
                                 ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
                             }
                             if recent {
@@ -801,6 +808,50 @@ impl Desktop {
                     }
                 });
             });
+    }
+
+    fn capture_menu(&mut self, ui: &mut egui::Ui, button: &egui::Response) {
+        popup(ui, button, true, |ui| {
+            ui.set_width(210.0);
+            let ctx = ui.ctx().clone();
+            let busy = self.capture_busy || self.status.starting;
+            for &kind in display::Kind::available(self.camera_available) {
+                let label = egui::Button::new(kind.action()).min_size(Vec2::new(210.0, 25.0));
+                if ui.add_enabled(!busy, label).clicked() {
+                    ui.memory_mut(|memory| memory.close_popup());
+                    self.open_capture(&ctx, kind, None);
+                }
+            }
+            if busy && self.status.starting && ui.button("Cancelar captura").clicked() {
+                ui.memory_mut(|memory| memory.close_popup());
+                self.runtime.spawn(cancel_capture(self.host.clone()));
+            }
+            let hidden = self
+                .status
+                .broadcasts
+                .iter()
+                .filter(|status| !status.preview.enabled());
+            if hidden.clone().next().is_some() {
+                ui.separator();
+            }
+            for status in hidden {
+                ui.horizontal(|ui| {
+                    ui.add_sized([135.0, 28.0], egui::Label::new(&status.title).truncate())
+                        .on_hover_text(&status.title);
+                    if icon(ui, Icon::Restore, "Restaurar prévia", false).clicked() {
+                        status.preview.set_enabled(true);
+                        ui.memory_mut(|memory| memory.close_popup());
+                    }
+                    ui.add_enabled_ui(!self.host_busy, |ui| {
+                        if icon(ui, Icon::Close, "Encerrar transmissão", false).clicked() {
+                            self.watch
+                                .queue_local_action(watch::LocalAction::Stop(status.id));
+                            ui.memory_mut(|memory| memory.close_popup());
+                        }
+                    });
+                });
+            }
+        });
     }
 
     fn close_settings(&mut self, ctx: &egui::Context) {
@@ -815,7 +866,7 @@ impl Desktop {
         };
         let mut open = true;
         let mut saved = false;
-        let mut test = None;
+        let mut prepare_report = false;
         egui::Window::new("Configurações")
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -828,7 +879,6 @@ impl Desktop {
                     for (tab, label) in [
                         (SettingsTab::General, "Geral"), (SettingsTab::Profile, "Perfil"), (SettingsTab::Audio, "Áudio"),
                         (SettingsTab::Video, "Vídeo"), (SettingsTab::Interface, "Interface"),
-                        (SettingsTab::Performance, "Desempenho"),
                     ] { ui.selectable_value(&mut settings.tab, tab, label); }
                 });
                 ui.separator();
@@ -839,10 +889,14 @@ impl Desktop {
                         ui.separator();
                         ui.label(RichText::new("Pasta de logs").strong());
                         if let Some(path) = self.host.log.directory() {
-                            let path = path.to_string_lossy();
+                            ui.label(path.to_string_lossy());
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(path.as_ref());
-                                if ui.small_button("Copiar caminho").clicked() { ctx.copy_text(path.into_owned()); }
+                                if ui.small_button("Abrir pasta de logs").clicked() {
+                                    settings.error = open_path(&path).err().map(|error| format!("Falha ao abrir a pasta de logs · {error}"));
+                                }
+                                if ui.small_button("Copiar caminho").clicked() {
+                                    ctx.copy_text(path.to_string_lossy().into_owned());
+                                }
                             });
                         } else {
                             ui.colored_label(ui.visuals().error_fg_color, "Gravação em arquivo indisponível.");
@@ -850,6 +904,9 @@ impl Desktop {
                         ui.add(egui::TextEdit::singleline(&mut settings.log_input)
                             .hint_text("Pasta padrão").desired_width(f32::INFINITY));
                         if ui.small_button("Usar pasta padrão").clicked() { settings.log_input.clear(); }
+                        ui.separator();
+                        prepare_report = ui.add_enabled(!self.preparing_report, egui::Button::new("Preparar relatório")).clicked();
+                        if self.preparing_report { ui.spinner(); }
                     }
                     SettingsTab::Profile => {
                         ui.label(RichText::new("Nick").strong());
@@ -889,29 +946,9 @@ impl Desktop {
                         });
                         if theme != settings.preferences.theme { style::install(ctx, settings.preferences.theme); }
                     }
-                    SettingsTab::Performance => {
-                        if ui.add_enabled(settings.testing.is_none(), primary_button(ui, "Testar desempenho"))
-                            .on_hover_text("Mede a codificação de vídeo local e envia até 3 MB ao teste público de upload.").clicked() {
-                            let token = Uuid::new_v4();
-                            settings.testing = Some(token);
-                            settings.test_error = None;
-                            test = Some((token, settings.preferences.encoder, settings.preferences.hardware));
-                        }
-                        if settings.testing.is_some() {
-                            ui.horizontal(|ui| { ui.spinner(); ui.label("Medindo upload e codificação…"); });
-                        }
-                        if let Some(report) = &settings.preferences.performance {
-                            ui.label(format!("Upload · {}", bandwidth(report.upload_kbps)));
-                            ui.label(format!("{} núcleos disponíveis · {} · {} fps a 1080p no teste",
-                                report.threads, report.encoder, report.encoder_fps));
-                        }
-                        let video = settings.preferences.recommended();
-                        ui.label(format!("Recomendação · {} · {} fps · {} kb/s", video.resolution.label(), video.fps, video.kbps));
-                        if let Some(error) = &settings.test_error { ui.colored_label(ui.visuals().warn_fg_color, error); }
-                    }
                 }
                 ui.separator();
-                if ui.add_enabled(settings.testing.is_none(), primary_button(ui, "Salvar")).clicked() {
+                if ui.add(primary_button(ui, "Salvar")).clicked() {
                     let Some(nick) = signal::nickname(&settings.preferences.nick) else {
                         settings.error = Some("Informe um nick para salvar o perfil.".into());
                         return;
@@ -925,9 +962,7 @@ impl Desktop {
                     } else { Ok(()) };
                     match change {
                         Ok(()) => {
-                            let recommendation_changed = self.preferences.performance != settings.preferences.performance;
                             self.preferences = settings.preferences.clone();
-                            if recommendation_changed { self.video = self.preferences.recommended(); }
                             match self.preferences.save() {
                                 Ok(()) => saved = true,
                                 Err(error) => {
@@ -942,18 +977,57 @@ impl Desktop {
                 }
                 if let Some(error) = &settings.error { ui.colored_label(ui.visuals().error_fg_color, error); }
             });
-        if let Some((token, encoder, hardware)) = test {
+        if prepare_report {
+            self.preparing_report = true;
+            let log = self.host.log.clone();
             self.submit(ctx, async move {
-                let result =
-                    tokio::task::spawn_blocking(move || media::test_performance(encoder, hardware))
+                Event::Report(
+                    tokio::task::spawn_blocking(move || log.prepare_report())
                         .await
                         .map_err(Into::into)
-                        .and_then(|result| result);
-                Event::Performance(token, result)
+                        .and_then(|result| result.map_err(Into::into)),
+                )
             });
         }
         if saved || !open {
             self.close_settings(ctx);
+        }
+    }
+    fn report_window(&mut self, ctx: &egui::Context) {
+        let Some(path) = &self.report else { return };
+        let mut open = true;
+        egui::Window::new("Relatório de diagnóstico")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(410.0);
+                ui.label("Revise o arquivo com os dados técnicos da sessão antes de anexá-lo à issue.");
+                ui.weak(path.to_string_lossy());
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Abrir relatório").clicked() {
+                        if let Err(error) = open_path(path) {
+                            self.host.log.warn("relatório", format_args!("Falha ao abrir o arquivo · {error}"));
+                            if let Some(settings) = &mut self.settings {
+                                settings.error = Some(format!("Falha ao abrir o relatório · {error}"));
+                            }
+                        }
+                    }
+                    if ui.button("Copiar caminho").clicked() {
+                        ctx.copy_text(path.to_string_lossy().into_owned());
+                    }
+                    if ui.add(primary_button(ui, "Abrir issue no GitHub")).clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(concat!(
+                            "https://github.com/SmileZ115/nexo-p2p/issues/new?",
+                            "title=Relat%C3%B3rio%20do%20Janjinha&body=",
+                            "Descreva%20o%20que%20aconteceu%20e%20anexe%20o%20relat%C3%B3rio%20.txt%20revisado."
+                        )));
+                    }
+                });
+            });
+        if !open {
+            self.report = None;
         }
     }
 }
@@ -1023,50 +1097,32 @@ impl eframe::App for Desktop {
                 }
             });
         self.watch.show_pip(ctx);
+        self.local_actions(ctx);
         self.rooms
             .dialog(ctx, &self.preferences.nick, &mut self.watch);
         if self.transmit_open {
             self.transmit_window(ctx);
         }
         self.settings_window(ctx);
+        self.report_window(ctx);
         ctx.request_repaint_after(Duration::from_millis(300));
     }
 }
 
-fn quality_controls(
-    ui: &mut egui::Ui,
-    video: &mut VideoProfile,
-    adaptive: &mut bool,
-    recommended: VideoProfile,
-) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Resolução");
-        egui::ComboBox::from_id_salt("resolution")
-            .selected_text(video.resolution.label())
-            .show_ui(ui, |ui| {
-                for option in Resolution::ALL {
-                    ui.selectable_value(&mut video.resolution, option, option.label());
-                }
-            });
-        ui.add(
-            egui::DragValue::new(&mut video.fps)
-                .range(5..=60)
-                .suffix(" fps"),
-        );
-        ui.add(
-            egui::DragValue::new(&mut video.kbps)
-                .range(420..=30_000)
-                .speed(50)
-                .suffix(" kb/s"),
-        )
-        .on_hover_text("Bitrate de vídeo");
+fn open_path(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let mut command = Command::new("explorer.exe");
+    #[cfg(not(windows))]
+    let mut command = Command::new("xdg-open");
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("APPDIR").is_some() {
+        command.env_remove("LD_LIBRARY_PATH");
+    }
+    let mut child = command.arg(path).spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
     });
-    ui.horizontal_wrapped(|ui| {
-        if ui.small_button("Usar recomendação").clicked() {
-            *video = recommended;
-        }
-        ui.checkbox(adaptive, "Ajustar bitrate automaticamente");
-    });
+    Ok(())
 }
 
 pub(super) fn broadcast_stats(ui: &mut egui::Ui, status: &media::BroadcastStatus) {
@@ -1085,6 +1141,16 @@ pub(super) fn broadcast_stats(ui: &mut egui::Ui, status: &media::BroadcastStatus
     let (width, height) = status.source_size;
     let lines = [
         format!("Capturando {width} × {height} · {capture_fps} fps"),
+        format!(
+            "Vídeo enviado · {} × {} · {}/{} fps · {}",
+            status.preset.width,
+            status.preset.height,
+            status
+                .metrics
+                .map_or_else(|| "—".into(), |sample| sample.encoded_fps.to_string()),
+            status.preset.fps,
+            status.audio_source,
+        ),
         format!("Enviando para {} · {}", peers.len(), bandwidth(rate)),
         format!(
             "{} · alvo de {} kb/s por espectador",
@@ -1165,15 +1231,4 @@ fn primary_button<'a>(ui: &egui::Ui, label: &'a str) -> egui::Button<'a> {
     egui::Button::new(RichText::new(label).strong().color(p.primary_text))
         .fill(p.accent)
         .min_size(Vec2::new(0.0, 30.0))
-}
-
-fn peer_state(state: &str) -> &str {
-    match state {
-        "pending" => "Aguardando resposta",
-        "connecting" => "Conectando…",
-        "connected" => "Conectado",
-        "disconnected" => "Conexão interrompida",
-        "failed" => "Falha na conexão",
-        _ => state,
-    }
 }

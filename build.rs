@@ -3,6 +3,7 @@ use std::{env, fs, path::PathBuf, process::Command};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=RC");
+    println!("cargo:rerun-if-changed=packaging/windows/janjinha.ico");
     if env::var("CARGO_CFG_TARGET_OS")?.as_str() != "windows" {
         return Ok(());
     }
@@ -11,11 +12,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let major = env::var("CARGO_PKG_VERSION_MAJOR")?;
     let minor = env::var("CARGO_PKG_VERSION_MINOR")?;
     let patch = env::var("CARGO_PKG_VERSION_PATCH")?;
+    let icon =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("packaging/windows/janjinha.ico");
+    let icon = format!("{:?}", icon.to_string_lossy());
     let source = output.join("janjinha.rc");
     fs::write(
         &source,
         format!(
-            r#"1 VERSIONINFO
+            r#"1 ICON {icon}
+1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0
 PRODUCTVERSION {major},{minor},{patch},0
 FILEOS 0x40004

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.SmileZ115.Janjinha</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-proprietary</project_license>
+  <name>Janjinha</name>
+  <summary>Share your screen and PC audio with friends</summary>
+  <summary xml:lang="pt_BR">Compartilhe a tela e o áudio do PC com amigos</summary>
+  <description>
+    <p>Create a room to share a screen, a window or a webcam directly with friends.</p>
+    <p xml:lang="pt_BR">Crie uma sala para compartilhar a tela, uma janela ou a webcam diretamente com amigos.</p>
+  </description>
+  <launchable type="desktop-id">io.github.SmileZ115.Janjinha.desktop</launchable>
+  <releases>
+    <release version="{version}" date="{date}"/>
+  </releases>
+</component>

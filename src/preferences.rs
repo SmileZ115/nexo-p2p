@@ -7,10 +7,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{
-    quality::{Performance, VideoProfile},
-    signal,
-};
+use crate::{quality::Performance, signal};
 
 #[derive(Clone, Copy, Default, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -117,7 +114,7 @@ impl Default for Preferences {
             encoder: VideoEncoder::default(),
             theme: Theme::default(),
             performance: None,
-            auto_watch: false,
+            auto_watch: true,
             room_sounds: true,
             log_directory: None,
         }
@@ -131,12 +128,6 @@ impl Preferences {
         settings.opus.kbps = settings.opus.kbps.clamp(24, 256);
         settings.log_directory = settings.log_directory.filter(|path| path.is_absolute());
         settings
-    }
-
-    pub fn recommended(&self) -> VideoProfile {
-        self.performance
-            .as_ref()
-            .map_or_else(VideoProfile::default, Performance::recommended)
     }
 
     pub fn save(&self) -> io::Result<()> {

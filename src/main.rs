@@ -88,6 +88,10 @@ struct Start {
     hardware: Option<bool>,
     #[serde(skip)]
     target: Option<display::Target>,
+    #[serde(skip)]
+    kind: Option<display::Kind>,
+    #[serde(skip)]
+    performance: Option<quality::Performance>,
     #[serde(default)]
     preview: bool,
     #[serde(default)]
@@ -100,8 +104,14 @@ struct Start {
     opus: OpusSettings,
     #[serde(default)]
     change: Option<SourceChange>,
+    #[serde(default = "sound_on")]
+    sound: bool,
     #[serde(skip)]
     audio: audio::Source,
+}
+
+fn sound_on() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -121,7 +131,7 @@ impl SourceChange {
 }
 
 enum CapturePlan {
-    Select(display::Display),
+    Select(display::Display, Option<display::Kind>),
     Reopen(CaptureSource),
 }
 
@@ -448,6 +458,7 @@ async fn start(State(host): State<Arc<Host>>, Json(start): Json<Start>) -> ApiRe
 
 async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
     let change = start.change;
+    let sound = start.sound.then_some(start.audio);
     let prepared = with_session(host.clone(), move |session, host| {
         session.poll();
         ensure!(!*host.exit.borrow(), "O aplicativo está sendo encerrado.");
@@ -463,14 +474,15 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
                         display.target == target
                     })
                 })
-                .map(CapturePlan::Select)
+                .filter(|display| start.kind.is_none_or(|kind| display.target.supports(kind)))
+                .map(|display| CapturePlan::Select(display, start.kind))
                 .context("Essa fonte não está disponível. Atualize a lista.")
         };
         let (plan, options, audio) = if let Some(change) = change {
             let broadcast = session.active(Some(change.id()))?;
             let (mut options, source, old_audio) = broadcast.replacement()?;
             match change {
-                SourceChange::Audio { .. } => (CapturePlan::Reopen(source), options, start.audio),
+                SourceChange::Audio { .. } => (CapturePlan::Reopen(source), options, sound),
                 SourceChange::Video { .. } => (select()?, options, old_audio),
                 SourceChange::Quality { .. } => {
                     let preset = start
@@ -501,17 +513,23 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
                     adaptive: start.adaptive,
                     upload_kbps: start.upload_kbps,
                 },
-                None => Quality::select(&start.preset, start.upload_kbps)?,
+                None => Quality::select(
+                    &start.preset,
+                    start.upload_kbps.or(host.options.lan.then_some(100_000)),
+                )?,
             };
             session.next_capture += 1;
-            let title = signal::stream_title(&start.title)
-                .unwrap_or_else(|| format!("Captura {}", session.next_capture));
+            let title = signal::stream_title(&start.title).unwrap_or_else(|| {
+                let source = start.kind.map_or("Captura", display::Kind::title);
+                format!("{source} {}", session.next_capture)
+            });
             let nick = signal::nickname(&start.nick).unwrap_or_else(|| "Janjinha".into());
             let options = BroadcastOptions {
                 id: Uuid::new_v4(),
                 title,
                 nick,
                 quality,
+                performance: start.performance,
                 lan: host.options.lan,
                 hardware: start.hardware.unwrap_or(true),
                 encoder: start.encoder,
@@ -520,7 +538,7 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
                 preview: start.preview,
                 parallel: session.broadcasts.len() + 1,
             };
-            (select()?, options, start.audio)
+            (select()?, options, sound)
         };
         let ticket = Uuid::new_v4();
         let (sender, cancel) = watch::channel(());
@@ -550,7 +568,7 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
     let log = host.log.for_stream(id);
     let prepare = async {
         match plan {
-            CapturePlan::Select(display) => Capture::prepare(display, &log).await,
+            CapturePlan::Select(display, kind) => Capture::prepare(display, kind, &log).await,
             CapturePlan::Reopen(source) => source.reopen().await,
         }
     };

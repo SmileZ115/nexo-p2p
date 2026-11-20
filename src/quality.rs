@@ -115,21 +115,6 @@ impl Default for VideoProfile {
 }
 
 impl VideoProfile {
-    pub fn from_preset(preset: Preset) -> Self {
-        let resolution = Resolution::ALL
-            .into_iter()
-            .find(|resolution| {
-                let (width, height) = resolution.dimensions();
-                width >= preset.width && height >= preset.height
-            })
-            .unwrap_or(Resolution::P2160);
-        Self {
-            resolution,
-            fps: preset.fps,
-            kbps: preset.kbps,
-        }
-    }
-
     pub fn preset(self) -> Preset {
         let (width, height) = self.resolution.dimensions();
         Preset {
@@ -148,25 +133,6 @@ pub struct Performance {
     pub threads: usize,
     pub encoder: String,
     pub encoder_fps: u32,
-}
-
-impl Performance {
-    pub fn recommended(&self) -> VideoProfile {
-        use Resolution::*;
-        let budget = video_budget(self.upload_kbps, 1);
-        let (resolution, fps, kbps) = match (self.encoder_fps, budget) {
-            (90.., 9000..) => (P1080, 60, 8000),
-            (43.., 4800..) => (P1080, 30, 5000),
-            (28.., 2100..) => (P720, 30, 3000),
-            (14.., 1000..) => (P480, 30, 1450),
-            _ => (P360, 24, 900),
-        };
-        VideoProfile {
-            resolution,
-            fps,
-            kbps: kbps.min(budget),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -205,30 +171,31 @@ impl Quality {
         }
     }
 
-    pub fn initial(self, gpu: bool, threads: usize) -> Preset {
-        let upload_kbps = match self {
-            Self::Preset(preset) => return preset,
+    pub fn initial(self, encoder_fps: u32, parallel: usize) -> Preset {
+        let upload = match self {
+            Self::Preset(preset) | Self::Custom { preset, .. } => return preset,
             Self::Auto { upload_kbps } => upload_kbps,
-            Self::Custom { preset, .. } => return preset,
         };
-        let budget = video_budget(upload_kbps, 1);
-        let mut preset = if gpu && budget >= 9_000 {
-            PRESETS[2]
-        } else if (gpu || threads >= 4) && budget >= 4_600 {
-            PRESETS[1]
-        } else if (gpu || threads >= 3) && budget >= 1_700 {
-            PRESETS[0]
-        } else {
-            Preset {
-                id: "480p30",
-                width: 854,
-                height: 480,
-                fps: 30,
-                kbps: 1_450,
-            }
+        let budget = video_budget(upload, parallel);
+        let encoder_fps = encoder_fps / parallel.max(1) as u32;
+        // Leave headroom for the game and for frame conversion. Give a
+        // sustainable 60 fps profile priority over more pixels at 30 fps.
+        let (id, width, height, fps, kbps) = match (encoder_fps, budget) {
+            (165.., 15_000..) => ("1440p60", 2560, 1440, 60, 15_000),
+            (85.., 7_800..) => ("1080p60", 1920, 1080, 60, 10_000),
+            (42.., 3_700..) => ("720p60", 1280, 720, 60, 5_200),
+            (37.., 4_800..) => ("1080p30", 1920, 1080, 30, 6_500),
+            (27.., 2_100..) => ("720p30", 1280, 720, 30, 3_200),
+            (18.., 1_000..) => ("480p30", 854, 480, 30, 1_600),
+            _ => ("360p24", 640, 360, 24, 900),
         };
-        preset.kbps = preset.kbps.min(budget);
-        preset
+        Preset {
+            id,
+            width,
+            height,
+            fps,
+            kbps: kbps.min(budget),
+        }
     }
 }
 
@@ -236,7 +203,37 @@ pub struct Adaptive {
     pub upload_kbps: Option<u32>,
     pub target_kbps: u32,
     initial_kbps: u32,
+    scale_video: bool,
+    step: usize,
+    pressure_samples: u8,
+    stable_samples: u8,
     last_update: Instant,
+}
+
+pub struct Adaptation {
+    pub kbps: u32,
+    pub step: usize,
+    pub reason: &'static str,
+}
+
+// Reduce detail while keeping motion smooth first. The lowest two
+// profiles also reduce FPS to give a saturated encoder or link headroom.
+const PROFILE_STEPS: [(u32, u32, u32); 5] = [
+    (100, 60, 62),
+    (75, 60, 43),
+    (56, 60, 28),
+    (44, 30, 17),
+    (33, 24, 0),
+];
+
+pub fn smaller_profile(original: Preset, step: usize) -> Preset {
+    let (size, fps, _) = PROFILE_STEPS[step];
+    Preset {
+        width: (original.width * size / 100 & !1).max(2),
+        height: (original.height * size / 100 & !1).max(2),
+        fps: original.fps.min(fps),
+        ..original
+    }
 }
 
 impl Adaptive {
@@ -254,6 +251,10 @@ impl Adaptive {
             upload_kbps,
             target_kbps: initial_kbps,
             initial_kbps,
+            scale_video: matches!(quality, Quality::Auto { .. }),
+            step: 0,
+            pressure_samples: 0,
+            stable_samples: 0,
             last_update: Instant::now(),
         })
     }
@@ -263,8 +264,9 @@ impl Adaptive {
         viewers: usize,
         total_viewers: usize,
         fraction_lost: Option<f64>,
+        congested: bool,
         encoder_slow: bool,
-    ) -> Option<(u32, &'static str)> {
+    ) -> Option<Adaptation> {
         if self.last_update.elapsed() < Duration::from_secs(4) {
             return None;
         }
@@ -272,37 +274,71 @@ impl Adaptive {
         let limit = self
             .initial_kbps
             .min(video_budget(self.upload_kbps, total_viewers));
-        let (target, reason) = if self.target_kbps > limit {
+        let losing_packets = viewers > 0 && fraction_lost.is_some_and(|loss| loss >= 0.025);
+        let (target, mut reason) = if self.target_kbps > limit {
             (limit, "orçamento de upload por espectador")
-        } else if viewers > 0 && fraction_lost.is_some_and(|loss| loss >= 0.025) {
+        } else if losing_packets || congested {
             let retained = if fraction_lost.is_some_and(|loss| loss >= 0.08) {
                 60
             } else {
                 78
             };
+            let reason = if losing_packets {
+                "perda de pacotes"
+            } else {
+                "fila de envio saturada"
+            };
+            (self.target_kbps * retained / 100, reason)
+        } else if encoder_slow && !self.scale_video {
             (
-                (self.target_kbps * retained / 100).max(MIN_VIDEO_KBPS),
-                "perda de pacotes",
-            )
-        } else if encoder_slow {
-            (
-                (self.target_kbps * 9 / 10).max(MIN_VIDEO_KBPS),
+                self.target_kbps * 9 / 10,
                 "codificador abaixo da taxa de captura",
             )
-        } else if viewers == 0 || fraction_lost.is_some_and(|loss| loss < 0.01) {
-            (
-                (self.target_kbps + 180).min(limit),
-                "recuperação da qualidade",
-            )
         } else {
-            return None;
+            let rise = (self.initial_kbps / 10).max(180);
+            (self.target_kbps + rise, "recuperação da qualidade")
         };
-        let target = target.min(limit);
-        if target == self.target_kbps {
+        let target = target.max(MIN_VIDEO_KBPS).min(limit);
+        let previous_step = self.step;
+        if self.scale_video {
+            let available = target * 100 / self.initial_kbps;
+            let constrained = available < PROFILE_STEPS[self.step].2;
+            if encoder_slow || constrained {
+                self.stable_samples = 0;
+                self.pressure_samples = self.pressure_samples.saturating_add(1);
+                if self.pressure_samples >= 2 && self.step + 1 < PROFILE_STEPS.len() {
+                    self.step += 1;
+                    self.pressure_samples = 0;
+                    reason = if encoder_slow {
+                        "codificador abaixo do alvo de FPS"
+                    } else {
+                        "orçamento de vídeo reduzido"
+                    };
+                }
+            } else {
+                self.pressure_samples = 0;
+                let can_raise = self.step > 0 && available >= PROFILE_STEPS[self.step - 1].2 + 14;
+                if can_raise && !losing_packets && !congested {
+                    self.stable_samples += 1;
+                    if self.stable_samples >= 4 {
+                        self.step -= 1;
+                        self.stable_samples = 0;
+                        reason = "recuperação do perfil de vídeo";
+                    }
+                } else {
+                    self.stable_samples = 0;
+                }
+            }
+        }
+        if target == self.target_kbps && self.step == previous_step {
             return None;
         }
         self.target_kbps = target;
-        Some((target, reason))
+        Some(Adaptation {
+            kbps: target,
+            step: self.step,
+            reason,
+        })
     }
 }
 
@@ -311,6 +347,32 @@ fn video_budget(upload: Option<u32>, viewers: usize) -> u32 {
     (upload * 75 / 100 / viewers.max(1) as u64)
         .saturating_sub(u64::from(AUDIO_WITH_OVERHEAD_KBPS))
         .max(u64::from(MIN_VIDEO_KBPS)) as u32
+}
+
+#[cfg(test)]
+#[test]
+fn automatic_quality_preserves_motion_during_loss_and_recovers() {
+    let quality = Quality::Auto {
+        upload_kbps: Some(100_000),
+    };
+    let original = quality.initial(95, 1);
+    assert_eq!((original.width, original.fps), (1920, 60));
+    assert_eq!(quality.initial(48, 1).fps, 60);
+    let mut controller = Adaptive::new(quality, original.kbps).unwrap();
+    for _ in 0..2 {
+        controller.last_update -= Duration::from_secs(5);
+        controller.adjust(1, 1, Some(0.15), false, false);
+    }
+    let reduced = smaller_profile(original, controller.step);
+    assert!(reduced.width < original.width);
+    assert_eq!(reduced.fps, original.fps);
+    assert!(controller.target_kbps < original.kbps);
+    for _ in 0..12 {
+        controller.last_update -= Duration::from_secs(5);
+        controller.adjust(1, 1, Some(0.0), false, false);
+    }
+    assert_eq!(controller.step, 0);
+    assert_eq!(controller.target_kbps, original.kbps);
 }
 
 pub fn measure_upload() -> Result<u32> {

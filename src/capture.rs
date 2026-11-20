@@ -62,7 +62,13 @@ impl Capture {
         }
     }
 
-    pub async fn prepare(display: Display, log: &Diagnostics) -> Result<Self> {
+    pub async fn prepare(
+        display: Display,
+        kind: Option<crate::display::Kind>,
+        log: &Diagnostics,
+    ) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        let _ = kind;
         let mut capture = Self {
             display,
             camera: None,
@@ -99,7 +105,7 @@ impl Capture {
             Target::Wayland => {
                 require("pipewiresrc")?;
                 log.info("portal", "Solicitando uma fonte pelo seletor do sistema.");
-                let (portal, size) = Portal::open(log).await?;
+                let (portal, size) = Portal::open(kind, log).await?;
                 if let Some((width, height)) = size {
                     capture.display.width = width;
                     capture.display.height = height;
@@ -205,7 +211,10 @@ struct Portal {
 
 #[cfg(target_os = "linux")]
 impl Portal {
-    async fn open(log: &Diagnostics) -> Result<(Self, Option<(u32, u32)>)> {
+    async fn open(
+        kind: Option<crate::display::Kind>,
+        log: &Diagnostics,
+    ) -> Result<(Self, Option<(u32, u32)>)> {
         use ashpd::desktop::{
             PersistMode, ResponseError,
             screencast::{CursorMode, Screencast, SourceType},
@@ -235,22 +244,27 @@ impl Portal {
         } else {
             CursorMode::Hidden
         };
-        let sources = screencast
+        let available = screencast
             .available_source_types()
             .await
-            .unwrap_or_else(|_| SourceType::Monitor.into())
-            & (SourceType::Monitor | SourceType::Window);
+            .unwrap_or_else(|_| SourceType::Monitor.into());
+        let requested = match kind {
+            Some(crate::display::Kind::Screen) => SourceType::Monitor.into(),
+            Some(crate::display::Kind::Window) => SourceType::Window.into(),
+            _ => SourceType::Monitor | SourceType::Window,
+        };
+        let sources = available & requested;
         let version = screencast.get_property::<u32>("version").await;
         log.info(
             "portal",
             format_args!(
-                "ScreenCast v{} · fontes={sources:?} · cursor={cursor:?}",
+                "ScreenCast v{} · fontes disponíveis={available:?} · solicitadas={requested:?} · cursor={cursor:?}",
                 version.map_or_else(|_| "indisponível".into(), |value| value.to_string()),
             ),
         );
         ensure!(
             !sources.is_empty(),
-            "O portal não oferece captura de telas ou janelas."
+            "O portal do Wayland não oferece o tipo de captura selecionado."
         );
         let selection_error = |error| match error {
             ashpd::Error::Response(ResponseError::Cancelled) => {

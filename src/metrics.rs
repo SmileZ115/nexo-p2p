@@ -34,6 +34,7 @@ pub struct Sample {
 pub struct Metrics {
     counters: Arc<Counters>,
     source_pad: gst::Pad,
+    has_audio: bool,
     last_sample: Instant,
     last_log: Instant,
     pub latest: Option<Sample>,
@@ -54,9 +55,7 @@ impl Metrics {
         let capture = pipeline
             .by_name("capture_video")
             .context("Fonte de vídeo indisponível.")?;
-        let pcm = pipeline
-            .by_name("audio_pcm")
-            .context("Fonte do áudio PCM indisponível.")?;
+        let pcm = pipeline.by_name("audio_pcm");
         let source_pad = capture
             .static_pad("src")
             .context("Saída da captura indisponível.")?;
@@ -69,22 +68,25 @@ impl Metrics {
                 .video_bytes
                 .fetch_add(buffer.size() as u64, Relaxed);
         })?;
-        probe(&pcm, "src", &counters, |counters, buffer| {
-            counters.audio_buffers.fetch_add(1, Relaxed);
-            if let Ok(samples) = buffer.map_readable() {
-                let peak = samples
-                    .as_slice()
-                    .chunks_exact(2)
-                    .map(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs())
-                    .max()
-                    .unwrap_or(0);
-                counters.audio_peak.fetch_max(u32::from(peak), Relaxed);
-            }
-        })?;
+        if let Some(pcm) = &pcm {
+            probe(pcm, "src", &counters, |counters, buffer| {
+                counters.audio_buffers.fetch_add(1, Relaxed);
+                if let Ok(samples) = buffer.map_readable() {
+                    let peak = samples
+                        .as_slice()
+                        .chunks_exact(2)
+                        .map(|sample| i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs())
+                        .max()
+                        .unwrap_or(0);
+                    counters.audio_peak.fetch_max(u32::from(peak), Relaxed);
+                }
+            })?;
+        }
         let now = Instant::now();
         Ok(Self {
             counters,
             source_pad,
+            has_audio: pcm.is_some(),
             last_sample: now,
             last_log: now,
             latest: None,
@@ -128,7 +130,11 @@ impl Metrics {
                     sample.encoded_fps,
                     fps,
                     sample.video_kbps,
-                    audio_label(sample)
+                    if self.has_audio {
+                        audio_label(sample)
+                    } else {
+                        "desativado".into()
+                    }
                 ),
             );
             self.last_log = Instant::now();
@@ -140,7 +146,7 @@ impl Metrics {
                 let source = if sample.capture_fps * 4 < fps * 3 {
                     "A fonte entregou menos quadros. Isso pode ocorrer com a tela parada, especialmente no Wayland."
                 } else {
-                    "A fonte entregou quadros, mas o encoder ficou abaixo do alvo. Teste um perfil de qualidade menor."
+                    "A fonte entregou quadros e a codificação ficou abaixo do alvo de FPS."
                 };
                 log.warn("vídeo", source);
             }
@@ -148,6 +154,9 @@ impl Metrics {
             self.slow_samples = 0;
         }
 
+        if !self.has_audio {
+            return;
+        }
         if sample.audio_dbfs.unwrap_or(f64::NEG_INFINITY) < -65.0 {
             self.silent_samples = self.silent_samples.saturating_add(1);
             if self.silent_samples == 5 {

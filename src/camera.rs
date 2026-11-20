@@ -9,14 +9,24 @@ use gst::prelude::*;
 
 use crate::media::Preset;
 
-pub fn devices() -> Vec<(u64, gst::Device)> {
+pub fn start_monitor() -> Option<gst::DeviceMonitor> {
     let monitor = gst::DeviceMonitor::new();
     monitor.add_filter(Some("Video/Source"), None);
-    if monitor.start().is_err() {
+    monitor.start().ok()?;
+    Some(monitor)
+}
+
+pub fn devices() -> Vec<(u64, gst::Device)> {
+    let Some(monitor) = start_monitor() else {
         return Vec::new();
-    }
-    let devices = monitor.devices();
+    };
+    let cameras = monitored_devices(&monitor);
     monitor.stop();
+    cameras
+}
+
+pub fn monitored_devices(monitor: &gst::DeviceMonitor) -> Vec<(u64, gst::Device)> {
+    let devices = monitor.devices();
     let mut cameras = Vec::new();
     for device in devices {
         let Ok(source) = device.create_element(None) else {

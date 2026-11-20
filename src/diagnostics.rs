@@ -151,6 +151,43 @@ impl Diagnostics {
         }
     }
 
+    pub fn prepare_report(&self) -> std::io::Result<PathBuf> {
+        let directory = self
+            .directory()
+            .or_else(state_dir)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| std::io::Error::other("Pasta de logs indisponível."))?;
+        fs::create_dir_all(&directory)?;
+        let time = DateTime::<Utc>::from(SystemTime::now());
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let path = directory.join(format!(
+            "relatorio-janjinha-{}-{}.txt",
+            time.format("%Y%m%d-%H%M%S"),
+            &id[..8]
+        ));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let content = self.export();
+        let mut file = options.open(&path)?;
+        if let Err(error) = writeln!(
+            file,
+            "Relatório do Janjinha {}\n",
+            env!("CARGO_PKG_VERSION")
+        )
+        .and_then(|_| file.write_all(content.as_bytes()))
+        {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        Ok(path)
+    }
+
     pub fn export(&self) -> String {
         let log = self.0.lock().unwrap();
         if let Some(disk) = &log.disk {

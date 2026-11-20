@@ -978,7 +978,6 @@ impl Rooms {
                         )
                         .truncate(),
                     );
-                    ui.weak(format!("{participants} na sala"));
                 });
             },
         );
@@ -992,11 +991,11 @@ impl Rooms {
         }
     }
 
-    pub fn copy_invite(&mut self, ctx: &egui::Context, legacy: bool) -> bool {
+    pub fn copy_invite(&mut self, ctx: &egui::Context) -> bool {
         let Some(room) = &self.room else {
             return false;
         };
-        match room.invite_link(legacy) {
+        match room.invite_link() {
             Ok(link) => {
                 ctx.copy_text(link);
                 true

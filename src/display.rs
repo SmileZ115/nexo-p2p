@@ -25,7 +25,57 @@ pub enum Target {
     Wayland,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Screen,
+    Window,
+    Camera,
+}
+
+impl Kind {
+    pub fn available(camera: bool) -> &'static [Self] {
+        if camera {
+            &[Self::Screen, Self::Window, Self::Camera]
+        } else {
+            &[Self::Screen, Self::Window]
+        }
+    }
+
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::Screen => "Transmitir tela inteira",
+            Self::Window => "Transmitir aplicativo",
+            Self::Camera => "Transmitir webcam",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Screen => "Tela",
+            Self::Window => "Aplicativo",
+            Self::Camera => "Webcam",
+        }
+    }
+}
+
 impl Target {
+    pub fn supports(self, kind: Kind) -> bool {
+        match self {
+            Self::Test => true,
+            Self::Camera { .. } => kind == Kind::Camera,
+            #[cfg(windows)]
+            Self::Windows { window, .. } => {
+                kind == if window { Kind::Window } else { Kind::Screen }
+            }
+            #[cfg(target_os = "linux")]
+            Self::X11 { .. } => kind == Kind::Screen,
+            #[cfg(target_os = "linux")]
+            Self::X11Window { .. } => kind == Kind::Window,
+            #[cfg(target_os = "linux")]
+            Self::Wayland => kind != Kind::Camera,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Test => "teste",
@@ -60,9 +110,13 @@ pub struct Display {
 }
 
 impl Display {
-    pub fn label(&self) -> String {
+    pub fn label(&self, kind: Kind) -> String {
         if self.system_picker {
-            return "Tela ou janela escolhida no sistema".into();
+            return match kind {
+                Kind::Window => "Janela escolhida no sistema",
+                _ => "Tela escolhida no sistema",
+            }
+            .into();
         }
         if let Some(title) = &self.title {
             return if matches!(self.target, Target::Camera { .. }) {

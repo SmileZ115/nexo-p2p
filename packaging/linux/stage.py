@@ -2,13 +2,16 @@
 """Stage the GStreamer components needed by Janjinha for a Linux x86-64 AppImage."""
 
 import argparse
+from datetime import date
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tomllib
 
 HERE = Path(__file__).resolve().parent
 PROJECT = HERE.parents[1]
+APP_ID = "io.github.SmileZ115.Janjinha"
 MULTIARCH = "x86_64-linux-gnu"
 NSS_MODULES = ("libsoftokn3.so", "libfreeblpriv3.so", "libfreebl3.so", "libnssdbm3.so", "libnssckbi.so")
 PLUGINS = (
@@ -58,8 +61,25 @@ def main():
         (app / subdir).mkdir(parents=True)
 
     shutil.copy2(args.binary, app / "usr/bin/janjinha")
-    for name in ("AppRun", "janjinha.desktop", "janjinha.png"):
+    for name in ("AppRun", "janjinha.png"):
         shutil.copy2(HERE / name, app)
+    with (PROJECT / "Cargo.toml").open("rb") as manifest:
+        version = tomllib.load(manifest)["package"]["version"]
+    desktop = (HERE / "janjinha.desktop").read_text(encoding="utf-8")
+    desktop = desktop.rstrip() + f"\nX-AppImage-Version={version}\n"
+    (app / "janjinha.desktop").write_text(desktop, encoding="utf-8")
+    applications = app / "usr/share/applications"
+    applications.mkdir(parents=True)
+    (applications / f"{APP_ID}.desktop").write_text(desktop, encoding="utf-8")
+    icons = app / "usr/share/icons/hicolor/256x256/apps"
+    icons.mkdir(parents=True)
+    shutil.copy2(HERE / "janjinha.png", icons / "janjinha.png")
+    metainfo = app / "usr/share/metainfo"
+    metainfo.mkdir(parents=True)
+    metadata = (HERE / f"{APP_ID}.metainfo.xml").read_text(encoding="utf-8")
+    (metainfo / f"{APP_ID}.metainfo.xml").write_text(
+        metadata.format(version=version, date=date.today().isoformat()), encoding="utf-8"
+    )
     (app / "AppRun").chmod(0o755)
     shutil.copy2(HERE / "janjinha.png", app / ".DirIcon")
     for document in ("README.md", "TERCEIROS.md"):
