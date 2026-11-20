@@ -4,6 +4,7 @@ mod style;
 mod watch;
 
 use std::{
+    fs,
     future::Future,
     path::{Path, PathBuf},
     process::Command,
@@ -1046,7 +1047,7 @@ impl Desktop {
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_width(470.0);
-                ui.label("Revise o arquivo com os dados técnicos da sessão antes de anexá-lo à issue.");
+                ui.label("Revise o relatório. Os dados técnicos serão formatados e incluídos na própria issue.");
                 ui.weak(path.to_string_lossy());
                 ui.separator();
                 ui.label(RichText::new("O que aconteceu?").strong());
@@ -1074,8 +1075,9 @@ impl Desktop {
                         .on_disabled_hover_text("Escreva uma mensagem sobre o erro primeiro.")
                         .clicked()
                     {
-                        let url = report_issue_url(&self.report_message, &path);
-                        match open_url(&url) {
+                        match report_issue_url(&self.report_message, &path)
+                            .and_then(|url| open_url(&url))
+                        {
                             Ok(()) => {
                                 self.report_error = None;
                                 self.host.log.info(
@@ -1098,7 +1100,7 @@ impl Desktop {
                 if let Some(error) = &self.report_error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 } else if !self.report_message.is_empty() {
-                    ui.weak("No GitHub, anexe o arquivo .txt ao formulário antes de enviar.");
+                    ui.weak("O GitHub abrirá com a descrição, a tabela do ambiente e os eventos recentes já preenchidos.");
                 }
             });
         if !open {
@@ -1221,21 +1223,128 @@ fn open_url(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn report_issue_url(message: &str, report: &Path) -> String {
+fn report_issue_url(message: &str, report: &Path) -> std::io::Result<String> {
+    let report_content = fs::read_to_string(report)?;
     let filename = report.file_name().unwrap_or_default().to_string_lossy();
-    let body = format!(
-        "## O que aconteceu\n\n{}\n\n## Relatório de diagnóstico\n\nAnexarei o arquivo `{filename}` a esta issue antes de enviá-la.\n\nVersão: Janjinha {}",
-        message.trim(),
-        env!("CARGO_PKG_VERSION"),
+    let title = percent_encode(&format!(
+        "Relatório do Janjinha {}",
+        env!("CARGO_PKG_VERSION")
+    ));
+    for log_limit in [6_000, 3_500, 1_500, 0] {
+        let body = report_issue_body(message, &filename, &report_content, log_limit);
+        let url = format!(
+            "https://github.com/SmileZ115/nexo-p2p/issues/new?title={title}&body={}",
+            percent_encode(&body),
+        );
+        if url.len() <= 24_000 {
+            return Ok(url);
+        }
+    }
+    Err(std::io::Error::other(
+        "O relatório é grande demais para abrir no navegador.",
+    ))
+}
+
+fn report_issue_body(message: &str, filename: &str, report: &str, log_limit: usize) -> String {
+    let mut rows = Vec::<(String, String)>::new();
+    if let Some(title) = report.lines().find(|line| !line.trim().is_empty()) {
+        rows.push(("Relatório".into(), title.trim().into()));
+    }
+    for line in report.lines().take(32) {
+        let Some((event, detail)) = diagnostic_entry(line) else {
+            continue;
+        };
+        let label = match event {
+            "app" => "Aplicativo".to_owned(),
+            "sistema" => "Sistema".to_owned(),
+            "sessão" => "Sessão gráfica".to_owned(),
+            "hardware" => "Hardware".to_owned(),
+            "ambiente" => "Mídia".to_owned(),
+            "plugins" => {
+                let group = detail.split(" · ").next().unwrap_or("Componentes");
+                format!("Plugins — {group}")
+            }
+            "áudio" => "Áudio".to_owned(),
+            "interface" => "Interface".to_owned(),
+            _ => continue,
+        };
+        if rows
+            .iter()
+            .any(|(current, value)| current == &label && value == detail)
+        {
+            continue;
+        }
+        rows.push((label, truncate_text(detail, 480)));
+        if rows.len() >= 15 {
+            break;
+        }
+    }
+    let mut body = format!(
+        "## O que aconteceu\n\n{}\n\n## Dados técnicos\n\n| Área | Dados |\n| --- | --- |\n",
+        message.trim()
     );
-    format!(
-        "https://github.com/SmileZ115/nexo-p2p/issues/new?title={}&body={}",
-        percent_encode(&format!(
-            "Relatório do Janjinha {}",
-            env!("CARGO_PKG_VERSION")
-        )),
-        percent_encode(&body),
-    )
+    for (area, detail) in rows {
+        body.push_str(&format!(
+            "| {} | {} |\n",
+            table_cell(&area),
+            table_cell(&detail)
+        ));
+    }
+    body.push_str(&format!("\nArquivo local: `{}`\n", table_cell(filename)));
+    if log_limit > 0 {
+        let recent = recent_diagnostics(report, log_limit);
+        if !recent.is_empty() {
+            body.push_str(
+                "\n<details>\n<summary>Eventos recentes do relatório</summary>\n\n```text\n",
+            );
+            body.push_str(&recent.replace("```", "'''"));
+            body.push_str("\n```\n</details>\n");
+        }
+    }
+    body
+}
+
+fn diagnostic_entry(line: &str) -> Option<(&str, &str)> {
+    let open = line.find('[')?;
+    let close = line[open + 1..].find(']')? + open + 1;
+    let event = &line[open + 1..close];
+    let detail = line[close + 1..].trim();
+    (!event.is_empty() && !detail.is_empty()).then_some((event, detail))
+}
+
+fn recent_diagnostics(report: &str, limit: usize) -> String {
+    let mut lines = Vec::new();
+    let mut used = 0;
+    for line in report.lines().rev() {
+        if diagnostic_entry(line).is_none() {
+            continue;
+        }
+        let line = truncate_text(line, 420);
+        let required = line.len() + usize::from(!lines.is_empty());
+        if used + required > limit {
+            break;
+        }
+        used += required;
+        lines.push(line);
+    }
+    lines.reverse();
+    lines.join("\n")
+}
+
+fn table_cell(value: &str) -> String {
+    value
+        .replace('|', "\\|")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_owned()
+}
+
+fn truncate_text(value: &str, limit: usize) -> String {
+    let mut text: String = value.chars().take(limit).collect();
+    if value.chars().count() > limit {
+        text.push('…');
+    }
+    text
 }
 
 fn percent_encode(value: &str) -> String {
@@ -1369,4 +1478,27 @@ fn primary_button<'a>(ui: &egui::Ui, label: &'a str) -> egui::Button<'a> {
     egui::Button::new(RichText::new(label).strong().color(p.primary_text))
         .fill(p.accent)
         .min_size(Vec2::new(0.0, 30.0))
+}
+
+#[cfg(test)]
+mod report_tests {
+    use super::{percent_encode, report_issue_body};
+
+    #[test]
+    fn technical_report_becomes_a_markdown_table_and_recent_log() {
+        let report = "Relatório do Janjinha 0.10.0\n\
+2026-11-20T14:17:06.573Z INFO [sistema] SO=linux · arquitetura=x86_64\n\
+2026-11-20T14:17:06.573Z INFO [sessão] Tipo=Wayland · compositor=KDE\n\
+2026-11-20T14:17:06.573Z INFO [hardware] CPU=Ryzen 5 5600 · GPU=RX 6600\n\
+2026-11-20T14:17:06.573Z INFO [plugins] Captura · pipewiresrc=1.4.2\n\
+2026-11-20T14:18:00.000Z AVISO [webrtc] estado=failed\n";
+        let body = report_issue_body("A tela ficou preta.", "relatorio.txt", report, 2_000);
+        assert!(body.contains("| Sistema | SO=linux · arquitetura=x86_64 |"));
+        assert!(body.contains("| Sessão gráfica | Tipo=Wayland · compositor=KDE |"));
+        assert!(body.contains("| Hardware | CPU=Ryzen 5 5600 · GPU=RX 6600 |"));
+        assert!(body.contains("| Plugins — Captura | Captura · pipewiresrc=1.4.2 |"));
+        assert!(body.contains("<summary>Eventos recentes do relatório</summary>"));
+        assert!(body.contains("AVISO [webrtc] estado=failed"));
+        assert!(percent_encode(&body).contains("%7C%20Sistema%20%7C"));
+    }
 }

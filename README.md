@@ -78,7 +78,7 @@ Os relays comunitários do Iroh conectam os participantes à sala quando necess�
 
 O Janjinha grava automaticamente os eventos de captura, conexão e mídia durante a sessão. O início do log registra a versão do sistema, a sessão gráfica e o compositor, CPU, RAM, GPUs e drivers detectáveis, além das versões dos componentes de captura e áudio. Cada captura registra o perfil solicitado, os elementos usados e os formatos negociados. A recepção registra o codec, o formato de vídeo decodificado, o formato da saída de áudio e as filas cheias. As métricas de RTP indicam perdas, jitter e pedidos de recuperação por faixa quando o backend fornece os dados. Veja ou copie a pasta de logs em **Configurações → Geral**. Os horários do log usam UTC. Os códigos de convite e o conteúdo transmitido ficam fora do log.
 
-Em **Configurações → Geral**, use **Abrir pasta de logs** para encontrar os registros. **Preparar relatório** salva um arquivo de diagnóstico local e abre um campo para descrever o erro. **Abrir issue no GitHub** leva essa descrição para uma nova issue; anexe o `.txt` revisado antes de enviar. Como o repositório é privado, o navegador precisa estar conectado a uma conta autorizada.
+Em **Configurações → Geral**, use **Abrir pasta de logs** para encontrar os registros. **Preparar relatório** salva um arquivo de diagnóstico local e abre um campo para descrever o erro. **Abrir issue no GitHub** preenche a issue com essa descrição, uma tabela do ambiente e os eventos técnicos recentes do relatório. Revise o conteúdo antes de enviar. Como o repositório é privado, o navegador precisa estar conectado a uma conta autorizada.
 
 
 Abra **Estatísticas** no cartão da grade ou nas opções de uma captura ativa para consultar os dados da transmissão.
