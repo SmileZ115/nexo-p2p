@@ -29,6 +29,8 @@ struct Playback {
     replaced: AtomicU64,
     audio: AtomicU64,
     audio_peak: AtomicU32,
+    audio_overruns: AtomicU64,
+    video_overruns: AtomicU64,
     size: AtomicU64,
     visible: AtomicBool,
     audio_output: Mutex<AudioOutput>,
@@ -106,16 +108,19 @@ pub struct Viewer {
 
 struct Playout {
     latency: u32,
+    floor: u32,
     sampled_at: Option<Instant>,
-    lost: Option<i64>,
+    late: Option<u64>,
 }
 
 impl Playout {
     fn new(lan: bool) -> Self {
+        let floor = if lan { 35 } else { 85 };
         Self {
-            latency: if lan { 35 } else { 55 },
+            latency: floor,
+            floor,
             sampled_at: None,
-            lost: None,
+            late: None,
         }
     }
 
@@ -129,18 +134,22 @@ impl Playout {
             .iter()
             .filter_map(|link| link.jitter_ms)
             .reduce(f64::max)?;
-        let lost = links
+        let late = links
             .iter()
-            .filter_map(|link| link.lost_packets)
-            .reduce(i64::saturating_add);
-        let mut target = (25.0 + 4.0 * jitter).ceil().clamp(25.0, 180.0) as u32;
-        if let Some(lost) = lost {
+            .filter_map(|link| link.late)
+            .reduce(u64::saturating_add);
+        let mut target = (25.0 + 4.0 * jitter)
+            .ceil()
+            .clamp(f64::from(self.floor), 260.0) as u32;
+        // A longer buffer helps late packets. It cannot recover packets that
+        // never arrived, so do not grow it based on total loss alone.
+        if let Some(late) = late {
             if self
-                .lost
-                .replace(lost)
-                .is_some_and(|previous| lost.saturating_sub(previous) >= 3)
+                .late
+                .replace(late)
+                .is_some_and(|previous| late.saturating_sub(previous) >= 3)
             {
-                target = target.max((self.latency + 20).min(180));
+                target = target.max((self.latency + 20).min(260));
             }
         }
         let target = target.max(self.latency.saturating_sub(8));
@@ -187,7 +196,7 @@ impl Viewer {
             .downcast_ref::<gst::Bin>()
             .and_then(|bin| bin.by_name("rtpbin"))
         {
-            rtpbin.set_property("drop-on-latency", true);
+            rtpbin.set_property("drop-on-latency", signal.lan);
         }
         // The viewer starts ICE before the answer has been pasted on the host.
         // Keep the libnice agent available during that manual exchange.
@@ -214,7 +223,7 @@ impl Viewer {
                 return;
             }
             if let Some(pipeline) = weak.upgrade() {
-                if let Err(error) = attach(&pipeline, pad, &output, &ui) {
+                if let Err(error) = attach(&pipeline, pad, &output, &ui, &receive_log, &peer) {
                     receive_log.warn(
                         "recepção",
                         format_args!(
@@ -373,6 +382,18 @@ impl Viewer {
                         );
                     }
                     gst::MessageView::Eos(..) => bail!("A transmissão terminou."),
+                    gst::MessageView::Warning(warning) => {
+                        let source = warning.src().map(|src| src.name()).unwrap_or_default();
+                        let error = warning.error();
+                        self.log.warn(
+                            "recepção",
+                            format_args!(
+                                "amigo={} · elemento={source} · domínio={:?} · {error}",
+                                self.id,
+                                error.domain(),
+                            ),
+                        );
+                    }
                     gst::MessageView::Latency(..) => latency_changed = true,
                     _ => {}
                 }
@@ -421,7 +442,7 @@ impl Viewer {
             );
         }
         let elapsed = self.last_stats.elapsed();
-        if elapsed >= Duration::from_secs(6) && state == WebRTCPeerConnectionState::Connected {
+        if elapsed >= Duration::from_secs(3) && state == WebRTCPeerConnectionState::Connected {
             let count = self.playback.frames.swap(0, Relaxed);
             self.fps = (count as f64 / elapsed.as_secs_f64()).round() as u64;
             let audio = self.playback.audio.swap(0, Relaxed);
@@ -432,11 +453,14 @@ impl Viewer {
             let level = self
                 .audio_dbfs
                 .map_or_else(|| "silêncio".to_owned(), |db| format!("{db:.1} dBFS"));
+            let (width, height) = self.video_size();
+            let audio_overruns = self.playback.audio_overruns.swap(0, Relaxed);
+            let video_overruns = self.playback.video_overruns.swap(0, Relaxed);
             self.log.info(
                 "recepção",
                 format_args!(
-                    "amigo={} vídeo={} fps · quadros substituídos={} · áudio={} buffers · saída={level}",
-                    self.id, self.fps, self.skipped_frames, audio,
+                    "amigo={} · vídeo={width}×{height} a {} fps · quadros substituídos={} · fila de vídeo cheia={video_overruns} · áudio={audio} buffers · fila de áudio cheia={audio_overruns} · nível={level}",
+                    self.id, self.fps, self.skipped_frames,
                 ),
             );
             metrics::poll_network(
@@ -466,8 +490,8 @@ fn audio_branch(sink: &str) -> String {
     // Meter and adjust the Opus decoder's S16LE output. Convert after the
     // volume so the device can negotiate its own mix format and sample rate.
     format!(
-        "queue name=playback_audio_queue max-size-buffers=6 max-size-bytes=0 max-size-time=60000000 leaky=downstream ! \
-         rtpopusdepay ! opusdec ! volume name=playback_volume ! audioconvert ! audioresample ! {sink}"
+        "queue name=playback_audio_queue max-size-buffers=18 max-size-bytes=0 max-size-time=180000000 leaky=downstream ! \
+         rtpopusdepay ! opusdec plc=true use-inband-fec=true ! volume name=playback_volume ! audioconvert ! audioresample ! {sink}"
     )
 }
 
@@ -523,6 +547,8 @@ fn attach(
     pad: &gst::Pad,
     output: &Arc<Playback>,
     ui: &egui::Context,
+    log: &Diagnostics,
+    peer: &str,
 ) -> Result<()> {
     let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
     let format = caps
@@ -531,6 +557,15 @@ fn attach(
     let codec = format
         .get::<String>("encoding-name")
         .context("O fluxo recebido não informou o codec.")?;
+    log.info(
+        "recepção",
+        format_args!(
+            "amigo={peer} · faixa RTP={} · codec={codec} · payload={:?} · clock={:?} Hz",
+            pad.name(),
+            format.get::<i32>("payload").ok(),
+            format.get::<i32>("clock-rate").ok(),
+        ),
+    );
     let branch = if codec == "OPUS" {
         let sink = if cfg!(windows) {
             "wasapi2sink name=playback_audio async=false low-latency=true processing-deadline=0"
@@ -542,12 +577,12 @@ fn attach(
         audio_branch(sink)
     } else {
         let decode = match codec.as_str() {
-            "VP8" => "rtpvp8depay ! vp8dec",
+            "VP8" => "rtpvp8depay name=playback_depay ! vp8dec",
             "H264" if gst::ElementFactory::find("openh264dec").is_some() => {
-                "rtph264depay ! h264parse ! openh264dec"
+                "rtph264depay name=playback_depay ! video/x-h264,alignment=au ! h264parse ! openh264dec"
             }
             "H264" if gst::ElementFactory::find("avdec_h264").is_some() => {
-                "rtph264depay ! h264parse ! avdec_h264"
+                "rtph264depay name=playback_depay ! video/x-h264,alignment=au ! h264parse ! avdec_h264"
             }
             "H264" => bail!(
                 "Decodificador H.264 indisponível. Use o pacote do Janjinha ou instale o plugin H.264 do GStreamer."
@@ -555,7 +590,7 @@ fn attach(
             _ => bail!("O convite trouxe um codec de mídia incompatível."),
         };
         format!(
-            "queue name=playback_video_queue max-size-buffers=128 max-size-bytes=0 max-size-time=80000000 leaky=downstream ! {decode} ! \
+            "queue name=playback_video_queue max-size-buffers=512 max-size-bytes=0 max-size-time=240000000 leaky=downstream ! {decode} ! \
              valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
              queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
              videoconvertscale ! capsfilter name=video_size ! \
@@ -564,6 +599,56 @@ fn attach(
     };
     let bin = gst::parse::bin_from_description(&branch, true)
         .context("Falha ao preparar a reprodução.")?;
+    if let Some(depay) = bin.by_name("playback_depay") {
+        for property in ["request-keyframe", "wait-for-keyframe"] {
+            if depay.has_property(property) {
+                depay.set_property(property, true);
+            }
+        }
+    }
+    let audio_branch = codec == "OPUS";
+    let queue_name = if audio_branch {
+        "playback_audio_queue"
+    } else {
+        "playback_video_queue"
+    };
+    let queue = bin
+        .by_name(queue_name)
+        .context("Fila de reprodução indisponível.")?;
+    let counters = Arc::downgrade(output);
+    queue.connect("overrun", false, move |_| {
+        if let Some(counters) = counters.upgrade() {
+            let overruns = if audio_branch {
+                &counters.audio_overruns
+            } else {
+                &counters.video_overruns
+            };
+            overruns.fetch_add(1, Relaxed);
+        }
+        None
+    });
+    for (name, label) in [
+        ("playback_audio", "saída de áudio"),
+        ("video_gate", "vídeo decodificado"),
+        ("frames", "vídeo para a interface"),
+    ] {
+        if let Some(sink) = bin
+            .by_name(name)
+            .and_then(|element| element.static_pad("sink"))
+        {
+            let log = log.clone();
+            let peer = peer.to_owned();
+            sink.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(gst::EventView::Caps(event)) = info.event().map(|event| event.view()) {
+                    log.info(
+                        "recepção",
+                        format_args!("amigo={peer} · {label} · {}", event.caps()),
+                    );
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+    }
     if let Some(sink) = bin.by_name("frames").and_downcast::<gst_app::AppSink>() {
         let gate = bin
             .by_name("video_gate")

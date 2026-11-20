@@ -1153,17 +1153,15 @@ impl Stream {
             }
             let network = *viewer.network.lock().unwrap();
             items.push(format!("Taxa recebida · {}", bandwidth(network.kbps)));
-            let jitter = network
-                .video
-                .jitter_ms
-                .or(network.audio.jitter_ms)
-                .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"));
-            let loss = network
-                .video
-                .lost_packets
-                .or(network.audio.lost_packets)
-                .map_or_else(|| "—".into(), |lost| lost.to_string());
-            items.push(format!("Jitter {jitter} · Pacotes perdidos {loss}"));
+            for (media, link) in [("Vídeo", network.video), ("Áudio", network.audio)] {
+                let jitter = link
+                    .jitter_ms
+                    .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"));
+                let loss = link
+                    .fraction_lost
+                    .map_or_else(|| "—".into(), |part| format!("{:.1}%", part * 100.0));
+                items.push(format!("{media} · jitter {jitter} · perda {loss}"));
+            }
             items.push(format!("Buffer de reprodução · {} ms", viewer.buffer_ms()));
             let peak = viewer
                 .audio_dbfs

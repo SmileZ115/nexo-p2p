@@ -48,6 +48,7 @@ struct Desktop {
     screen: usize,
     video: VideoProfile,
     adaptive: bool,
+    live_quality: Option<(VideoProfile, bool)>,
     change: Option<SourceChange>,
     nick_input: String,
     per_app: bool,
@@ -140,6 +141,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 screen: 0,
                 video: preferences.recommended(),
                 adaptive: true,
+                live_quality: None,
                 change: None,
                 nick_input: String::new(),
                 per_app: false,
@@ -311,7 +313,13 @@ impl Desktop {
         if self.capture_busy || self.status.starting {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Preparando a captura…");
+                ui.label(
+                    if matches!(self.change, Some(SourceChange::Quality { .. })) {
+                        "Aplicando qualidade…"
+                    } else {
+                        "Preparando a captura…"
+                    },
+                );
                 if self.status.starting && ui.button("Cancelar").clicked() {
                     self.runtime.spawn(cancel_capture(self.host.clone()));
                 }
@@ -336,8 +344,11 @@ impl Desktop {
 
     fn capture_settings(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let use_video = !matches!(self.change, Some(SourceChange::Audio { .. }));
-        let use_audio = !matches!(self.change, Some(SourceChange::Video { .. }));
+        let changing_quality = matches!(self.change, Some(SourceChange::Quality { .. }));
+        let use_video =
+            !changing_quality && !matches!(self.change, Some(SourceChange::Audio { .. }));
+        let use_audio =
+            !changing_quality && !matches!(self.change, Some(SourceChange::Video { .. }));
         if use_video {
             self.video_source(ui);
         }
@@ -349,35 +360,19 @@ impl Desktop {
                     .desired_width(f32::INFINITY),
             );
             ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Resolução");
-                egui::ComboBox::from_id_salt("resolution")
-                    .selected_text(self.video.resolution.label())
-                    .show_ui(ui, |ui| {
-                        for option in Resolution::ALL {
-                            ui.selectable_value(&mut self.video.resolution, option, option.label());
-                        }
-                    });
-                ui.add(
-                    egui::DragValue::new(&mut self.video.fps)
-                        .range(5..=60)
-                        .suffix(" fps"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut self.video.kbps)
-                        .range(420..=30_000)
-                        .speed(50)
-                        .suffix(" kb/s"),
-                )
-                .on_hover_text("Bitrate de vídeo");
-            });
-            ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Usar recomendação").clicked() {
-                    self.video = self.preferences.recommended();
-                }
-                ui.checkbox(&mut self.adaptive, "Ajustar bitrate automaticamente");
-            });
+            quality_controls(
+                ui,
+                &mut self.video,
+                &mut self.adaptive,
+                self.preferences.recommended(),
+            );
             ui.add_space(9.0);
+        } else if changing_quality {
+            let (video, adaptive) = self.live_quality.as_mut().unwrap();
+            quality_controls(ui, video, adaptive, self.preferences.recommended());
+            ui.weak(
+                "Ao mudar a resolução ou os FPS, os espectadores se reconectam automaticamente.",
+            );
         }
         if use_audio {
             self.audio_source(ui);
@@ -396,10 +391,10 @@ impl Desktop {
                 .on_hover_text("A prévia local é silenciosa.");
         }
         ui.horizontal(|ui| {
-            let button = if self.change.is_some() {
-                "Trocar fonte"
-            } else {
-                "Iniciar transmissão"
+            let button = match self.change {
+                Some(SourceChange::Quality { .. }) => "Aplicar qualidade",
+                Some(_) => "Trocar fonte",
+                None => "Iniciar transmissão",
             };
             if ui
                 .add_enabled(
@@ -409,6 +404,10 @@ impl Desktop {
                 .clicked()
             {
                 if let Some(audio) = audio {
+                    let (video, adaptive) = self
+                        .live_quality
+                        .filter(|_| changing_quality)
+                        .unwrap_or((self.video, self.adaptive));
                     let start = Start {
                         display: self.screen,
                         preset: "720p30".into(),
@@ -426,8 +425,8 @@ impl Desktop {
                             .find(|screen| screen.id == self.screen)
                             .map(|screen| screen.target),
                         preview: self.preview,
-                        custom: Some(self.video),
-                        adaptive: self.adaptive,
+                        custom: Some(video),
+                        adaptive,
                         encoder: self.preferences.encoder,
                         opus: self.preferences.opus,
                         change: self.change,
@@ -570,6 +569,10 @@ impl Desktop {
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
+            if ui.button("Ajustar qualidade").clicked() {
+                self.change = Some(SourceChange::Quality { id: stream });
+                self.live_quality = Some((status.profile, status.automatic));
+            }
             if ui.button("Trocar vídeo").clicked() {
                 self.change = Some(SourceChange::Video { id: stream });
                 self.refresh_displays(ui.ctx());
@@ -1030,6 +1033,42 @@ impl eframe::App for Desktop {
     }
 }
 
+fn quality_controls(
+    ui: &mut egui::Ui,
+    video: &mut VideoProfile,
+    adaptive: &mut bool,
+    recommended: VideoProfile,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Resolução");
+        egui::ComboBox::from_id_salt("resolution")
+            .selected_text(video.resolution.label())
+            .show_ui(ui, |ui| {
+                for option in Resolution::ALL {
+                    ui.selectable_value(&mut video.resolution, option, option.label());
+                }
+            });
+        ui.add(
+            egui::DragValue::new(&mut video.fps)
+                .range(5..=60)
+                .suffix(" fps"),
+        );
+        ui.add(
+            egui::DragValue::new(&mut video.kbps)
+                .range(420..=30_000)
+                .speed(50)
+                .suffix(" kb/s"),
+        )
+        .on_hover_text("Bitrate de vídeo");
+    });
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button("Usar recomendação").clicked() {
+            *video = recommended;
+        }
+        ui.checkbox(adaptive, "Ajustar bitrate automaticamente");
+    });
+}
+
 pub(super) fn broadcast_stats(ui: &mut egui::Ui, status: &media::BroadcastStatus) {
     ui.set_min_width(343.0);
     let peers: Vec<_> = status
@@ -1067,8 +1106,12 @@ pub(super) fn broadcast_stats(ui: &mut egui::Ui, status: &media::BroadcastStatus
             .rtt_ms
             .or(peer.network.audio.rtt_ms)
             .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"));
+        let loss = peer.network.video.fraction_lost.map_or_else(
+            || "—".into(),
+            |fraction| format!("{:.1}%", fraction * 100.0),
+        );
         details.push(format!(
-            "{nick} · {} · RTT {rtt}",
+            "{nick} · {} · RTT {rtt} · perda de vídeo {loss}",
             bandwidth(peer.network.kbps)
         ));
     }

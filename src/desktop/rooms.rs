@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, anyhow, ensure};
 use axum::{Json, extract::State};
 use eframe::egui::{self, RichText, Vec2};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, task::AbortHandle};
 use uuid::Uuid;
 
 use crate::{
@@ -24,7 +24,7 @@ use super::{
     code_edit,
     cues::{Cue, Cues},
     primary_button,
-    style::palette,
+    style::{Icon, icon, palette, popup},
     watch::{WatchEvent, WatchGrid},
 };
 
@@ -83,6 +83,9 @@ enum Task {
 enum RoomAction {
     Open(RoomTarget),
     Leave,
+    Cancel,
+    Forget(usize),
+    Clear,
 }
 
 enum RoomTarget {
@@ -106,6 +109,8 @@ pub struct Rooms {
     dismissed: HashSet<StreamKey>,
     pub open: bool,
     busy: bool,
+    opening: Option<AbortHandle>,
+    confirm_clear: bool,
     title: String,
     link: String,
     error: Option<String>,
@@ -132,6 +137,8 @@ impl Rooms {
             dismissed: HashSet::new(),
             open: true,
             busy: false,
+            opening: None,
+            confirm_clear: false,
             title: String::new(),
             link: String::new(),
             error: None,
@@ -142,14 +149,20 @@ impl Rooms {
         self.room.is_some()
     }
 
-    fn submit(&self, ctx: &egui::Context, task: impl Future<Output = Task> + Send + 'static) {
+    fn submit(
+        &self,
+        ctx: &egui::Context,
+        task: impl Future<Output = Task> + Send + 'static,
+    ) -> AbortHandle {
         let generation = self.generation;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        self.runtime.spawn(async move {
-            let _ = tx.send((generation, task.await));
-            ctx.request_repaint();
-        });
+        self.runtime
+            .spawn(async move {
+                let _ = tx.send((generation, task.await));
+                ctx.request_repaint();
+            })
+            .abort_handle()
     }
 
     fn open_room(&mut self, ctx: &egui::Context, nick: &str, target: RoomTarget) {
@@ -157,17 +170,40 @@ impl Rooms {
         self.open = true;
         self.busy = true;
         self.error = None;
-        self.link.clear();
+        self.confirm_clear = false;
         let nick = nick.to_owned();
         let lan = self.host.options.lan;
         let log = self.host.log.clone();
-        self.submit(ctx, async move {
+        self.opening = Some(self.submit(ctx, async move {
             Task::Opened(match target {
                 RoomTarget::Create(title) => Room::create(title, nick, lan, log).await,
                 RoomTarget::Invite(link) => Room::join(link, nick, lan, log).await,
                 RoomTarget::Recent(room) => Room::reopen(room, nick, lan, log).await,
             })
-        });
+        }));
+    }
+
+    fn cancel_open(&mut self) {
+        if let Some(task) = self.opening.take() {
+            task.abort();
+            self.generation = Uuid::new_v4();
+            self.busy = false;
+            self.host.log.info("sala", "Entrada cancelada.");
+        }
+    }
+
+    fn save_recent(&mut self, recent: Vec<RecentRoom>) {
+        match write_config(RECENT_FILE, &recent) {
+            Ok(()) => {
+                self.recent = recent;
+                self.error = None;
+            }
+            Err(error) => {
+                let message = format!("Não foi possível salvar as salas recentes · {error}");
+                self.host.log.warn("sala", &message);
+                self.error = Some(message);
+            }
+        }
     }
 
     pub fn open_invite(&mut self, ctx: &egui::Context, nick: &str, link: String) {
@@ -176,6 +212,14 @@ impl Rooms {
 
     fn close_room(&mut self, ctx: &egui::Context, watch: &mut WatchGrid) {
         let room = self.room.take();
+        if let Some(room) = room.as_ref().filter(|room| room.creator) {
+            let bookmark = room.bookmark();
+            let mut recent = self.recent.clone();
+            if let Some(saved) = recent.iter_mut().find(|saved| saved.same_room(&bookmark)) {
+                *saved = bookmark;
+                self.save_recent(recent);
+            }
+        }
         watch.sync_catalogue(ctx, &[]);
         self.receptions.clear();
         self.transmissions.clear();
@@ -771,20 +815,18 @@ impl Rooms {
         match task {
             Task::Opened(result) if current => {
                 self.busy = false;
+                self.opening = None;
                 match result {
                     Ok(room) => {
-                        let recent = room.bookmark();
-                        self.recent.retain(|item| !item.same_room(&recent));
-                        self.recent.insert(0, recent);
-                        self.recent.truncate(RECENT_LIMIT);
-                        if let Err(error) = write_config(RECENT_FILE, &self.recent) {
-                            let message =
-                                format!("Não foi possível salvar as salas recentes · {error}");
-                            self.host.log.warn("sala", &message);
-                            self.error = Some(message);
-                        }
+                        let bookmark = room.bookmark();
+                        let mut recent = self.recent.clone();
+                        recent.retain(|item| !item.same_room(&bookmark));
+                        recent.insert(0, bookmark);
+                        recent.truncate(RECENT_LIMIT);
+                        self.save_recent(recent);
                         self.room = Some(room);
                         self.open = false;
+                        self.link.clear();
                     }
                     Err(error) => {
                         self.host.log.warn("sala", format_args!("{error:#}"));
@@ -895,16 +937,51 @@ impl Rooms {
         let Some(room) = &self.room else {
             return;
         };
-        let title = room.title.clone();
         let participants = room.members.len();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(title)
-                    .strong()
-                    .color(palette(ui.ctx()).accent),
-            );
-            ui.weak(format!("{participants} na sala"));
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 28.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let id = ui.id().with(("participants", room.id));
+                let button = ui
+                    .push_id(id, |ui| {
+                        icon(ui, Icon::Room, "Participantes da sala", false)
+                    })
+                    .inner;
+                popup(ui, &button, false, |ui| {
+                    ui.set_min_width(200.0);
+                    ui.label(RichText::new(format!("Participantes ({participants})")).strong());
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            let mut members: Vec<_> = room.members.iter().collect();
+                            members.sort_by_cached_key(|member| {
+                                (member.id != room.id, member.nick.to_lowercase())
+                            });
+                            for member in members {
+                                ui.horizontal(|ui| {
+                                    ui.label(&member.nick);
+                                    if member.id == room.id {
+                                        ui.weak("Você");
+                                    }
+                                });
+                            }
+                        });
+                });
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&room.title)
+                                .strong()
+                                .color(palette(ui.ctx()).accent),
+                        )
+                        .truncate(),
+                    );
+                    ui.weak(format!("{participants} na sala"));
+                });
+            },
+        );
         if let Some(error) = self.error.clone() {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -952,13 +1029,6 @@ impl Rooms {
                             .strong()
                             .color(palette(ui.ctx()).accent),
                     );
-                    ui.label(
-                        room.members
-                            .iter()
-                            .map(|member| member.nick.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    );
                     ui.add_space(8.0);
                     if ui
                         .button(if room.creator {
@@ -973,7 +1043,14 @@ impl Rooms {
                 } else if self.busy {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Conectando à sala…");
+                        ui.label(if self.opening.is_some() {
+                            "Conectando à sala…"
+                        } else {
+                            "Encerrando conexão…"
+                        });
+                        if self.opening.is_some() && ui.small_button("Cancelar").clicked() {
+                            action = Some(RoomAction::Cancel);
+                        }
                     });
                 } else {
                     ui.label("Crie uma sala para reunir seus amigos.");
@@ -1001,36 +1078,90 @@ impl Rooms {
                     {
                         action = Some(RoomAction::Open(RoomTarget::Invite(self.link.clone())));
                     }
-                    if !self.recent.is_empty() {
-                        ui.separator();
+                }
+                if !self.busy && !self.recent.is_empty() {
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("Salas recentes").strong());
-                        egui::ScrollArea::vertical()
-                            .max_height(152.0)
-                            .show(ui, |ui| {
-                                for recent in &self.recent {
-                                    ui.horizontal(|ui| {
-                                        let label =
-                                            if recent.owned() { "Reabrir" } else { "Entrar" };
-                                        if ui.small_button(label).clicked() {
-                                            action = Some(RoomAction::Open(RoomTarget::Recent(
-                                                recent.clone(),
-                                            )));
-                                        }
-                                        ui.add(egui::Label::new(&recent.title).truncate())
-                                            .on_hover_text(&recent.title);
-                                    });
-                                }
-                            });
+                        if ui.small_button("Limpar histórico").clicked() {
+                            self.confirm_clear = !self.confirm_clear;
+                        }
+                    });
+                    if self.confirm_clear {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Excluir todas as salas salvas?");
+                            if ui.small_button("Excluir todas").clicked() {
+                                action = Some(RoomAction::Clear);
+                            }
+                            if ui.small_button("Cancelar").clicked() {
+                                self.confirm_clear = false;
+                            }
+                        });
                     }
+                    egui::ScrollArea::vertical()
+                        .max_height(152.0)
+                        .show(ui, |ui| {
+                            for (index, recent) in self.recent.iter().enumerate() {
+                                ui.push_id(index, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(ui.available_width(), 28.0),
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if icon(ui, Icon::Close, "Excluir do histórico", false)
+                                                .clicked()
+                                            {
+                                                action = Some(RoomAction::Forget(index));
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    if self.room.is_none() {
+                                                        let label = if recent.owned() {
+                                                            "Reabrir"
+                                                        } else {
+                                                            "Entrar"
+                                                        };
+                                                        if ui.small_button(label).clicked() {
+                                                            action = Some(RoomAction::Open(
+                                                                RoomTarget::Recent(recent.clone()),
+                                                            ));
+                                                        }
+                                                    }
+                                                    ui.add(
+                                                        egui::Label::new(&recent.title).truncate(),
+                                                    )
+                                                    .on_hover_text(&recent.title);
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
+                            }
+                        });
                 }
                 if let Some(error) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
             });
         self.open = open;
+        if !open {
+            self.cancel_open();
+            self.confirm_clear = false;
+        }
         match action {
             Some(RoomAction::Open(target)) => self.open_room(ctx, nick, target),
             Some(RoomAction::Leave) => self.close_room(ctx, watch),
+            Some(RoomAction::Cancel) => self.cancel_open(),
+            Some(RoomAction::Forget(index)) => {
+                let mut recent = self.recent.clone();
+                recent.remove(index);
+                self.save_recent(recent);
+                self.confirm_clear = false;
+            }
+            Some(RoomAction::Clear) => {
+                self.save_recent(Vec::new());
+                self.confirm_clear = false;
+            }
             None => {}
         }
     }

@@ -8,11 +8,13 @@ Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.7.1-linux-x86_64.AppImage
-./Janjinha-0.7.1-linux-x86_64.AppImage
+chmod +x Janjinha-0.8.0-linux-x86_64.AppImage
+./Janjinha-0.8.0-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
+
+O ZIP para Windows distribui um executável sem assinatura Authenticode. O SmartScreen pode mostrar um aviso de reputação ou de editor desconhecido. O SHA-256 do ZIP está na Release para conferir a integridade do download. Se o Histórico de proteção registrar uma detecção de malware, anote o nome da ameaça e o arquivo afetado para investigação. [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)
 
 ## Sala, transmissões e convidados
 
@@ -22,6 +24,8 @@ Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao
 4. As transmissões ao vivo aparecem na grade com o botão **Assistir à transmissão**. Ative **Entrar automaticamente** em **Configurações → Geral** para iniciar a recepção assim que uma transmissão aparecer.
 
 **Salas recentes** guarda as salas que você criou ou visitou. O criador pode reabrir uma sala com o mesmo convite usando as configurações salvas no computador. Os convidados podem voltar quando a sala estiver aberta. Se o endereço de uma sala local mudar, copie o convite atualizado.
+
+O botão de duas pessoas no canto superior direito abre e fecha a lista de participantes. Na janela **Sala**, o botão ao lado de cada sala recente a remove do histórico. **Limpar histórico** remove todas, incluindo as chaves locais das salas criadas. Quando o endereço salvo de uma sala pela internet parar de funcionar, o Janjinha consulta a localização publicada pelo criador no Iroh. Atualize os dois lados para usar essa recuperação.
 
 O convite curto funciona no Janjinha 0.7 ou posterior. Para quem usa uma versão entre 0.5 e 0.6, clique com o botão direito na seta e escolha **Copiar convite para versões antigas**. Em um desktop Linux com a associação `janjinha://` registrada, o link também abre o aplicativo.
 
@@ -34,6 +38,8 @@ Use **+ Nova captura** para transmitir outras telas ou janelas ao mesmo tempo. C
 As webcams compatíveis aparecem na lista **Fonte de vídeo**. O Janjinha usa Video4Linux2 no Linux e Media Foundation no Windows, com formatos RAW e MJPEG. A fonte de áudio é escolhida separadamente.
 
 Abra a captura ativa em **Transmitir** e escolha **Trocar vídeo** ou **Trocar áudio**. O Janjinha prepara a fonte e reconecta automaticamente quem já está assistindo. A troca pode interromper o vídeo por alguns segundos.
+
+Em **Ajustar qualidade**, altere o bitrate da captura ativa na hora. Ao trocar a resolução ou os FPS, o Janjinha reaproveita a autorização da fonte e reconecta os espectadores à mesma transmissão.
 
 A grade pode reproduzir até oito transmissões de amigos ao mesmo tempo. Uma transmissão ocupa a área principal e duas dividem o espaço. A grade se reorganiza conforme surgem mais transmissões. Arraste o título de um cartão para mudar a ordem. Ative **Mostrar minha transmissão na grade** para adicionar uma prévia local silenciosa. Ocultar essa prévia mantém os espectadores conectados.
 
@@ -73,13 +79,13 @@ Em **Configurações → Áudio**, escolha o perfil Opus, o bitrate, mono ou est
 
 Cada captura usa um codificador principal e uma conexão por espectador. A resolução e o FPS escolhidos são individuais. Cada perfil reduzido em uso acrescenta uma codificação compartilhada pelos espectadores daquele perfil. A carga de upload soma as conexões, e o ajuste automático de bitrate leva em conta o upload disponível. Em **Interface**, escolha um dos temas claros ou escuros.
 
-O Janjinha limita a fila de quadros antes da codificação e usa blocos de áudio Opus de 10 ms. O receptor ajusta o buffer WebRTC conforme o jitter e a perda de pacotes. O painel **Estatísticas** mostra o tamanho desse buffer. O atraso até aparecer na tela também depende da captura, da rede, da decodificação e da saída do espectador.
+O Janjinha limita a fila de quadros antes da codificação e usa blocos de áudio Opus de 10 ms. O receptor ajusta o buffer WebRTC conforme o jitter e os pacotes que chegam depois do prazo. Ao detectar perda, o receptor solicita um quadro completo para recuperar a imagem. O painel **Estatísticas** mostra o tamanho desse buffer. O atraso até aparecer na tela também depende da captura, da rede, da decodificação e da saída do espectador.
 
 Os relays comunitários do Iroh conectam os participantes à sala quando necessário. A comunicação da sala é criptografada e transporta presença, catálogo e negociação. O vídeo e o áudio usam a conexão direta WebRTC com auxílio de STUN. O aplicativo dispensa VPN, conta, domínio e hospedagem própria. Alguns NATs, CGNATs ou firewalls podem impedir a conexão direta de mídia. Use `--lan` para montar uma sala na mesma rede e testar sem consultar os serviços externos. [Iroh](https://www.iroh.computer/)
 
 ## Logs e estatísticas
 
-O Janjinha grava automaticamente os eventos de captura, conexão e mídia durante a sessão. O início do log registra a versão do sistema, a sessão gráfica e o compositor, CPU, RAM, GPUs e drivers detectáveis, além das versões dos componentes de captura e áudio. Cada captura registra o perfil solicitado, os elementos usados e os formatos negociados. Veja ou copie a pasta de logs em **Configurações → Geral**. Os horários do log usam UTC. Os códigos de convite e o conteúdo transmitido ficam fora do log.
+O Janjinha grava automaticamente os eventos de captura, conexão e mídia durante a sessão. O início do log registra a versão do sistema, a sessão gráfica e o compositor, CPU, RAM, GPUs e drivers detectáveis, além das versões dos componentes de captura e áudio. Cada captura registra o perfil solicitado, os elementos usados e os formatos negociados. A recepção registra o codec, o formato de vídeo decodificado, o formato da saída de áudio e as filas cheias. As métricas de RTP indicam perdas, jitter e pedidos de recuperação por faixa quando o backend fornece os dados. Veja ou copie a pasta de logs em **Configurações → Geral**. Os horários do log usam UTC. Os códigos de convite e o conteúdo transmitido ficam fora do log.
 
 Abra **Estatísticas** no cartão da grade ou nas opções de uma captura ativa para consultar os dados da transmissão.
 
@@ -125,7 +131,7 @@ Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os 
 
 ```sh
 python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-root /caminho/do/pipewire
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.7.1-linux-x86_64.AppImage
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.8.0-linux-x86_64.AppImage
 ```
 
 Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O script usa `objdump` para incluir as dependências DLL e os plugins usados.

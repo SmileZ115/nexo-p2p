@@ -33,6 +33,7 @@ pub struct Sample {
 
 pub struct Metrics {
     counters: Arc<Counters>,
+    source_pad: gst::Pad,
     last_sample: Instant,
     last_log: Instant,
     pub latest: Option<Sample>,
@@ -56,6 +57,9 @@ impl Metrics {
         let pcm = pipeline
             .by_name("audio_pcm")
             .context("Fonte do áudio PCM indisponível.")?;
+        let source_pad = capture
+            .static_pad("src")
+            .context("Saída da captura indisponível.")?;
         probe(&capture, "src", &counters, |counters, _| {
             counters.captured.fetch_add(1, Relaxed);
         })?;
@@ -80,12 +84,21 @@ impl Metrics {
         let now = Instant::now();
         Ok(Self {
             counters,
+            source_pad,
             last_sample: now,
             last_log: now,
             latest: None,
             silent_samples: 0,
             slow_samples: 0,
         })
+    }
+
+    pub fn source_size(&self) -> Option<(u32, u32)> {
+        let caps = self.source_pad.current_caps()?;
+        let raw = caps.structure(0)?;
+        let width = u32::try_from(raw.get::<i32>("width").ok()?).ok()?;
+        let height = u32::try_from(raw.get::<i32>("height").ok()?).ok()?;
+        (width > 0 && height > 0).then_some((width, height))
     }
 
     pub fn poll(&mut self, fps: u32, log: &Diagnostics) {
@@ -108,7 +121,9 @@ impl Metrics {
             log.info(
                 "mídia",
                 format_args!(
-                    "captura={} fps · encoder={}/{} fps · vídeo={} kb/s · áudio={}",
+                    "captura={} · {} fps · encoder={}/{} fps · vídeo={} kb/s · áudio={}",
+                    self.source_size()
+                        .map_or_else(|| "dimensões pendentes".into(), |(w, h)| format!("{w}×{h}")),
                     sample.capture_fps,
                     sample.encoded_fps,
                     fps,
@@ -185,6 +200,11 @@ pub struct Link {
     pub jitter_ms: Option<f64>,
     pub lost_packets: Option<i64>,
     pub fraction_lost: Option<f64>,
+    pub late: Option<u64>,
+    pub nack: Option<u32>,
+    pub pli: Option<u32>,
+    packets: Option<u64>,
+    bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -198,6 +218,29 @@ pub struct Network {
 
 pub type SharedNetwork = Arc<Mutex<Network>>;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Track {
+    Video,
+    Audio,
+}
+
+impl Track {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "video" => Some(Self::Video),
+            "audio" => Some(Self::Audio),
+            _ => None,
+        }
+    }
+
+    fn link(self, network: &mut Network) -> &mut Link {
+        match self {
+            Self::Video => &mut network.video,
+            Self::Audio => &mut network.audio,
+        }
+    }
+}
+
 pub fn poll_network(
     rtc: &gst::Element,
     id: String,
@@ -205,79 +248,210 @@ pub fn poll_network(
     snapshot: SharedNetwork,
     incoming: bool,
 ) {
-    let expected = if incoming {
-        WebRTCStatsType::InboundRtp
+    // BUNDLE shares the RTP session. Some GStreamer versions label statistics
+    // from that session with the kind of whichever pad was traversed last.
+    let pads = if incoming {
+        rtc.src_pads()
     } else {
-        WebRTCStatsType::RemoteInboundRtp
+        rtc.sink_pads()
     };
-    let (traffic_kind, bytes_field) = if incoming {
-        (WebRTCStatsType::InboundRtp, "bytes-received")
-    } else {
-        (WebRTCStatsType::OutboundRtp, "bytes-sent")
-    };
+    let tracks: Vec<_> = pads
+        .iter()
+        .filter_map(|pad| {
+            let caps = pad.current_caps()?;
+            let caps = caps.structure(0)?;
+            let codec = caps.get::<&str>("encoding-name").ok()?;
+            if !matches!(codec, "VP8" | "H264" | "OPUS") {
+                return None;
+            }
+            Some((
+                caps.get::<u32>("ssrc").ok()?,
+                Track::from_name(caps.get::<&str>("media").ok()?)?,
+            ))
+        })
+        .collect();
     let promise = gst::Promise::with_change_func(move |reply| {
         let Ok(Some(stats)) = reply else { return };
-        let mut network = Network::default();
-        let mut bytes = None::<u64>;
-        for (_, value) in stats.iter() {
-            let Ok(stream) = value.get::<gst::Structure>() else {
-                continue;
-            };
-            let kind = stream.get::<WebRTCStatsType>("type").ok();
-            if kind == Some(traffic_kind) {
-                if let Ok(value) = stream.get::<u64>(bytes_field) {
-                    bytes = Some(bytes.unwrap_or(0).saturating_add(value));
-                }
-            }
-            if kind != Some(expected) {
-                continue;
-            }
-            let (media, link) = match stream.get::<&str>("kind").ok() {
-                Some("video") => ("vídeo", &mut network.video),
-                Some("audio") => ("áudio", &mut network.audio),
-                _ => continue,
-            };
-            *link = Link {
-                rtt_ms: milliseconds(&stream, "round-trip-time"),
-                jitter_ms: milliseconds(&stream, "jitter"),
-                lost_packets: stream.get::<i64>("packets-lost").ok().map(|n| n.max(0)),
-                fraction_lost: stream
-                    .get::<f64>("fraction-lost")
-                    .ok()
-                    .filter(|n| (0.0..=1.0).contains(n)),
-            };
-            if link.rtt_ms.is_some() || link.jitter_ms.is_some() || link.lost_packets.is_some() {
-                log.info(
-                    "rede",
-                    format_args!(
-                        "amigo={id} {media} · RTT={} · jitter={} · pacotes perdidos={}",
-                        link.rtt_ms
-                            .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms")),
-                        link.jitter_ms
-                            .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms")),
-                        link.lost_packets
-                            .map_or_else(|| "—".into(), |n| n.to_string()),
-                    ),
-                );
-            }
-        }
         let mut previous = snapshot.lock().unwrap();
-        let time = Instant::now();
-        network.sampled_at = Some(time);
-        if let Some(bytes) = bytes {
-            network.traffic = Some((time, bytes));
-            if let Some((start, last)) = previous.traffic {
-                if bytes >= last && time > start {
-                    network.kbps = Some(
-                        ((bytes - last) as f64 * 8.0 / (time - start).as_secs_f64() / 1000.0)
-                            .round() as u32,
-                    );
-                }
+        let network = read_network(&stats, &tracks, incoming, *previous);
+        if previous.sampled_at.is_none() {
+            if let Some(path) = ice_path(&stats) {
+                log.info("ice", format_args!("amigo={id} · rota escolhida={path}"));
             }
         }
         *previous = network;
+        drop(previous);
+        for (media, link) in [("vídeo", network.video), ("áudio", network.audio)] {
+            if link.packets.is_none() && link.lost_packets.is_none() {
+                continue;
+            }
+            log.info(
+                "rede",
+                format_args!(
+                    "amigo={id} {media} · pacotes={:?} · bytes={:?} · perdidos={:?} · perda no intervalo={} · atrasados={:?} · NACK={:?} · PLI={:?} · RTT={} · jitter={}",
+                    link.packets, link.bytes, link.lost_packets,
+                    link.fraction_lost.map_or_else(|| "—".into(), |part| format!("{:.2}%", part * 100.0)),
+                    link.late, link.nack, link.pli,
+                    link.rtt_ms.map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms")),
+                    link.jitter_ms.map_or_else(|| "—".into(), |ms| format!("{ms:.1} ms")),
+                ),
+            );
+        }
     });
     rtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+}
+
+fn read_network(
+    stats: &gst::StructureRef,
+    tracks: &[(u32, Track)],
+    incoming: bool,
+    previous: Network,
+) -> Network {
+    use WebRTCStatsType::*;
+    let (traffic, delivery, packets_field, bytes_field) = if incoming {
+        (InboundRtp, InboundRtp, "packets-received", "bytes-received")
+    } else {
+        (OutboundRtp, RemoteInboundRtp, "packets-sent", "bytes-sent")
+    };
+    let mut network = Network::default();
+    for (_, value) in stats.iter() {
+        let Ok(stream) = value.get::<gst::Structure>() else {
+            continue;
+        };
+        let Ok(kind) = stream.get::<WebRTCStatsType>("type") else {
+            continue;
+        };
+        if kind != traffic && kind != delivery {
+            continue;
+        }
+        let ssrc = stream.get::<u32>("ssrc").ok();
+        let exact = tracks
+            .iter()
+            .find_map(|&(id, track)| (ssrc == Some(id)).then_some(track));
+        let track = exact.or_else(|| {
+            let fallback = Track::from_name(stream.get::<&str>("kind").ok()?)?;
+            // Known primary track: skip retransmission/secondary SSRCs.
+            (!tracks.iter().any(|&(_, track)| track == fallback)).then_some(fallback)
+        });
+        let Some(track) = track else { continue };
+        let link = track.link(&mut network);
+        if kind == traffic {
+            link.packets = stream.get::<u64>(packets_field).ok();
+            link.bytes = stream.get::<u64>(bytes_field).ok();
+            link.nack = stream.get::<u32>("nack-count").ok();
+            link.pli = stream.get::<u32>("pli-count").ok();
+        }
+        if kind == delivery {
+            link.rtt_ms = milliseconds(&stream, "round-trip-time");
+            link.jitter_ms = milliseconds(&stream, "jitter");
+            link.lost_packets = stream.get::<i64>("packets-lost").ok().map(|n| n.max(0));
+            link.fraction_lost = stream
+                .get::<f64>("fraction-lost")
+                .ok()
+                .filter(|part| (0.0..=1.0).contains(part));
+            link.late = stream.get::<u64>("packets-discarded").ok();
+        }
+    }
+    for (link, old) in [
+        (&mut network.video, previous.video),
+        (&mut network.audio, previous.audio),
+    ] {
+        if let (Some(packets), Some(before), Some(lost), Some(prior)) = (
+            link.packets,
+            old.packets,
+            link.lost_packets,
+            old.lost_packets,
+        ) {
+            if packets > before && lost >= prior {
+                let missing = (lost - prior) as f64;
+                let expected = (packets - before) as f64 + if incoming { missing } else { 0.0 };
+                let measured = (missing / expected).min(1.0);
+                link.fraction_lost = Some(measured.max(link.fraction_lost.unwrap_or(0.0)));
+            }
+        }
+    }
+    let time = Instant::now();
+    network.sampled_at = Some(time);
+    let bytes = [network.video.bytes, network.audio.bytes]
+        .into_iter()
+        .flatten()
+        .reduce(u64::saturating_add);
+    if let Some(bytes) = bytes {
+        network.traffic = Some((time, bytes));
+        if let Some((start, last)) = previous.traffic {
+            if bytes >= last && time > start {
+                network.kbps = Some(
+                    ((bytes - last) as f64 * 8.0 / (time - start).as_secs_f64() / 1000.0).round()
+                        as u32,
+                );
+            }
+        }
+    }
+    network
+}
+
+fn ice_path(stats: &gst::StructureRef) -> Option<String> {
+    let pair = stats
+        .iter()
+        .filter_map(|(_, value)| value.get::<gst::Structure>().ok())
+        .find_map(|entry| {
+            stats
+                .get::<gst::Structure>(entry.get::<&str>("selected-candidate-pair-id").ok()?)
+                .ok()
+        })?;
+    let candidate = |field| {
+        let entry = stats
+            .get::<gst::Structure>(pair.get::<&str>(field).ok()?)
+            .ok()?;
+        let kind = match entry.get::<&str>("candidate-type").ok()? {
+            "host" => "local",
+            "srflx" => "STUN",
+            "prflx" => "descoberto",
+            "relay" => "relay",
+            _ => "outro",
+        };
+        let protocol = match entry.get::<&str>("protocol").ok() {
+            Some("udp") => "UDP",
+            Some("tcp") => "TCP",
+            _ => "?",
+        };
+        Some(format!("{kind}/{protocol}"))
+    };
+    Some(format!(
+        "{} → {}",
+        candidate("local-candidate-id")?,
+        candidate("remote-candidate-id")?
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn bundled_stats_follow_ssrc_and_count_loss_for_each_track() {
+    gst::init().unwrap();
+    let inbound = |ssrc: u32, packets: u64, lost: i64| {
+        gst::Structure::builder("rtp")
+            .field("type", WebRTCStatsType::InboundRtp)
+            .field("kind", "audio")
+            .field("ssrc", ssrc)
+            .field("packets-received", packets)
+            .field("packets-lost", lost)
+            .build()
+    };
+    let tracks = [(41, Track::Video), (42, Track::Audio)];
+    let before = gst::Structure::builder("webrtc")
+        .field("video", inbound(41, 500, 0))
+        .field("audio", inbound(42, 500, 0))
+        .build();
+    let after = gst::Structure::builder("webrtc")
+        .field("video", inbound(41, 590, 10))
+        .field("audio", inbound(42, 600, 0))
+        .field("rtx", inbound(43, 90, 50))
+        .build();
+    let baseline = read_network(&before, &tracks, true, Network::default());
+    let network = read_network(&after, &tracks, true, baseline);
+    assert_eq!(network.video.fraction_lost, Some(0.1));
+    assert_eq!(network.audio.fraction_lost, Some(0.0));
+    assert_eq!(network.audio.lost_packets, Some(0));
 }
 
 fn milliseconds(stats: &gst::StructureRef, field: &str) -> Option<f64> {

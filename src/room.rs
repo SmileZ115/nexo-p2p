@@ -6,9 +6,14 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::StreamExt;
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey,
-    endpoint::{BindOpts, Incoming, QuicTransportConfig, RecvStream, SendStream, presets},
+    address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver},
+    endpoint::{
+        BindOpts, Connection, Incoming, QuicTransportConfig, RecvStream, SendStream,
+        TransportAddrUsage, presets,
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use subtle::ConstantTimeEq;
@@ -34,7 +39,7 @@ const MAX_FRAME: usize = 192 * 1024;
 const MAX_MEMBERS: usize = 24;
 pub const MAX_STREAMS_PER_MEMBER: usize = 24;
 const QUEUE: usize = 96;
-const JOIN_TIMEOUT: Duration = Duration::from_secs(20);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn is_invite(input: &str) -> bool {
     input.starts_with(LINK_PREFIX) || input.starts_with(LEGACY_LINK_PREFIX)
@@ -229,7 +234,7 @@ impl Room {
         log: Diagnostics,
     ) -> Result<Self> {
         let Some(owner) = recent.owner else {
-            return Self::join(recent.invite.link(false)?, nick, lan, log).await;
+            return Self::join_invite(recent.invite, nick, lan, true, log).await;
         };
         ensure!(
             owner.key.public() == recent.invite.host.id,
@@ -254,7 +259,7 @@ impl Room {
         owner: RoomOwner,
         log: Diagnostics,
     ) -> Result<Self> {
-        let endpoint = bind(lan, Some(&owner)).await?;
+        let endpoint = bind(lan, Some(&owner), &log).await?;
         if !lan
             && timeout(Duration::from_secs(7), endpoint.online())
                 .await
@@ -288,7 +293,10 @@ impl Room {
             outbox,
             log.clone(),
         ));
-        log.info("sala", "Sala aberta neste aplicativo.");
+        log.info(
+            "sala",
+            format_args!("Sala aberta · {}", address_summary(&invite.host, lan)),
+        );
         Ok(Self {
             id,
             title,
@@ -306,13 +314,33 @@ impl Room {
     }
 
     pub async fn join(input: String, nick: String, lan: bool, log: Diagnostics) -> Result<Self> {
-        let invite = Invite::parse(&input)?;
-        let endpoint = bind(lan || invite.lan, None).await?;
-        let (connection, mut send, mut recv, id, title) = timeout(JOIN_TIMEOUT, async {
-            let connection = endpoint
-                .connect(invite.host.clone(), ALPN)
-                .await
-                .context("Não foi possível localizar a sala. Confira se o criador está online.")?;
+        Self::join_invite(Invite::parse(&input)?, nick, lan, false, log).await
+    }
+
+    async fn join_invite(
+        mut invite: Invite,
+        nick: String,
+        lan: bool,
+        recent: bool,
+        log: Diagnostics,
+    ) -> Result<Self> {
+        let lan = lan || invite.lan;
+        let endpoint = bind(lan, None, &log).await?;
+        log.info(
+            "sala",
+            format_args!(
+                "Entrando por {} · {}",
+                if recent { "sala recente" } else { "convite" },
+                address_summary(&invite.host, lan),
+            ),
+        );
+        let connection = timeout(
+            JOIN_TIMEOUT,
+            dial(&endpoint, &mut invite.host, recent && !lan, &log),
+        )
+        .await
+        .context("A sala está indisponível. Confirme se o criador abriu esta sala.")??;
+        let (mut send, mut recv, id, title) = timeout(Duration::from_secs(4), async {
             let (mut send, mut recv) = connection.open_bi().await?;
             write_frame(
                 &mut send,
@@ -323,13 +351,35 @@ impl Room {
             )
             .await?;
             match read_frame(&mut recv).await? {
-                RoomEvent::Welcome { id, title } => Ok((connection, send, recv, id, title)),
+                RoomEvent::Welcome { id, title } => Ok((send, recv, id, title)),
                 RoomEvent::Denied { message } => bail!("{message}"),
                 _ => bail!("A sala respondeu com um protocolo inesperado."),
             }
         })
         .await
-        .context("A sala demorou para responder. Confira a conexão e tente entrar novamente.")??;
+        .context("A conexão abriu, mas a sala demorou para confirmar a entrada.")??;
+        if let Ok(Some(info)) = timeout(
+            Duration::from_millis(350),
+            endpoint.remote_info(invite.host.id),
+        )
+        .await
+        {
+            let active: Vec<_> = info
+                .into_addrs()
+                .filter(|addr| matches!(addr.usage(), TransportAddrUsage::Active))
+                .map(|addr| addr.into_addr())
+                .collect();
+            log.info(
+                "sala",
+                format_args!(
+                    "Entrada confirmada · rota direta={} · relay={}",
+                    active.iter().any(|addr| addr.is_ip()),
+                    active.iter().any(|addr| addr.is_relay()),
+                ),
+            );
+            // Save the working path along with the latest advertised addresses.
+            invite.host.addrs.extend(active);
+        }
         let (tx, mut inbox) = mpsc::channel(QUEUE);
         let (outbox, rx) = mpsc::channel(QUEUE);
         let runner = tokio::spawn(async move {
@@ -348,8 +398,11 @@ impl Room {
                 }
             };
             let result = tokio::select! { result = write => result, result = read => result };
-            if result.is_err() {
-                log.warn("sala", "A conexão com a sala foi encerrada.");
+            if let Err(error) = result {
+                log.warn(
+                    "sala",
+                    format_args!("Conexão com a sala encerrada · {error}"),
+                );
             }
             connection.close(0u32.into(), b"");
         });
@@ -454,35 +507,128 @@ impl Drop for Room {
     }
 }
 
-async fn bind(lan: bool, owner: Option<&RoomOwner>) -> Result<Endpoint> {
-    let transport = QuicTransportConfig::builder()
-        .keep_alive_interval(Duration::from_secs(10))
-        .build();
-    let mut builder = Endpoint::builder(presets::Minimal)
-        .transport_config(transport)
-        .relay_mode(if lan {
-            RelayMode::Disabled
+fn address_summary(addr: &EndpointAddr, lan: bool) -> String {
+    let ips = addr.addrs.iter().filter(|addr| addr.is_ip()).count();
+    let relays = addr.addrs.iter().filter(|addr| addr.is_relay()).count();
+    let mode = if lan { "LAN" } else { "Internet" };
+    format!(
+        "id={} · modo={mode} · endereços diretos={ips} · relays={relays}",
+        addr.id.fmt_short()
+    )
+}
+
+async fn dial(
+    endpoint: &Endpoint,
+    address: &mut EndpointAddr,
+    refresh: bool,
+    log: &Diagnostics,
+) -> Result<Connection> {
+    if refresh {
+        let first = timeout(
+            Duration::from_secs(3),
+            endpoint.connect(address.clone(), ALPN),
+        )
+        .await;
+        if let Ok(Ok(connection)) = first {
+            return Ok(connection);
+        }
+        log.info(
+            "sala",
+            "Consultando a localização atual do criador da sala.",
+        );
+        let lookup = async {
+            let services = endpoint.address_lookup().ok()?;
+            let mut results = std::pin::pin!(services.resolve(address.id));
+            while let Some(result) = results.next().await {
+                if let Ok(Ok(item)) = result {
+                    let found = item.into_endpoint_addr();
+                    if !found.addrs.is_empty() {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        };
+        if let Ok(Some(found)) = timeout(Duration::from_secs(3), lookup).await {
+            *address = found;
+            log.info(
+                "sala",
+                format_args!("Rota atualizada · {}", address_summary(address, false)),
+            );
         } else {
-            RelayMode::Default
-        });
-    if !lan {
-        builder = builder.proxy_from_env();
+            log.info(
+                "sala",
+                "Localização atual indisponível · tentando os endereços salvos.",
+            );
+        }
     }
-    if let Some(owner) = owner {
-        builder = builder
-            .alpns(vec![ALPN.to_vec()])
-            .secret_key(owner.key.clone());
-        if owner.ipv4_port.is_some() || owner.ipv6_port.is_some() {
+    endpoint
+        .connect(address.clone(), ALPN)
+        .await
+        .context("Não foi possível localizar a sala. Confira se o criador está online.")
+}
+
+async fn bind(lan: bool, owner: Option<&RoomOwner>, log: &Diagnostics) -> Result<Endpoint> {
+    let make_builder = || {
+        let transport = QuicTransportConfig::builder()
+            .keep_alive_interval(Duration::from_secs(10))
+            .build();
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .transport_config(transport)
+            .relay_mode(if lan {
+                RelayMode::Disabled
+            } else {
+                RelayMode::Default
+            });
+        if !lan {
             builder = builder
+                .proxy_from_env()
+                .address_lookup(DnsAddressLookup::n0_dns())
+                .address_lookup(PkarrResolver::n0_dns());
+        }
+        if let Some(owner) = owner {
+            builder = builder
+                .alpns(vec![ALPN.to_vec()])
+                .secret_key(owner.key.clone());
+            if !lan {
+                builder = builder.address_lookup(PkarrPublisher::n0_dns());
+            }
+        }
+        builder
+    };
+    if let Some(owner) =
+        owner.filter(|owner| owner.ipv4_port.is_some() || owner.ipv6_port.is_some())
+    {
+        for attempt in 1..=2 {
+            let result = make_builder()
                 .clear_ip_transports()
                 .bind_addr((Ipv4Addr::UNSPECIFIED, owner.ipv4_port.unwrap_or(0)))?
                 .bind_addr_with_opts(
                     (Ipv6Addr::UNSPECIFIED, owner.ipv6_port.unwrap_or(0)),
                     BindOpts::default().set_is_required(false),
-                )?;
+                )?
+                .bind()
+                .await;
+            match result {
+                Ok(endpoint) => {
+                    log.info("sala", "Sala reaberta com as portas salvas.");
+                    return Ok(endpoint);
+                }
+                Err(error) => log.warn(
+                    "sala",
+                    format_args!("Portas salvas indisponíveis · tentativa {attempt} · {error}"),
+                ),
+            }
+            if attempt == 1 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
         }
+        log.info(
+            "sala",
+            "Reabrindo em outra porta com a mesma identidade de sala.",
+        );
     }
-    builder
+    make_builder()
         .bind()
         .await
         .context("Não foi possível abrir a conexão da sala.")
@@ -815,6 +961,25 @@ mod tests {
             if members.iter().any(|member| member.id == guest.id && member.nick == "Bia"))
         })
         .await;
+        guest.close().await;
+        host.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_saved_room_recovers_when_its_old_port_is_in_use() -> Result<()> {
+        let log = Diagnostics::default();
+        let room = Room::create("Jogo".into(), "Lia".into(), true, log.clone()).await?;
+        let mut saved = room.bookmark();
+        room.close().await;
+        let occupied = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let old_port = occupied.local_addr()?.port();
+        saved.owner.as_mut().unwrap().ipv4_port = Some(old_port);
+        let host = Room::reopen(saved.clone(), "Lia".into(), true, log.clone()).await?;
+        let bookmark = host.bookmark();
+        assert!(saved.same_room(&bookmark));
+        assert_ne!(bookmark.owner.unwrap().ipv4_port, Some(old_port));
+        let guest = Room::join(host.invite_link(false)?, "Bia".into(), true, log).await?;
         guest.close().await;
         host.close().await;
         Ok(())

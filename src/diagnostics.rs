@@ -12,7 +12,7 @@ use serde::Serialize;
 
 mod system;
 
-const FILE_LIMIT: u64 = 512 * 1024;
+const FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const RECENT_LIMIT: usize = 512;
 
 #[derive(Clone, Default)]

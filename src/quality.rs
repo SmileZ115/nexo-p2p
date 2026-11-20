@@ -115,6 +115,21 @@ impl Default for VideoProfile {
 }
 
 impl VideoProfile {
+    pub fn from_preset(preset: Preset) -> Self {
+        let resolution = Resolution::ALL
+            .into_iter()
+            .find(|resolution| {
+                let (width, height) = resolution.dimensions();
+                width >= preset.width && height >= preset.height
+            })
+            .unwrap_or(Resolution::P2160);
+        Self {
+            resolution,
+            fps: preset.fps,
+            kbps: preset.kbps,
+        }
+    }
+
     pub fn preset(self) -> Preset {
         let (width, height) = self.resolution.dimensions();
         Preset {
@@ -247,10 +262,10 @@ impl Adaptive {
         &mut self,
         viewers: usize,
         total_viewers: usize,
-        fraction_lost: f64,
+        fraction_lost: Option<f64>,
         encoder_slow: bool,
     ) -> Option<(u32, &'static str)> {
-        if self.last_update.elapsed() < Duration::from_secs(5) {
+        if self.last_update.elapsed() < Duration::from_secs(4) {
             return None;
         }
         self.last_update = Instant::now();
@@ -259,9 +274,14 @@ impl Adaptive {
             .min(video_budget(self.upload_kbps, total_viewers));
         let (target, reason) = if self.target_kbps > limit {
             (limit, "orçamento de upload por espectador")
-        } else if viewers > 0 && fraction_lost >= 0.035 {
+        } else if viewers > 0 && fraction_lost.is_some_and(|loss| loss >= 0.025) {
+            let retained = if fraction_lost.is_some_and(|loss| loss >= 0.08) {
+                60
+            } else {
+                78
+            };
             (
-                (self.target_kbps * 3 / 4).max(MIN_VIDEO_KBPS),
+                (self.target_kbps * retained / 100).max(MIN_VIDEO_KBPS),
                 "perda de pacotes",
             )
         } else if encoder_slow {
@@ -269,11 +289,13 @@ impl Adaptive {
                 (self.target_kbps * 9 / 10).max(MIN_VIDEO_KBPS),
                 "codificador abaixo da taxa de captura",
             )
-        } else {
+        } else if viewers == 0 || fraction_lost.is_some_and(|loss| loss < 0.01) {
             (
                 (self.target_kbps + 180).min(limit),
                 "recuperação da qualidade",
             )
+        } else {
+            return None;
         };
         let target = target.min(limit);
         if target == self.target_kbps {

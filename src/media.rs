@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -25,7 +25,7 @@ use crate::{
     metrics::{self, Metrics, Sample},
     preferences::{OpusMode, OpusSettings, VideoEncoder},
     preview::Preview,
-    quality::{self, Adaptive, Performance, Quality, ViewQuality},
+    quality::{self, Adaptive, Performance, Quality, VideoProfile, ViewQuality},
     signal::{Kind, Signal},
 };
 
@@ -76,6 +76,14 @@ enum Codec {
 }
 
 impl Codec {
+    fn set_bitrate(self, encoder: &gst::Element, kbps: u32) {
+        match self {
+            Self::Vp8 => encoder.set_property("target-bitrate", (kbps * 1000) as i32),
+            Self::H264Gpu => encoder.set_property_from_str("bitrate", &kbps.to_string()),
+            Self::OpenH264 => encoder.set_property_from_str("bitrate", &(kbps * 1000).to_string()),
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Vp8 => "VP8 · CPU",
@@ -108,6 +116,7 @@ pub struct Broadcast {
     captured_audio: audio::Source,
     codec: Codec,
     preset: Preset,
+    requested: Preset,
     display: usize,
     lan: bool,
     peers: Vec<Peer>,
@@ -147,6 +156,8 @@ pub struct BroadcastStatus {
     pub codec: &'static str,
     display: usize,
     pub preset: Preset,
+    #[serde(skip)]
+    pub profile: VideoProfile,
     pub peers: Vec<PeerStatus>,
     pub source: &'static str,
     pub audio_source: &'static str,
@@ -190,6 +201,9 @@ struct Peer {
     slow_connection_reported: bool,
     ended_at: Option<Instant>,
     network: metrics::SharedNetwork,
+    video_overruns: Arc<AtomicU64>,
+    audio_overruns: Arc<AtomicU64>,
+    video_source: gst::Element,
     nick: Option<String>,
 }
 
@@ -388,6 +402,9 @@ impl Broadcast {
             None => open(&capture, codec, preset(&capture, false))?,
         };
         let preset = broadcast.preset;
+        broadcast.requested = options
+            .quality
+            .initial(matches!(broadcast.codec, Codec::H264Gpu), threads);
         broadcast.adaptive = Adaptive::new(options.quality, preset.kbps);
         if let Some(adaptive) = &broadcast.adaptive {
             log.info("desempenho", format_args!(
@@ -553,6 +570,7 @@ impl Broadcast {
             pipeline,
             codec,
             preset,
+            requested: preset,
             display: capture.display.id,
             lan: options.lan,
             peers: Vec::new(),
@@ -720,19 +738,19 @@ impl Broadcast {
         }
         if let Some(adaptive) = &mut self.adaptive {
             let mut viewers = 0;
-            let mut loss = 0.0_f64;
+            let mut loss: Option<f64> = None;
             for peer in self.peers.iter().filter(|peer| {
                 peer.video_layer.is_none() && matches!(peer.last_state, "connected" | "connecting")
             }) {
                 viewers += 1;
-                loss = loss.max(
-                    peer.network
-                        .lock()
-                        .unwrap()
-                        .video
-                        .fraction_lost
-                        .unwrap_or(0.0),
-                );
+                let network = *peer.network.lock().unwrap();
+                if let Some(part) = network.video.fraction_lost.filter(|_| {
+                    network
+                        .sampled_at
+                        .is_some_and(|time| time.elapsed() < Duration::from_secs(9))
+                }) {
+                    loss = Some(loss.map_or(part, |current| current.max(part)));
+                }
             }
             let slow = self.metrics.latest.is_some_and(|sample| {
                 sample.capture_fps * 4 >= self.preset.fps * 3
@@ -742,17 +760,7 @@ impl Broadcast {
                 adaptive.adjust(viewers, total_viewers.max(viewers), loss, slow)
             {
                 if let Some(encoder) = self.pipeline.by_name("video_encoder") {
-                    match self.codec {
-                        Codec::Vp8 => {
-                            encoder.set_property("target-bitrate", (target * 1000) as i32)
-                        }
-                        Codec::H264Gpu => {
-                            encoder.set_property_from_str("bitrate", &target.to_string())
-                        }
-                        Codec::OpenH264 => {
-                            encoder.set_property_from_str("bitrate", &(target * 1000).to_string())
-                        }
-                    }
+                    self.codec.set_bitrate(&encoder, target);
                     self.log.info(
                         "desempenho",
                         format_args!("Vídeo={target} kb/s · espectadores={viewers} · {reason}"),
@@ -770,6 +778,7 @@ impl Broadcast {
             codec: self.codec.label(),
             display: self.display,
             preset: self.preset,
+            profile: VideoProfile::from_preset(self.requested),
             peers: self.peers.iter().map(Peer::status).collect(),
             source: self.target.name(),
             audio_source: self.audio_source,
@@ -781,11 +790,9 @@ impl Broadcast {
                 .map_or(self.preset.kbps, |auto| auto.target_kbps),
             automatic: self.adaptive.is_some(),
             source_size: self
-                ._capture
-                .as_ref()
-                .map_or((self.preset.width, self.preset.height), |capture| {
-                    (capture.display.width, capture.display.height)
-                }),
+                .metrics
+                .source_size()
+                .unwrap_or((self.preset.width, self.preset.height)),
             preview: self.preview.clone(),
         }
     }
@@ -796,6 +803,40 @@ impl Broadcast {
         options.preview = self.preview.enabled();
         let capture = self._capture.as_ref().context("A captura terminou.")?;
         Ok((options, capture.source(), self.captured_audio.clone()))
+    }
+
+    pub fn update_bitrate(&mut self, requested: Preset, quality: Quality) -> Result<bool> {
+        if (
+            self.requested.width,
+            self.requested.height,
+            self.requested.fps,
+        ) != (requested.width, requested.height, requested.fps)
+        {
+            return Ok(false);
+        }
+        let encoder = self
+            .pipeline
+            .by_name("video_encoder")
+            .context("Codificador indisponível.")?;
+        self.codec.set_bitrate(&encoder, requested.kbps);
+        for layer in &self.video_layers {
+            if let Some(encoder) = layer.bin.by_name("video_encoder") {
+                Codec::Vp8.set_bitrate(&encoder, layer.preset.kbps.min(requested.kbps));
+            }
+        }
+        self.requested = requested;
+        self.preset.kbps = requested.kbps;
+        self.setup.quality = quality;
+        self.adaptive = Adaptive::new(quality, requested.kbps);
+        self.log.info(
+            "desempenho",
+            format_args!(
+                "Bitrate alterado ao vivo · alvo={} kb/s · automático={}",
+                requested.kbps,
+                self.adaptive.is_some()
+            ),
+        );
+        Ok(true)
     }
 
     pub fn invite(&mut self, quality: ViewQuality) -> Result<(Uuid, String)> {
@@ -1014,8 +1055,8 @@ impl Peer {
         };
         let description = format!(
             "webrtcbin name=rtc bundle-policy=max-bundle latency=80{stun} \
-             queue name=video_in max-size-time=60000000 max-size-bytes=0 max-size-buffers=3 leaky=downstream ! {} ! rtc. \
-             queue name=audio_in max-size-time=60000000 max-size-bytes=0 max-size-buffers=6 leaky=downstream ! \
+             queue name=video_in max-size-time=180000000 max-size-bytes=0 max-size-buffers=8 leaky=downstream ! {} ! rtc. \
+             queue name=audio_in max-size-time=120000000 max-size-bytes=0 max-size-buffers=12 leaky=downstream ! \
              rtpopuspay pt=111 mtu=1200 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=111 ! rtc.",
             codec.rtp_pipeline(),
         );
@@ -1040,6 +1081,9 @@ impl Peer {
             slow_connection_reported: false,
             ended_at: None,
             network: Default::default(),
+            video_overruns: Arc::default(),
+            audio_overruns: Arc::default(),
+            video_source: video.clone(),
             nick: None,
         };
         for pad in peer.rtc.sink_pads() {
@@ -1047,11 +1091,19 @@ impl Peer {
             transceiver.set_direction(WebRTCRTPTransceiverDirection::Sendonly);
         }
         broadcast.pipeline.add(&peer.bin)?;
-        for name in ["video_in", "audio_in"] {
+        for (name, overruns) in [
+            ("video_in", &peer.video_overruns),
+            ("audio_in", &peer.audio_overruns),
+        ] {
             let queue = peer
                 .bin
                 .by_name(name)
                 .context("Fila WebRTC indisponível.")?;
+            let overruns = overruns.clone();
+            queue.connect("overrun", false, move |_| {
+                overruns.fetch_add(1, Ordering::Relaxed);
+                None
+            });
             let target = queue
                 .static_pad("sink")
                 .context("Entrada da fila indisponível.")?;
@@ -1192,7 +1244,27 @@ impl Peer {
             );
             self.slow_connection_reported = true;
         }
-        if state == "connected" && self.last_stats.elapsed() >= Duration::from_secs(6) {
+        if state == "connected" && self.last_stats.elapsed() >= Duration::from_secs(3) {
+            let video = self.video_overruns.swap(0, Ordering::Relaxed);
+            let audio = self.audio_overruns.swap(0, Ordering::Relaxed);
+            if video > 0 {
+                if let Some(pad) = self.video_source.static_pad("sink") {
+                    pad.push_event(
+                        gst_video::UpstreamForceKeyUnitEvent::builder()
+                            .all_headers(true)
+                            .build(),
+                    );
+                }
+            }
+            if video > 0 || audio > 0 {
+                log.warn(
+                    "webrtc",
+                    format_args!(
+                        "amigo={} · fila de envio cheia · descartes vídeo={video} · áudio={audio}",
+                        self.label(),
+                    ),
+                );
+            }
             metrics::poll_network(
                 &self.rtc,
                 self.label(),
@@ -1350,7 +1422,8 @@ fn view_preset(original: Preset, quality: ViewQuality) -> Option<Preset> {
 fn vp8_encoder(preset: Preset, threads: usize) -> String {
     let threads = threads.clamp(1, 4);
     format!(
-        "vp8enc name=video_encoder deadline=1 cpu-used=8 threads={threads} target-bitrate={} end-usage=cbr lag-in-frames=0 keyframe-max-dist={} error-resilient=default",
+        "vp8enc name=video_encoder deadline=1 cpu-used={} threads={threads} target-bitrate={} end-usage=cbr lag-in-frames=0 keyframe-max-dist={} error-resilient=default",
+        if threads >= 4 { 6 } else { 8 },
         preset.kbps * 1000,
         preset.fps,
     )

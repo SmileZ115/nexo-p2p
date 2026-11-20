@@ -1,6 +1,6 @@
 [package]
 name = "janjinha"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
@@ -12,6 +12,7 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 flate2 = "1"
+futures-util = { version = "0.3", default-features = false }
 gst = { package = "gstreamer", version = "0.24", features = ["v1_22"] }
 gst-app = { package = "gstreamer-app", version = "0.24", features = ["v1_22"] }
 gst-sdp = { package = "gstreamer-sdp", version = "0.24", features = ["v1_22"] }
