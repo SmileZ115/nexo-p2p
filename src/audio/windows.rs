@@ -64,6 +64,8 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
             require_process_loopback()?;
             ensure!(!apps.is_empty(), "Selecione pelo menos um aplicativo.");
             require("audiotestsrc")?;
+            require("audioconvert")?;
+            require("audioresample")?;
             require("audiomixer")?;
             let mut branches = String::new();
             for (index, app) in apps.iter().enumerate() {
@@ -74,7 +76,7 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
                     app.label
                 );
                 branches.push_str(&format!(
-                    "wasapi2src name=capture_audio_{index} low-latency=true loopback-mode=include-process-tree loopback-target-pid={pid} ! queue max-size-buffers=4 leaky=downstream ! capture_audio. "
+                    "wasapi2src name=capture_audio_{index} low-latency=true loopback-mode=include-process-tree loopback-target-pid={pid} ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 ! queue max-size-buffers=4 leaky=downstream ! capture_audio. "
                 ));
             }
             Ok(format!(
