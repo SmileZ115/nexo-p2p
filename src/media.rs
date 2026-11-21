@@ -297,6 +297,15 @@ fn frame_rate_paces_capture_and_discards_after_a_stall() {
     assert!(!rate.accepts(after_stall + Duration::from_millis(1)));
 }
 
+#[cfg(test)]
+#[test]
+fn windows_audio_open_failures_are_retryable() {
+    let open = anyhow!("Falha na captura (pipeline) · Could not open resource for reading.");
+    assert!(transient_audio_open_error(&open));
+    let unrelated = anyhow!("A fonte de vídeo não entregou o primeiro quadro.");
+    assert!(!transient_audio_open_error(&unrelated));
+}
+
 pub fn record_runtime(log: &Diagnostics) {
     let record = |kind, elements: &[&str]| {
         let entries: Vec<_> = elements
@@ -421,6 +430,20 @@ impl Broadcast {
         };
         let camera_profile = preset(&capture, if gpu { Codec::H264Gpu } else { codec });
         capture.start_camera(camera_profile)?;
+        if let Some(audio::Source::Applications(apps)) = audio.as_ref() {
+            log.info(
+                "áudio",
+                format_args!(
+                    "Aplicativos selecionados · {}",
+                    apps.iter()
+                        .enumerate()
+                        .map(|(index, app)| format!("{}={} [{}]", index + 1, app.label, app.key))
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                ),
+            );
+        }
+        let application_audio = matches!(audio.as_ref(), Some(audio::Source::Applications(_)));
         let audio_pipeline = audio
             .as_ref()
             .map(|source| {
@@ -470,7 +493,31 @@ impl Broadcast {
         }
         let mut broadcast = match accelerated {
             Some(broadcast) => broadcast,
-            None => open(&capture, codec, preset(&capture, codec))?,
+            None => {
+                let profile = preset(&capture, codec);
+                let mut attempt = 0_u32;
+                loop {
+                    match open(&capture, codec, profile) {
+                        Ok(broadcast) => break broadcast,
+                        Err(error)
+                            if cfg!(windows)
+                                && application_audio
+                                && attempt < 2
+                                && transient_audio_open_error(&error) =>
+                        {
+                            attempt += 1;
+                            log.warn(
+                                "áudio",
+                                format_args!(
+                                    "O Windows ainda não liberou a captura do aplicativo · nova tentativa {attempt}/2"
+                                ),
+                            );
+                            thread::sleep(Duration::from_millis(250 * u64::from(attempt)));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
         };
         let preset = broadcast.preset;
         broadcast.requested = requested(broadcast.codec);
@@ -1080,9 +1127,10 @@ impl Drop for Broadcast {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         drop(self.app_audio.take());
+        let _ = self.pipeline.set_state(gst::State::Null);
+        let _ = self.pipeline.state(Some(gst::ClockTime::from_seconds(2)));
         self.peers.clear();
         self.video_layers.clear();
-        let _ = self.pipeline.set_state(gst::State::Null);
         if self._capture.is_some() {
             self.log.info(
                 "captura",
@@ -1093,6 +1141,14 @@ impl Drop for Broadcast {
             );
         }
     }
+}
+
+fn transient_audio_open_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let message = cause.to_string();
+        message.contains("Could not open resource for reading")
+            || message.contains("Failed to open device")
+    })
 }
 
 impl VideoLayer {

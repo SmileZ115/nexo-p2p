@@ -67,6 +67,7 @@ struct Desktop {
     source_icons: Vec<Option<egui::TextureHandle>>,
     selected_sources: Vec<bool>,
     loading_sources: bool,
+    last_source_refresh: Instant,
     source_error: Option<String>,
     status: Status,
     host_busy: bool,
@@ -174,6 +175,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 source_icons: Vec::new(),
                 selected_sources: Vec::new(),
                 loading_sources: false,
+                last_source_refresh: Instant::now() - Duration::from_secs(10),
                 source_error: None,
                 status: Status::default(),
                 host_busy: false,
@@ -315,6 +317,7 @@ impl Desktop {
 
     fn refresh_sources(&mut self, ctx: &egui::Context) {
         self.loading_sources = true;
+        self.last_source_refresh = Instant::now();
         self.source_error = None;
         let log = self.host.log.clone();
         self.submit(ctx, async move {
@@ -366,6 +369,12 @@ impl Desktop {
                     self.loading_sources = false;
                     match result {
                         Ok(sources) => {
+                            let unchanged = self.sources.len() == sources.len()
+                                && self.sources.iter().zip(&sources).all(|(old, new)| {
+                                    old.key == new.key
+                                        && old.label == new.label
+                                        && old.icon == new.icon
+                                });
                             let selected: Vec<_> = self
                                 .sources
                                 .iter()
@@ -378,10 +387,12 @@ impl Desktop {
                                 .iter()
                                 .map(|source| selected.contains(&source.key.as_str()))
                                 .collect();
-                            self.source_icons = sources
-                                .iter()
-                                .map(|source| load_source_icon(ctx, source))
-                                .collect();
+                            if !unchanged {
+                                self.source_icons = sources
+                                    .iter()
+                                    .map(|source| load_source_icon(ctx, source))
+                                    .collect();
+                            }
                             self.sources = sources;
                         }
                         Err(error) => {
@@ -774,16 +785,15 @@ impl Desktop {
                 });
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(
-                        !self.loading_sources,
-                        egui::Button::new("Atualizar aplicativos"),
-                    )
+                    .add_enabled(!self.loading_sources, egui::Button::new("Atualizar agora"))
                     .clicked()
                 {
                     self.refresh_sources(&ctx);
                 }
                 if self.loading_sources {
                     ui.spinner();
+                } else {
+                    ui.weak("Lista atualizada automaticamente");
                 }
             });
             if let Some(error) = &self.source_error {
@@ -830,6 +840,13 @@ impl Desktop {
             self.show_failure = self.seen_failure.is_some();
         }
         self.watch.poll(ctx);
+        if self.transmit_open
+            && self.sound == AudioChoice::Application
+            && !self.loading_sources
+            && self.last_source_refresh.elapsed() >= Duration::from_secs(2)
+        {
+            self.refresh_sources(ctx);
+        }
     }
 
     fn identity(&mut self, ctx: &egui::Context) {
