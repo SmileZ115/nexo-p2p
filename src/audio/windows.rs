@@ -63,6 +63,7 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
         Source::Applications(apps) => {
             require_process_loopback()?;
             ensure!(!apps.is_empty(), "Selecione pelo menos um aplicativo.");
+            require("audiotestsrc")?;
             require("audiomixer")?;
             let mut branches = String::new();
             for (index, app) in apps.iter().enumerate() {
@@ -77,7 +78,7 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
                 ));
             }
             Ok(format!(
-                "{branches} audiomixer name=capture_audio ignore-inactive-pads=true latency=10000000"
+                "audiotestsrc name=capture_audio_clock is-live=true wave=silence samplesperbuffer=960 ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 ! queue max-size-buffers=4 leaky=downstream ! capture_audio. {branches} audiomixer name=capture_audio ignore-inactive-pads=true latency=10000000"
             ))
         }
     }

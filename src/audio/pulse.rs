@@ -356,6 +356,7 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
         }
         Source::Applications(apps) => {
             require("appsrc")?;
+            require("audiotestsrc")?;
             require("audiomixer")?;
             ensure!(!apps.is_empty(), "Selecione pelo menos um aplicativo.");
             let branches = (0..apps.len())
@@ -365,7 +366,7 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
                 .collect::<Vec<_>>()
                 .join(" ");
             format!(
-                "{branches} audiomixer name=capture_audio ignore-inactive-pads=true latency=10000000"
+                "audiotestsrc name=capture_audio_clock is-live=true wave=silence samplesperbuffer=960 ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 ! queue max-size-buffers=4 leaky=downstream ! capture_audio. {branches} audiomixer name=capture_audio ignore-inactive-pads=true latency=10000000"
             )
         }
     })
@@ -385,6 +386,17 @@ impl AppCapture {
         let Source::Applications(apps) = source else {
             return Ok(None);
         };
+        log.info(
+            "áudio",
+            format_args!(
+                "Captura isolada iniciando · {} aplicativo(s) · {}",
+                apps.len(),
+                apps.iter()
+                    .map(|app| app.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let (send, receive) = mpsc::sync_channel(apps.len());
         let mut workers = Vec::with_capacity(apps.len());
@@ -545,12 +557,26 @@ fn record(
 ) -> Result<()> {
     let mut started = false;
     let mut waiting = false;
+    let mut received_audio = false;
     while !stop.load(Relaxed) {
-        match record_once(target, label, source, stop, ready, &mut started, log) {
+        match record_once(
+            target,
+            label,
+            source,
+            stop,
+            ready,
+            &mut started,
+            &mut received_audio,
+            log,
+        ) {
             Ok(true) => {
                 waiting = false;
             }
             Ok(false) => {
+                if !started {
+                    ready.send(Ok(()))?;
+                    started = true;
+                }
                 if !waiting {
                     log.info(
                         "áudio",
@@ -586,6 +612,7 @@ fn record_once(
     stop: &AtomicBool,
     ready: &mpsc::SyncSender<Result<(), String>>,
     started: &mut bool,
+    received_audio: &mut bool,
     log: &Diagnostics,
 ) -> Result<bool> {
     let mut pulse = Pulse::connect(stop)?;
@@ -711,6 +738,12 @@ fn record_once(
         stream.get_state() == stream::State::Ready && !removed.get(),
         "O monitor do aplicativo não está disponível. Atualize a lista de fontes."
     );
+    log.info(
+        "áudio",
+        format_args!(
+            "{label} · monitor conectado · fluxo={index} · saída={sink} · fonte={monitor}"
+        ),
+    );
     if !*started {
         ready.send(Ok(()))?;
     } else {
@@ -722,6 +755,8 @@ fn record_once(
     *started = true;
 
     let mut last_buffer = Instant::now();
+    let connected_at = Instant::now();
+    let mut reported_silence = false;
     while !stop.load(Relaxed) {
         pulse.iterate()?;
         if removed.get() || stream.get_state() != stream::State::Ready {
@@ -731,9 +766,30 @@ fn record_once(
             .peek()
             .context("Falha ao ler o monitor do aplicativo.")?
         {
-            PeekResult::Data(data) => push(source, data.to_vec())?,
+            PeekResult::Data(data) => {
+                if !*received_audio {
+                    log.info(
+                        "áudio",
+                        format_args!(
+                            "{label} · primeiras amostras recebidas · {} bytes",
+                            data.len()
+                        ),
+                    );
+                    *received_audio = true;
+                }
+                push(source, data.to_vec())?;
+            }
             PeekResult::Hole(bytes) => push(source, vec![0; bytes])?,
             PeekResult::Empty => {
+                if !reported_silence && connected_at.elapsed() >= Duration::from_secs(1) {
+                    log.info(
+                        "áudio",
+                        format_args!(
+                            "{label} · monitor conectado, ainda sem amostras reais · mantendo silêncio até a reprodução"
+                        ),
+                    );
+                    reported_silence = true;
+                }
                 if last_buffer.elapsed() >= Duration::from_millis(20) {
                     push(source, vec![0; FRAGMENT as usize * 2])?;
                     last_buffer = Instant::now();
