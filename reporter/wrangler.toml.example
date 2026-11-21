@@ -1,0 +1,10 @@
+name = "janjinha-reporter"
+main = "src/index.js"
+compatibility_date = "2026-11-20"
+
+[vars]
+GITHUB_REPOSITORY = "SmileZ115/nexo-p2p"
+
+[[kv_namespaces]]
+binding = "RATE_LIMIT"
+id = "COLOQUE_AQUI_O_ID_DO_KV"

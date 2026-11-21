@@ -40,6 +40,7 @@ pub(super) fn applications() -> Result<Vec<App>> {
             Some(App {
                 label,
                 icon: None,
+                key: format!("{pid}-{created}"),
                 target: Target { pid, created },
             })
         })
@@ -59,15 +60,24 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
                 "{element} name=capture_audio loopback=true low-latency=true"
             ))
         }
-        Source::Application(app) => {
+        Source::Applications(apps) => {
             require_process_loopback()?;
-            let Target { pid, created } = app.target;
-            ensure!(
-                process_info(pid).is_some_and(|(current, _)| current == created),
-                "O aplicativo saiu ou reiniciou. Atualize a lista de fontes."
-            );
+            ensure!(!apps.is_empty(), "Selecione pelo menos um aplicativo.");
+            require("audiomixer")?;
+            let mut branches = String::new();
+            for (index, app) in apps.iter().enumerate() {
+                let Target { pid, created } = app.target;
+                ensure!(
+                    process_info(pid).is_some_and(|(current, _)| current == created),
+                    "O aplicativo {} saiu ou reiniciou. Atualize a lista de fontes.",
+                    app.label
+                );
+                branches.push_str(&format!(
+                    "wasapi2src name=capture_audio_{index} low-latency=true loopback-mode=include-process-tree loopback-target-pid={pid} ! queue max-size-buffers=4 leaky=downstream ! capture_audio. "
+                ));
+            }
             Ok(format!(
-                "wasapi2src name=capture_audio low-latency=true loopback-mode=include-process-tree loopback-target-pid={pid}"
+                "{branches} audiomixer name=capture_audio ignore-inactive-pads=true latency=10000000"
             ))
         }
     }

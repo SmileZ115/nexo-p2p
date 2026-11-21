@@ -837,22 +837,31 @@ impl Broadcast {
         }
         if let Some(adaptive) = &mut self.adaptive {
             let mut viewers = 0;
-            let mut congested = false;
-            let mut loss: Option<f64> = None;
+            let mut congested = true;
+            let mut losses = Vec::new();
             for peer in self.peers.iter().filter(|peer| {
                 peer.video_layer.is_none() && matches!(peer.last_state, "connected" | "connecting")
             }) {
                 viewers += 1;
-                congested |= peer.congested;
+                congested &= peer.congested;
                 let network = *peer.network.lock().unwrap();
                 if let Some(part) = network.video.fraction_lost.filter(|_| {
                     network
                         .sampled_at
                         .is_some_and(|time| time.elapsed() < Duration::from_secs(9))
                 }) {
-                    loss = Some(loss.map_or(part, |current| current.max(part)));
+                    losses.push(part);
                 }
             }
+            // The original profile is one shared encoded stream. A bad route
+            // from one friend must not lower quality for every healthy friend;
+            // that viewer can select a dedicated smaller layer. Adapt the
+            // shared stream only when every connected original viewer reports
+            // pressure, using the best of those routes as the threshold.
+            let loss = (viewers > 0 && losses.len() == viewers)
+                .then(|| losses.into_iter().reduce(f64::min))
+                .flatten();
+            congested &= viewers > 0;
             let slow = self.metrics.latest.is_some_and(|sample| {
                 sample.capture_fps * 10 >= self.preset.fps * 9
                     && sample.encoded_fps * 5 < self.preset.fps * 4

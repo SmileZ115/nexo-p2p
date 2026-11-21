@@ -16,6 +16,7 @@ pub use platform::{AppCapture, record_environment};
 pub struct App {
     pub label: String,
     pub icon: Option<PathBuf>,
+    pub(crate) key: String,
     target: platform::Target,
 }
 
@@ -23,14 +24,14 @@ pub struct App {
 pub enum Source {
     #[default]
     System,
-    Application(App),
+    Applications(Vec<App>),
 }
 
 impl Source {
     pub fn label(&self) -> &'static str {
         match self {
             Self::System => "saída padrão",
-            Self::Application(_) => "aplicativo isolado",
+            Self::Applications(_) => "aplicativos selecionados",
         }
     }
 

@@ -144,6 +144,7 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Broadcast,
+    StopBroadcast,
     Room,
     Settings,
     Pip,
@@ -178,7 +179,13 @@ pub fn control_icon(
         ui.painter()
             .rect_filled(response.rect.shrink(1.0), 13.0, p.surface);
     }
-    let color = if highlighted { p.accent } else { p.text };
+    let color = if matches!(shape, Icon::StopBroadcast) {
+        p.red
+    } else if highlighted {
+        p.accent
+    } else {
+        p.text
+    };
     paint(
         ui.painter(),
         Rect::from_center_size(response.rect.center(), Vec2::splat(16.0)),
@@ -216,7 +223,18 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             outline(0.5, 1.0, 15.0, 11.0, 2.0);
             path(&[(5.0, 15.0), (11.0, 15.0)]);
             path(&[(8.0, 12.0), (8.0, 15.0)]);
-            painter.circle_filled(pos(8.0, 6.4), 2.0, color);
+            painter.add(egui::Shape::convex_polygon(
+                vec![pos(6.0, 3.8), pos(11.2, 6.5), pos(6.0, 9.2)],
+                color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::StopBroadcast => {
+            outline(0.5, 1.0, 15.0, 11.0, 2.0);
+            path(&[(5.0, 15.0), (11.0, 15.0)]);
+            path(&[(8.0, 12.0), (8.0, 15.0)]);
+            path(&[(5.5, 4.0), (10.5, 9.0)]);
+            path(&[(10.5, 4.0), (5.5, 9.0)]);
         }
         Icon::Room => {
             painter.circle_stroke(pos(5.7, 4.6), 2.35, stroke);
@@ -272,14 +290,8 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
         }
         Icon::Send => {
-            path(&[
-                (14.8, 1.8),
-                (9.8, 14.6),
-                (7.0, 9.0),
-                (1.4, 6.4),
-                (14.8, 1.8),
-            ]);
-            path(&[(7.0, 9.0), (14.8, 1.8)]);
+            path(&[(2.0, 8.0), (14.0, 8.0)]);
+            path(&[(9.0, 3.0), (14.0, 8.0), (9.0, 13.0)]);
         }
         Icon::Grid => {
             for (x, y) in [(1.0, 1.0), (8.8, 1.0), (1.0, 8.8), (8.8, 8.8)] {

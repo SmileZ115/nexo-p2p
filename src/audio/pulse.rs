@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc,
     },
@@ -41,13 +41,18 @@ const FRAGMENT: u32 = BYTES_PER_SECOND / 100;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Target {
+    key: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StreamTarget {
     index: u32,
     sink: u32,
     client: Option<u32>,
     process: Option<String>,
 }
 
-impl From<&SinkInputInfo<'_>> for Target {
+impl From<&SinkInputInfo<'_>> for StreamTarget {
     fn from(input: &SinkInputInfo<'_>) -> Self {
         Self {
             index: input.index,
@@ -113,7 +118,7 @@ pub(super) fn applications() -> Result<Vec<App>> {
                         .proplist
                         .get_str(properties::APPLICATION_ICON_NAME)
                         .or(binary),
-                    target: Target::from(input),
+                    target: StreamTarget::from(input),
                     score: (!input.corked, !input.mute, input.index),
                 }
             })
@@ -143,7 +148,8 @@ pub(super) fn applications() -> Result<Vec<App>> {
                 &candidate.label,
             ),
             label: candidate.label,
-            target: candidate.target,
+            key: candidate.key.clone(),
+            target: Target { key: candidate.key },
         })
         .collect())
 }
@@ -152,7 +158,7 @@ struct Candidate {
     key: String,
     label: String,
     icon_name: Option<String>,
-    target: Target,
+    target: StreamTarget,
     score: (bool, bool, u32),
 }
 
@@ -247,9 +253,10 @@ fn find_application_icon(icon_name: Option<&str>, key: &str, label: &str) -> Opt
             names.push(name);
         }
     }
-    icon_roots()
+    let catalog = icon_catalog();
+    names
         .into_iter()
-        .find_map(|root| find_png(&root, &names, 0))
+        .find_map(|name| catalog.get(&name).cloned())
 }
 
 fn icon_roots() -> Vec<PathBuf> {
@@ -283,32 +290,62 @@ fn icon_roots() -> Vec<PathBuf> {
     roots
 }
 
-fn find_png(directory: &Path, names: &[String], depth: u8) -> Option<PathBuf> {
-    if depth > 5 {
-        return None;
-    }
-    let entries = fs::read_dir(directory).ok()?;
-    let mut children = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            children.push(path);
+fn icon_catalog() -> &'static HashMap<String, PathBuf> {
+    static CATALOG: OnceLock<HashMap<String, PathBuf>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut catalog = HashMap::new();
+        for root in icon_roots() {
+            if root.file_name().is_some_and(|name| name == "pixmaps") {
+                index_icon_directory(&root, &mut catalog);
+                continue;
+            }
+            // Freedesktop icon themes use icons/THEME/SIZE/apps. Walking only
+            // those small leaf directories avoids recursively scanning every
+            // cursor, MIME and symbolic icon once for every audio stream.
+            let Ok(themes) = fs::read_dir(&root) else {
+                continue;
+            };
+            for theme in themes
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+            {
+                let Ok(sizes) = fs::read_dir(theme) else {
+                    continue;
+                };
+                for size in sizes
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.is_dir())
+                {
+                    for context in ["apps", "applications"] {
+                        index_icon_directory(&size.join(context), &mut catalog);
+                    }
+                }
+            }
+        }
+        catalog
+    })
+}
+
+fn index_icon_directory(directory: &Path, catalog: &mut HashMap<String, PathBuf>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for path in entries.flatten().map(|entry| entry.path()) {
+        if !path.is_file()
+            || !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+        {
             continue;
         }
-        if path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
-            && path.file_stem().is_some_and(|stem| {
-                let stem = stem.to_string_lossy();
-                names.iter().any(|name| stem.eq_ignore_ascii_case(name))
-            })
-        {
-            return Some(path);
+        if let Some(stem) = path.file_stem() {
+            catalog
+                .entry(stem.to_string_lossy().to_lowercase())
+                .or_insert(path);
         }
     }
-    children
-        .into_iter()
-        .find_map(|child| find_png(&child, names, depth + 1))
 }
 
 pub(super) fn pipeline(source: &Source) -> Result<String> {
@@ -317,16 +354,26 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
             require("pulsesrc")?;
             "pulsesrc name=capture_audio client-name=Janjinha device=@DEFAULT_MONITOR@ buffer-time=30000 latency-time=10000".into()
         }
-        Source::Application(_) => {
+        Source::Applications(apps) => {
             require("appsrc")?;
-            "appsrc name=capture_audio is-live=true format=time do-timestamp=true max-bytes=19200 leaky-type=downstream caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2".into()
+            require("audiomixer")?;
+            ensure!(!apps.is_empty(), "Selecione pelo menos um aplicativo.");
+            let branches = (0..apps.len())
+                .map(|index| format!(
+                    "appsrc name=capture_audio_{index} is-live=true format=time do-timestamp=true max-bytes=38400 leaky-type=downstream caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 ! queue max-size-buffers=4 leaky=downstream ! capture_audio."
+                ))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "{branches} audiomixer name=capture_audio ignore-inactive-pads=true latency=10000000"
+            )
         }
     })
 }
 
 pub struct AppCapture {
     stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl AppCapture {
@@ -335,42 +382,53 @@ impl AppCapture {
         pipeline: &gst::Pipeline,
         log: Diagnostics,
     ) -> Result<Option<Self>> {
-        let Source::Application(app) = source else {
+        let Source::Applications(apps) = source else {
             return Ok(None);
         };
-        let source = pipeline
-            .by_name("capture_audio")
-            .and_downcast::<gst_app::AppSrc>()
-            .context("Entrada de áudio do aplicativo indisponível.")?;
-        let target = app.target.clone();
         let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
-        let (send, receive) = mpsc::sync_channel(1);
-        let worker = thread::Builder::new()
-            .name("janjinha-pulse".into())
-            .spawn(move || {
-                let result = record(&target, &source, &worker_stop, &send);
-                if let Err(error) = result {
-                    let message = format!("{error:#}");
-                    let _ = send.try_send(Err(message.clone()));
-                    if !worker_stop.load(Relaxed) {
-                        log.warn("áudio", &message);
-                        let _ = source.post_message(
-                            gst::message::Error::builder(gst::ResourceError::Read, &message)
-                                .src(&source)
-                                .build(),
-                        );
-                    }
-                }
-            })?;
-        let capture = Self {
-            stop,
-            worker: Some(worker),
-        };
-        receive
-            .recv_timeout(PULSE_TIMEOUT * 4)
-            .context("O servidor de áudio demorou para iniciar o monitor do aplicativo.")?
-            .map_err(anyhow::Error::msg)?;
+        let (send, receive) = mpsc::sync_channel(apps.len());
+        let mut workers = Vec::with_capacity(apps.len());
+        for (index, app) in apps.iter().enumerate() {
+            let source = pipeline
+                .by_name(&format!("capture_audio_{index}"))
+                .and_downcast::<gst_app::AppSrc>()
+                .context("Entrada de áudio do aplicativo indisponível.")?;
+            let target = app.target.clone();
+            let label = app.label.clone();
+            let worker_stop = stop.clone();
+            let send = send.clone();
+            let log = log.clone();
+            workers.push(
+                thread::Builder::new()
+                    .name(format!("janjinha-pulse-{index}"))
+                    .spawn(move || {
+                        let result = record(&target, &label, &source, &worker_stop, &send, &log);
+                        if let Err(error) = result {
+                            let message = format!("{error:#}");
+                            let _ = send.try_send(Err(message.clone()));
+                            if !worker_stop.load(Relaxed) {
+                                log.warn("áudio", &message);
+                                let _ = source.post_message(
+                                    gst::message::Error::builder(
+                                        gst::ResourceError::Read,
+                                        &message,
+                                    )
+                                    .src(&source)
+                                    .build(),
+                                );
+                            }
+                        }
+                    })?,
+            );
+        }
+        drop(send);
+        let capture = Self { stop, workers };
+        for _ in apps {
+            receive
+                .recv_timeout(PULSE_TIMEOUT * 4)
+                .context("O servidor de áudio demorou para iniciar um dos aplicativos.")?
+                .map_err(anyhow::Error::msg)?;
+        }
         Ok(Some(capture))
     }
 }
@@ -378,7 +436,7 @@ impl AppCapture {
 impl Drop for AppCapture {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
-        if let Some(worker) = self.worker.take() {
+        for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }
@@ -479,14 +537,91 @@ impl Pulse {
 
 fn record(
     target: &Target,
+    label: &str,
     source: &gst_app::AppSrc,
     stop: &AtomicBool,
     ready: &mpsc::SyncSender<Result<(), String>>,
+    log: &Diagnostics,
 ) -> Result<()> {
+    let mut started = false;
+    let mut waiting = false;
+    while !stop.load(Relaxed) {
+        match record_once(target, label, source, stop, ready, &mut started, log) {
+            Ok(true) => {
+                waiting = false;
+            }
+            Ok(false) => {
+                if !waiting {
+                    log.info(
+                        "áudio",
+                        format_args!("{label} pausou ou trocou de fluxo · aguardando retorno"),
+                    );
+                    waiting = true;
+                }
+            }
+            Err(error) if started => {
+                log.warn("áudio", format_args!("Reconexão de {label} · {error:#}"));
+                waiting = true;
+            }
+            Err(error) => return Err(error),
+        }
+        for _ in 0..10 {
+            if stop.load(Relaxed) {
+                return Ok(());
+            }
+            push(source, vec![0; FRAGMENT as usize * 2])?;
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(())
+}
+
+/// Captures the current Pulse sink-input for an application. Returning false
+/// means that the stable application still exists but its transient audio
+/// stream is absent (for example while a browser video is paused).
+fn record_once(
+    target: &Target,
+    label: &str,
+    source: &gst_app::AppSrc,
+    stop: &AtomicBool,
+    ready: &mpsc::SyncSender<Result<(), String>>,
+    started: &mut bool,
+    log: &Diagnostics,
+) -> Result<bool> {
     let mut pulse = Pulse::connect(stop)?;
+    let current = pulse.query(stop, |context, result| {
+        context.introspect().get_sink_input_info_list(move |item| {
+            result.read(item, |input| {
+                let application = input.proplist.get_str(properties::APPLICATION_NAME);
+                let binary = input
+                    .proplist
+                    .get_str(properties::APPLICATION_PROCESS_BINARY);
+                let process = input.proplist.get_str(properties::APPLICATION_PROCESS_ID);
+                let fallback = input.name.as_deref().map(str::to_owned);
+                let (key, _) = application_identity(
+                    application.as_deref(),
+                    binary.as_deref(),
+                    process.as_deref(),
+                    fallback.as_deref(),
+                );
+                (
+                    key,
+                    StreamTarget::from(input),
+                    (!input.corked, !input.mute, input.index),
+                )
+            })
+        })
+    })?;
+    let Some((_, stream_target, _)) = current
+        .into_iter()
+        .filter(|(key, _, _)| key == &target.key)
+        .max_by_key(|(_, _, score)| *score)
+    else {
+        return Ok(false);
+    };
     let removed = Rc::new(Cell::new(false));
     let changed = removed.clone();
-    let index = target.index;
+    let index = stream_target.index;
     pulse
         .context
         .set_subscribe_callback(Some(Box::new(move |facility, operation, id| {
@@ -514,16 +649,7 @@ fn record(
         "O servidor de áudio recusou o monitoramento do aplicativo."
     );
 
-    let current = pulse.query(stop, |context, result| {
-        context
-            .introspect()
-            .get_sink_input_info(index, move |item| result.read(item, Target::from))
-    })?;
-    ensure!(
-        current.first() == Some(target) && !removed.get(),
-        "O fluxo de áudio mudou. Atualize a lista e selecione o aplicativo novamente."
-    );
-    let sink = target.sink;
+    let sink = stream_target.sink;
     let monitor = pulse
         .query(stop, |context, result| {
             context
@@ -585,15 +711,22 @@ fn record(
         stream.get_state() == stream::State::Ready && !removed.get(),
         "O monitor do aplicativo não está disponível. Atualize a lista de fontes."
     );
-    ready.send(Ok(()))?;
+    if !*started {
+        ready.send(Ok(()))?;
+    } else {
+        log.info(
+            "áudio",
+            format_args!("{label} voltou a reproduzir · captura reconectada"),
+        );
+    }
+    *started = true;
 
     let mut last_buffer = Instant::now();
     while !stop.load(Relaxed) {
         pulse.iterate()?;
-        ensure!(
-            !removed.get() && stream.get_state() == stream::State::Ready,
-            "O fluxo de áudio do aplicativo terminou. Selecione a fonte novamente."
-        );
+        if removed.get() || stream.get_state() != stream::State::Ready {
+            return Ok(false);
+        }
         match stream
             .peek()
             .context("Falha ao ler o monitor do aplicativo.")?
@@ -614,7 +747,7 @@ fn record(
             .discard()
             .context("Falha ao liberar o áudio do aplicativo.")?;
     }
-    Ok(())
+    Ok(true)
 }
 
 fn push(source: &gst_app::AppSrc, samples: Vec<u8>) -> Result<()> {

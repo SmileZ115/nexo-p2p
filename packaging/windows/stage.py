@@ -10,7 +10,7 @@ import subprocess
 
 PROJECT = Path(__file__).resolve().parents[2]
 PLUGINS = (
-    "app", "audioconvert", "audioresample", "audiotestsrc", "coreelements", "d3d11",
+    "app", "audioconvert", "audiomixer", "audioresample", "audiotestsrc", "coreelements", "d3d11",
     "dtls", "jpeg", "mediafoundation", "nice", "openh264", "opus", "rtp", "rtpmanager",
     "sctp", "srtp", "videoconvertscale", "videoparsersbad", "videotestsrc", "volume", "vpx",
     "wasapi", "wasapi2", "webrtc",

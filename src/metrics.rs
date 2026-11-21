@@ -375,8 +375,20 @@ fn read_network(
                 let missing = (lost - prior) as f64;
                 let expected = (packets - before) as f64 + if incoming { missing } else { 0.0 };
                 let measured = (missing / expected).min(1.0);
-                link.fraction_lost = Some(measured.max(link.fraction_lost.unwrap_or(0.0)));
+                // WebRTC's first remote-inbound report may contain the whole
+                // RTP sequence gap from before a late viewer joined. Once
+                // cumulative counters exist, the interval delta is the only
+                // useful congestion signal; the raw fraction can also remain
+                // stale for several reports and would punish every viewer.
+                link.fraction_lost = Some(measured);
+            } else {
+                link.fraction_lost = None;
             }
+        } else if link.packets.is_some() && link.lost_packets.is_some() {
+            // Establish a baseline before adapting. Treating the first
+            // cumulative packets-lost value as a current interval caused a
+            // new viewer to collapse a healthy 720p stream down to 236p.
+            link.fraction_lost = None;
         }
     }
     let time = Instant::now();
@@ -461,6 +473,50 @@ fn bundled_stats_follow_ssrc_and_count_loss_for_each_track() {
     assert_eq!(network.video.fraction_lost, Some(0.1));
     assert_eq!(network.audio.fraction_lost, Some(0.0));
     assert_eq!(network.audio.lost_packets, Some(0));
+}
+
+#[cfg(test)]
+#[test]
+fn first_remote_loss_counter_is_only_a_baseline() {
+    gst::init().unwrap();
+    let outbound = |packets: u64| {
+        gst::Structure::builder("outbound")
+            .field("type", WebRTCStatsType::OutboundRtp)
+            .field("kind", "video")
+            .field("ssrc", 81_u32)
+            .field("packets-sent", packets)
+            .field("bytes-sent", packets * 1200)
+            .build()
+    };
+    let remote = |lost: i64, raw: f64| {
+        gst::Structure::builder("remote")
+            .field("type", WebRTCStatsType::RemoteInboundRtp)
+            .field("kind", "video")
+            .field("ssrc", 81_u32)
+            .field("packets-lost", lost)
+            .field("fraction-lost", raw)
+            .build()
+    };
+    let sample = |packets, lost, raw| {
+        gst::Structure::builder("webrtc")
+            .field("outbound", outbound(packets))
+            .field("remote", remote(lost, raw))
+            .build()
+    };
+    let tracks = [(81, Track::Video)];
+    let baseline = read_network(
+        &sample(500, 2_151, 0.39),
+        &tracks,
+        false,
+        Network::default(),
+    );
+    assert_eq!(baseline.video.fraction_lost, None);
+
+    let healthy = read_network(&sample(600, 2_151, 0.39), &tracks, false, baseline);
+    assert_eq!(healthy.video.fraction_lost, Some(0.0));
+
+    let loss = read_network(&sample(690, 2_161, 0.39), &tracks, false, healthy);
+    assert!((loss.video.fraction_lost.unwrap() - 10.0 / 90.0).abs() < 0.000_1);
 }
 
 fn milliseconds(stats: &gst::StructureRef, field: &str) -> Option<f64> {

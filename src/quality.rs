@@ -182,7 +182,10 @@ impl Quality {
         // sustainable 60 fps profile priority over more pixels at 30 fps.
         let (id, width, height, fps, kbps) = match (encoder_fps, budget) {
             (165.., 15_000..) => ("1440p60", 2560, 1440, 60, 15_000),
-            (85.., 7_800..) => ("1080p60", 1920, 1080, 60, 10_000),
+            // The benchmark already measures a full 1080p pipeline. About 20% of
+            // headroom above the target is sufficient; requiring 85 fps made a
+            // measured 73 fps machine fall back to 720p despite ample upload.
+            (72.., 7_800..) => ("1080p60", 1920, 1080, 60, 10_000),
             (42.., 3_700..) => ("720p60", 1280, 720, 60, 5_200),
             (37.., 4_800..) => ("1080p30", 1920, 1080, 30, 6_500),
             (27.., 2_100..) => ("720p30", 1280, 720, 30, 3_200),
@@ -206,6 +209,7 @@ pub struct Adaptive {
     scale_video: bool,
     step: usize,
     pressure_samples: u8,
+    loss_samples: u8,
     stable_samples: u8,
     last_update: Instant,
 }
@@ -254,6 +258,7 @@ impl Adaptive {
             scale_video: matches!(quality, Quality::Auto { .. }),
             step: 0,
             pressure_samples: 0,
+            loss_samples: 0,
             stable_samples: 0,
             last_update: Instant::now(),
         })
@@ -274,7 +279,15 @@ impl Adaptive {
         let limit = self
             .initial_kbps
             .min(video_budget(self.upload_kbps, total_viewers));
-        let losing_packets = viewers > 0 && fraction_lost.is_some_and(|loss| loss >= 0.025);
+        let observed_loss = viewers > 0 && fraction_lost.is_some_and(|loss| loss >= 0.025);
+        self.loss_samples = if observed_loss {
+            self.loss_samples.saturating_add(1)
+        } else {
+            0
+        };
+        // One late or reordered RTCP report must not visibly degrade a movie.
+        // Confirm loss in two consecutive sampling intervals before reacting.
+        let losing_packets = self.loss_samples >= 2;
         let (target, mut reason) = if self.target_kbps > limit {
             (limit, "orçamento de upload por espectador")
         } else if losing_packets || congested {
@@ -289,6 +302,8 @@ impl Adaptive {
                 "fila de envio saturada"
             };
             (self.target_kbps * retained / 100, reason)
+        } else if observed_loss {
+            (self.target_kbps, "confirmando perda de pacotes")
         } else if encoder_slow && !self.scale_video {
             (
                 self.target_kbps * 9 / 10,
@@ -359,7 +374,7 @@ fn automatic_quality_preserves_motion_during_loss_and_recovers() {
     assert_eq!((original.width, original.fps), (1920, 60));
     assert_eq!(quality.initial(48, 1).fps, 60);
     let mut controller = Adaptive::new(quality, original.kbps).unwrap();
-    for _ in 0..2 {
+    for _ in 0..3 {
         controller.last_update -= Duration::from_secs(5);
         controller.adjust(1, 1, Some(0.15), false, false);
     }
@@ -373,6 +388,31 @@ fn automatic_quality_preserves_motion_during_loss_and_recovers() {
     }
     assert_eq!(controller.step, 0);
     assert_eq!(controller.target_kbps, original.kbps);
+}
+
+#[test]
+fn automatic_quality_ignores_one_transient_loss_report() {
+    let quality = Quality::Auto {
+        upload_kbps: Some(100_000),
+    };
+    let original = quality.initial(95, 1);
+    let mut controller = Adaptive::new(quality, original.kbps).unwrap();
+    controller.last_update -= Duration::from_secs(5);
+    assert!(controller.adjust(1, 1, Some(0.30), false, false).is_none());
+    assert_eq!(controller.target_kbps, original.kbps);
+}
+
+#[test]
+fn automatic_quality_uses_1080p60_with_measured_headroom() {
+    let quality = Quality::Auto {
+        upload_kbps: Some(84_660),
+    };
+    let profile = quality.initial(73, 1);
+    assert_eq!(profile.id, "1080p60");
+    assert_eq!(
+        (profile.width, profile.height, profile.fps),
+        (1920, 1080, 60)
+    );
 }
 
 pub fn measure_upload() -> Result<u32> {

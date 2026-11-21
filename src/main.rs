@@ -11,6 +11,7 @@ mod metrics;
 mod preferences;
 mod preview;
 mod quality;
+mod report;
 mod room;
 mod signal;
 mod viewer;

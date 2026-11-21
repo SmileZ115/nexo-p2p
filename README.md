@@ -8,8 +8,8 @@ Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.10.0-linux-x86_64.AppImage
-./Janjinha-0.10.0-linux-x86_64.AppImage
+chmod +x Janjinha-0.11.0-linux-x86_64.AppImage
+./Janjinha-0.11.0-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
@@ -54,9 +54,9 @@ Passe o mouse sobre o vídeo de um amigo para mostrar os controles de visualiza�
 
 - **Sem áudio** envia apenas vídeo e dispensa acesso à saída de áudio.
 - **Sistema inteiro** captura a mixagem da saída padrão, como o fone ou os alto-falantes em uso.
-- **Um aplicativo** captura o som do aplicativo escolhido. Para assistir a um filme em chamada, escolha o player ou o navegador em que o filme toca. Deixe o Discord em um aplicativo separado.
-- **Linux**. Comece a reprodução e clique em **Atualizar aplicativos** se o player não aparecer. Os fluxos do PipeWire-Pulse são agrupados pelo aplicativo, casos genéricos como `WEBRTC VoiceEngine` usam o nome real do processo e o seletor mostra o ícone instalado quando disponível. Se o fluxo acabar e o player abrir outro, clique com o botão direito na prévia e escolha **Trocar áudio**.
-- **Windows 11**. Abra a janela do player e escolha-o na lista. A captura usa o áudio do processo e dos seus subprocessos.
+- **Aplicativos específicos** mostra uma lista com caixas de seleção. Marque o player, o navegador, o jogo ou qualquer combinação que deve ser ouvida; deixe Discord e outros programas desmarcados.
+- **Linux**. Comece a reprodução e clique em **Atualizar aplicativos** se um programa silencioso ainda não aparecer. Os fluxos do PipeWire-Pulse são agrupados pelo aplicativo, casos genéricos como `WEBRTC VoiceEngine` usam o nome real do processo e a lista mostra o ícone instalado quando disponível. Pausar uma mídia não encerra mais a captura: o Janjinha mantém silêncio e reconecta sozinho quando o aplicativo cria um novo fluxo.
+- **Windows 11**. Abra as janelas dos programas e marque-os na lista. Cada seleção captura o áudio do processo e dos seus subprocessos e todas são mixadas antes do Opus.
 
 Se o filme e o Discord estiverem misturados no mesmo fluxo de áudio ou no mesmo processo, use aplicativos separados para isolá-los.
 
@@ -64,7 +64,7 @@ Se o filme e o Discord estiverem misturados no mesmo fluxo de áudio ou no mesmo
 
 Ao abrir, o Janjinha mede em segundo plano a capacidade de codificação em 1080p e o upload. Usa o último resultado salvo enquanto mede de novo. O teste de upload envia até 3 MB de dados sintéticos na rede pela internet. [Teste de velocidade da Cloudflare](https://speed.cloudflare.com/)
 
-O perfil inicial combina o resultado com as dimensões da fonte e o número de capturas. O Janjinha tenta começar a 60 fps quando há margem para o jogo e para a codificação. Durante a transmissão, ele ajusta o bitrate com base no upload disponível, nas filas de envio e na perda de pacotes. Se a pressão persistir, reduz a resolução antes de reduzir o FPS. O perfil volta a subir gradualmente quando a conexão e a codificação se estabilizam.
+O perfil inicial combina o resultado com as dimensões da fonte e o número de capturas. O Janjinha tenta começar a 60 fps quando há margem para o jogo e para a codificação. Durante a transmissão, ele ajusta o bitrate com base no upload disponível, nas filas de envio e na perda de pacotes confirmada em leituras consecutivas. A primeira estatística de um espectador serve apenas como referência, porque ela pode trazer perdas acumuladas de antes da conexão. Como o perfil original é compartilhado, um único caminho ruim não reduz a qualidade dos demais; a redução global acontece quando todos os espectadores desse perfil indicam pressão. Se a pressão persistir, reduz a resolução antes de reduzir o FPS. O perfil volta a subir gradualmente quando a conexão e a codificação se estabilizam.
 
 Em **Configurações → Áudio**, escolha o perfil Opus, o bitrate, mono ou estéreo, correção de perdas (FEC) e economia durante o silêncio (DTX). Em **Vídeo**, escolha VP8, OpenH264 ou Automático. O modo automático tenta H.264 por VA-API no Linux e Media Foundation no Windows quando há um codificador compatível.
 
@@ -78,7 +78,7 @@ Os relays comunitários do Iroh conectam os participantes à sala quando necess�
 
 O Janjinha grava automaticamente os eventos de captura, conexão e mídia durante a sessão. O início do log registra a versão do sistema, a sessão gráfica e o compositor, CPU, RAM, GPUs e drivers detectáveis, além das versões dos componentes de captura e áudio. Cada captura registra o perfil solicitado, os elementos usados e os formatos negociados. A recepção registra o codec, o formato de vídeo decodificado, o formato da saída de áudio e as filas cheias. As métricas de RTP indicam perdas, jitter e pedidos de recuperação por faixa quando o backend fornece os dados. Veja ou copie a pasta de logs em **Configurações → Geral**. Os horários do log usam UTC. Os códigos de convite e o conteúdo transmitido ficam fora do log.
 
-Em **Configurações → Geral**, use **Abrir pasta de logs** para encontrar os registros. **Preparar relatório** salva um arquivo de diagnóstico local e abre um campo para descrever o erro. **Abrir issue no GitHub** preenche a issue com essa descrição, uma tabela do ambiente e os eventos técnicos recentes do relatório. Revise o conteúdo antes de enviar. Como o repositório é privado, o navegador precisa estar conectado a uma conta autorizada.
+Em **Configurações → Geral**, use **Abrir pasta de logs** para encontrar os registros. **Preparar relatório** salva um arquivo de diagnóstico local e abre um campo para descrever o erro. Quando a API de relatos está configurada, **Enviar relatório** cria a issue com a descrição, a tabela do ambiente e os eventos técnicos recentes sem exigir conta do GitHub. A credencial do GitHub fica somente no serviço e nunca no aplicativo. Sem a API, o Janjinha abre um formulário compacto no navegador para evitar o limite de tamanho de URL; esse modo alternativo exige uma conta do GitHub.
 
 
 Abra **Estatísticas** no cartão da grade ou nas opções de uma captura ativa para consultar os dados da transmissão.
@@ -87,7 +87,7 @@ Abra **Estatísticas** no cartão da grade ou nas opções de uma captura ativa 
 | --- | --- |
 | Wayland autoriza a tela e não aparece vídeo | Procure o nó PipeWire em `[portal]` e o primeiro erro em `[gstreamer]`. Confira o backend ScreenCast da sessão gráfica e a tela escolhida. |
 | Imagem travando | Compare o FPS de captura, codificação e recepção. Confira as perdas e o upload disponível. |
-| Áudio ausente | Veja o pico de áudio do transmissor e se o espectador recebe buffers. Em **Um aplicativo**, confirme se o som está tocando no fluxo selecionado. |
+| Áudio ausente | Veja o pico de áudio do transmissor e se o espectador recebe buffers. Em **Aplicativos específicos**, confirme se o programa está marcado e se o som chegou a tocar ao menos uma vez. |
 | Conexão falha | Se a sala não abrir, confira os eventos `[sala]`. Se ela abrir e o vídeo falhar, compare os candidatos e os estados ICE nos dois logs. |
 
 Os arquivos ficam em `${XDG_STATE_HOME:-~/.local/state}/janjinha/` no Linux e em `%LOCALAPPDATA%\Janjinha\Logs\` no Windows. Em **Configurações → Geral**, você pode salvar outro caminho absoluto. `JANJINHA_LOG_DIR` também permite definir um caminho padrão.
@@ -121,16 +121,16 @@ cargo +stable-x86_64-pc-windows-msvc build --release --locked
 
 ### Empacotar
 
-Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os plugins correspondentes. `--pipewire-root` permite incluir o cliente PipeWire do Debian 12 Backports junto com o plugin de captura mais recente.
+Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os plugins correspondentes. `--pipewire-plugin` permite incluir um `libgstpipewire.so` mais recente e manter a biblioteca cliente da sessão Linux, evitando incompatibilidades com a configuração do sistema. `--pipewire-root` continua disponível quando também for necessário empacotar o cliente completo.
 
 ```sh
-python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-root /caminho/do/pipewire
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.10.0-linux-x86_64.AppImage
+python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-plugin /caminho/do/libgstpipewire.so
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.11.0-linux-x86_64.AppImage
 ```
 
 Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O estágio usa `objdump` para incluir as dependências DLL e os plugins usados. Em seguida, gere o instalador com NSIS.
 
 ```sh
 python3 packaging/windows/stage.py target/release/janjinha.exe /caminho/do/gstreamer Janjinha
-python3 packaging/windows/installer.py Janjinha Janjinha-0.10.0-Windows-x64-Setup.exe
+python3 packaging/windows/installer.py Janjinha Janjinha-0.11.0-Windows-x64-Setup.exe
 ```

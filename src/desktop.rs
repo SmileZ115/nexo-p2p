@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use eframe::egui::{self, Align, Layout, RichText, Vec2};
 use futures_util::StreamExt;
 use gst::prelude::DeviceMonitorExt;
@@ -37,6 +37,7 @@ enum Event {
     Performance(Result<Performance>),
     Upload(Result<u32>),
     Report(Result<PathBuf>),
+    ReportSubmitted(Result<crate::report::Submitted>),
 }
 
 struct Desktop {
@@ -50,6 +51,8 @@ struct Desktop {
     report_message: String,
     report_error: Option<String>,
     preparing_report: bool,
+    submitting_report: bool,
+    created_issue: Option<String>,
     preferences: Preferences,
     capture_kind: display::Kind,
     camera_available: bool,
@@ -62,7 +65,7 @@ struct Desktop {
     sound: AudioChoice,
     sources: Vec<audio::App>,
     source_icons: Vec<Option<egui::TextureHandle>>,
-    source: Option<usize>,
+    selected_sources: Vec<bool>,
     loading_sources: bool,
     source_error: Option<String>,
     status: Status,
@@ -104,7 +107,9 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
     let mut viewport = egui::ViewportBuilder::default()
         .with_app_id("io.github.SmileZ115.Janjinha")
         .with_inner_size([1190.0, 750.0])
-        .with_min_inner_size([620.0, 490.0]);
+        .with_min_inner_size([620.0, 490.0])
+        .with_decorations(false)
+        .with_transparent(true);
     if let Ok(icon) =
         eframe::icon_data::from_png_bytes(include_bytes!("../packaging/linux/janjinha.png"))
     {
@@ -150,6 +155,8 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 report_message: String::new(),
                 report_error: None,
                 preparing_report: false,
+                submitting_report: false,
+                created_issue: None,
                 capture_kind: display::Kind::Screen,
                 camera_available: false,
                 upload_kbps: preferences
@@ -165,7 +172,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 preferences,
                 sources: Vec::new(),
                 source_icons: Vec::new(),
-                source: None,
+                selected_sources: Vec::new(),
                 loading_sources: false,
                 source_error: None,
                 status: Status::default(),
@@ -187,6 +194,72 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
 }
 
 impl Desktop {
+    fn title_bar(&self, ctx: &egui::Context) {
+        let p = palette(ctx);
+        egui::TopBottomPanel::top("janjinha-title-bar")
+            .exact_height(36.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.mantle)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
+                    .corner_radius(egui::CornerRadius {
+                        nw: 10,
+                        ne: 10,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(egui::Margin::symmetric(7, 4)),
+            )
+            .show(ctx, |ui| {
+                let bar = ui.max_rect();
+                let drag = egui::Rect::from_min_max(
+                    bar.min,
+                    egui::pos2(bar.right() - 102.0, bar.bottom()),
+                );
+                let response = ui.interact(
+                    drag,
+                    ui.id().with("window-drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+                if response.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if response.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                }
+                ui.painter().text(
+                    bar.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Janjinha",
+                    egui::FontId::proportional(14.0),
+                    p.text,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon(ui, Icon::Close, "Fechar", false).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if icon(
+                        ui,
+                        Icon::Restore,
+                        if maximized {
+                            "Restaurar janela"
+                        } else {
+                            "Maximizar janela"
+                        },
+                        false,
+                    )
+                    .clicked()
+                    {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    if icon(ui, Icon::Minimize, "Minimizar janela", false).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                });
+            });
+    }
+
     fn submit(&self, ctx: &egui::Context, task: impl Future<Output = Event> + Send + 'static) {
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -243,13 +316,25 @@ impl Desktop {
     fn refresh_sources(&mut self, ctx: &egui::Context) {
         self.loading_sources = true;
         self.source_error = None;
-        self.source = None;
-        self.submit(ctx, async {
+        let log = self.host.log.clone();
+        self.submit(ctx, async move {
             Event::Sources(
-                tokio::task::spawn_blocking(audio::applications)
-                    .await
-                    .map_err(Into::into)
-                    .and_then(|result| result),
+                tokio::task::spawn_blocking(move || {
+                    let started = Instant::now();
+                    let result = audio::applications();
+                    log.info(
+                        "áudio",
+                        format_args!(
+                            "Fontes consultadas em {} ms · aplicativos={}",
+                            started.elapsed().as_millis(),
+                            result.as_ref().map_or(0, Vec::len),
+                        ),
+                    );
+                    result
+                })
+                .await
+                .map_err(Into::into)
+                .and_then(|result| result),
             )
         });
     }
@@ -281,6 +366,18 @@ impl Desktop {
                     self.loading_sources = false;
                     match result {
                         Ok(sources) => {
+                            let selected: Vec<_> = self
+                                .sources
+                                .iter()
+                                .zip(&self.selected_sources)
+                                .filter_map(|(source, selected)| {
+                                    selected.then_some(source.key.as_str())
+                                })
+                                .collect();
+                            self.selected_sources = sources
+                                .iter()
+                                .map(|source| selected.contains(&source.key.as_str()))
+                                .collect();
                             self.source_icons = sources
                                 .iter()
                                 .map(|source| load_source_icon(ctx, source))
@@ -290,6 +387,7 @@ impl Desktop {
                         Err(error) => {
                             self.sources.clear();
                             self.source_icons.clear();
+                            self.selected_sources.clear();
                             self.source_error = Some(format!("{error:#}"));
                             self.host.log.warn(
                                 "áudio",
@@ -340,6 +438,7 @@ impl Desktop {
                             self.report = Some(path);
                             self.report_message.clear();
                             self.report_error = None;
+                            self.created_issue = None;
                         }
                         Err(error) => {
                             let message = format!("Falha ao preparar o relatório · {error:#}");
@@ -347,6 +446,31 @@ impl Desktop {
                             if let Some(settings) = &mut self.settings {
                                 settings.error = Some(message);
                             }
+                        }
+                    }
+                }
+                Event::ReportSubmitted(result) => {
+                    self.submitting_report = false;
+                    match result {
+                        Ok(submitted) => {
+                            self.report_error = None;
+                            self.created_issue = Some(submitted.issue_url.clone());
+                            self.host.log.info(
+                                "relatório",
+                                format_args!(
+                                    "Issue criada pela API{}",
+                                    submitted
+                                        .issue_number
+                                        .map_or_else(String::new, |number| format!(
+                                            " · número={number}"
+                                        )),
+                                ),
+                            );
+                        }
+                        Err(error) => {
+                            let message = format!("Falha ao enviar o relatório · {error:#}");
+                            self.host.log.warn("relatório", &message);
+                            self.report_error = Some(message);
                         }
                     }
                 }
@@ -495,11 +619,15 @@ impl Desktop {
             self.audio_source(ui);
         }
         let audio = match self.sound {
-            AudioChoice::Application if use_audio => self
-                .source
-                .and_then(|index| self.sources.get(index))
-                .cloned()
-                .map(audio::Source::Application),
+            AudioChoice::Application if use_audio => {
+                let selected = self
+                    .sources
+                    .iter()
+                    .zip(&self.selected_sources)
+                    .filter_map(|(source, selected)| selected.then_some(source.clone()))
+                    .collect::<Vec<_>>();
+                (!selected.is_empty()).then_some(audio::Source::Applications(selected))
+            }
             _ => Some(audio::Source::System),
         };
         ui.add_space(8.0);
@@ -603,7 +731,11 @@ impl Desktop {
             }
             ui.radio_value(&mut self.sound, AudioChoice::System, "Sistema inteiro");
             if ui
-                .radio_value(&mut self.sound, AudioChoice::Application, "Um aplicativo")
+                .radio_value(
+                    &mut self.sound,
+                    AudioChoice::Application,
+                    "Aplicativos específicos",
+                )
                 .changed()
                 && !self.loading_sources
             {
@@ -611,43 +743,36 @@ impl Desktop {
             }
         });
         if self.sound == AudioChoice::Application {
+            egui::Frame::new()
+                .fill(palette(ui.ctx()).mantle)
+                .stroke(egui::Stroke::new(1.0_f32, palette(ui.ctx()).border))
+                .corner_radius(7.0)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .max_height(170.0)
+                        .show(ui, |ui| {
+                            if self.sources.is_empty() && !self.loading_sources {
+                                ui.weak("Nenhum aplicativo com áudio foi detectado.");
+                            }
+                            for (index, source) in self.sources.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if let Some(texture) =
+                                        self.source_icons.get(index).and_then(Option::as_ref)
+                                    {
+                                        ui.image((texture.id(), Vec2::splat(20.0)));
+                                    } else {
+                                        ui.allocate_space(Vec2::splat(20.0));
+                                    }
+                                    if let Some(selected) = self.selected_sources.get_mut(index) {
+                                        ui.checkbox(selected, &source.label);
+                                    }
+                                });
+                            }
+                        });
+                });
             ui.horizontal_wrapped(|ui| {
-                let label = self
-                    .source
-                    .and_then(|index| self.sources.get(index))
-                    .map_or("Selecione o aplicativo", |source| &source.label);
-                if let Some(texture) = self
-                    .source
-                    .and_then(|index| self.source_icons.get(index))
-                    .and_then(Option::as_ref)
-                {
-                    ui.image((texture.id(), Vec2::splat(22.0)));
-                } else {
-                    ui.allocate_space(Vec2::splat(22.0));
-                }
-                egui::ComboBox::from_id_salt("audio-source")
-                    .width(260.0)
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        for (index, source) in self.sources.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                if let Some(texture) =
-                                    self.source_icons.get(index).and_then(Option::as_ref)
-                                {
-                                    ui.image((texture.id(), Vec2::splat(20.0)));
-                                } else {
-                                    ui.allocate_space(Vec2::splat(20.0));
-                                }
-                                if ui
-                                    .selectable_label(self.source == Some(index), &source.label)
-                                    .clicked()
-                                {
-                                    self.source = Some(index);
-                                    ui.memory_mut(|memory| memory.close_popup());
-                                }
-                            });
-                        }
-                    });
                 if ui
                     .add_enabled(
                         !self.loading_sources,
@@ -664,7 +789,7 @@ impl Desktop {
             if let Some(error) = &self.source_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             } else if cfg!(target_os = "linux") {
-                ui.weak("Inicie o som no aplicativo e atualize a lista se ele não aparecer.");
+                ui.weak("Marque todos os aplicativos que devem entrar na transmissão. Uma seleção permanece ativa durante pausas e trocas de mídia.");
             } else {
                 ui.weak("Abra a janela do aplicativo que você quer compartilhar.");
             }
@@ -754,6 +879,13 @@ impl Desktop {
             .frame(
                 egui::Frame::new()
                     .fill(palette(ctx).mantle)
+                    .stroke(egui::Stroke::new(1.0_f32, palette(ctx).border))
+                    .corner_radius(egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 10,
+                        se: 10,
+                    })
                     .inner_margin(egui::Margin::symmetric(12, 5)),
             )
             .show(ctx, |ui| {
@@ -885,7 +1017,7 @@ impl Desktop {
                         ui.memory_mut(|memory| memory.close_popup());
                     }
                     ui.add_enabled_ui(!self.host_busy, |ui| {
-                        if icon(ui, Icon::Close, "Encerrar transmissão", false).clicked() {
+                        if icon(ui, Icon::StopBroadcast, "Encerrar transmissão", false).clicked() {
                             self.watch
                                 .queue_local_action(watch::LocalAction::Stop(status.id));
                             ui.memory_mut(|memory| memory.close_popup());
@@ -1058,7 +1190,11 @@ impl Desktop {
                         .desired_rows(5)
                         .desired_width(f32::INFINITY),
                 );
-                ui.weak("O repositório é privado. O navegador precisa estar conectado a uma conta com acesso ao projeto.");
+                if crate::report::configured() {
+                    ui.weak("O envio direto não exige uma conta do GitHub. Nenhuma credencial do GitHub fica no aplicativo.");
+                } else {
+                    ui.weak("O envio direto não foi configurado nesta versão. O formulário compacto do GitHub exige uma conta.");
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Abrir relatório").clicked() {
                         if let Err(error) = open_path(&path) {
@@ -1070,43 +1206,79 @@ impl Desktop {
                         ctx.copy_text(path.to_string_lossy().into_owned());
                     }
                     let described = !self.report_message.trim().is_empty();
-                    if ui
-                        .add_enabled(described, primary_button(ui, "Abrir issue no GitHub"))
+                    let direct = crate::report::configured();
+                    let enabled = described && !self.submitting_report;
+                    let label = if self.submitting_report {
+                        "Enviando…"
+                    } else if direct {
+                        "Enviar relatório"
+                    } else {
+                        "Abrir formulário no GitHub"
+                    };
+                    if ui.add_enabled(enabled, primary_button(ui, label))
                         .on_disabled_hover_text("Escreva uma mensagem sobre o erro primeiro.")
-                        .clicked()
-                    {
-                        match report_issue_url(&self.report_message, &path)
-                            .and_then(|url| open_url(&url))
-                        {
-                            Ok(()) => {
-                                self.report_error = None;
-                                self.host.log.info(
-                                    "relatório",
-                                    format_args!(
-                                        "Formulário de issue aberto · arquivo={} · descrição={} caracteres",
-                                        path.file_name().unwrap_or_default().to_string_lossy(),
-                                        self.report_message.chars().count(),
-                                    ),
-                                );
-                            }
-                            Err(error) => {
-                                let message = format!("Falha ao abrir o GitHub · {error}");
-                                self.host.log.warn("relatório", &message);
-                                self.report_error = Some(message);
+                        .clicked() {
+                        if direct {
+                            let message = self.report_message.clone();
+                            let path = path.clone();
+                            self.submitting_report = true;
+                            self.report_error = None;
+                            self.created_issue = None;
+                            self.submit(ctx, async move {
+                                Event::ReportSubmitted(
+                                    tokio::task::spawn_blocking(move || submit_report(&message, &path))
+                                        .await
+                                        .map_err(Into::into)
+                                        .and_then(|result| result),
+                                )
+                            });
+                        } else {
+                            match report_issue_url(&self.report_message, &path)
+                                .and_then(|url| open_url(&url)) {
+                                Ok(()) => {
+                                    self.report_error = None;
+                                    self.host.log.info(
+                                        "relatório",
+                                        format_args!(
+                                            "Formulário compacto aberto · arquivo={} · descrição={} caracteres",
+                                            path.file_name().unwrap_or_default().to_string_lossy(),
+                                            self.report_message.chars().count(),
+                                        ),
+                                    );
+                                }
+                                Err(error) => {
+                                    let message = format!("Falha ao abrir o GitHub · {error}");
+                                    self.host.log.warn("relatório", &message);
+                                    self.report_error = Some(message);
+                                }
                             }
                         }
+                    }
+                    if let Some(issue) = &self.created_issue
+                        && ui.button("Abrir issue criada").clicked()
+                        && let Err(error) = open_url(issue)
+                    {
+                        self.report_error = Some(format!("Falha ao abrir a issue · {error}"));
                     }
                 });
                 if let Some(error) = &self.report_error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
+                } else if self.created_issue.is_some() {
+                    ui.colored_label(palette(ctx).accent, "Relatório enviado e issue criada. Obrigado!");
                 } else if !self.report_message.is_empty() {
-                    ui.weak("O GitHub abrirá com a descrição, a tabela do ambiente e os eventos recentes já preenchidos.");
+                    ui.weak(if crate::report::configured() {
+                        "A descrição, a tabela do ambiente e os eventos recentes serão enviados para a API de relatos."
+                    } else {
+                        "O GitHub abrirá com uma versão compacta da descrição e da tabela técnica."
+                    });
                 }
             });
         if !open {
             self.report = None;
             self.report_message.clear();
             self.report_error = None;
+            self.created_issue = None;
+            self.submitting_report = false;
         }
     }
 }
@@ -1114,6 +1286,9 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.events(ctx);
+        if !self.watch.fullscreen() {
+            self.title_bar(ctx);
+        }
         if self.preferences.nick.is_empty() {
             self.identity(ctx);
             return;
@@ -1226,23 +1401,43 @@ fn open_url(url: &str) -> std::io::Result<()> {
 fn report_issue_url(message: &str, report: &Path) -> std::io::Result<String> {
     let report_content = fs::read_to_string(report)?;
     let filename = report.file_name().unwrap_or_default().to_string_lossy();
-    let title = percent_encode(&format!(
-        "Relatório do Janjinha {}",
-        env!("CARGO_PKG_VERSION")
-    ));
-    for log_limit in [6_000, 3_500, 1_500, 0] {
-        let body = report_issue_body(message, &filename, &report_content, log_limit);
+    let title = percent_encode(&report_title());
+    // GitHub and intermediary proxies commonly reject request targets around
+    // 8 KiB. Keep this fallback below that boundary. The direct API transports
+    // the complete report in a POST body and is not subject to this limit.
+    for (message_limit, log_limit) in [(1_600, 1_200), (1_000, 400), (600, 0), (300, 0)] {
+        let message = truncate_text(message.trim(), message_limit);
+        let body = report_issue_body(&message, &filename, &report_content, log_limit);
         let url = format!(
             "https://github.com/SmileZ115/nexo-p2p/issues/new?title={title}&body={}",
             percent_encode(&body),
         );
-        if url.len() <= 24_000 {
+        if url.len() <= 7_000 {
             return Ok(url);
         }
     }
     Err(std::io::Error::other(
         "O relatório é grande demais para abrir no navegador.",
     ))
+}
+
+fn report_title() -> String {
+    format!("Relatório do Janjinha {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn submit_report(message: &str, report_path: &Path) -> Result<crate::report::Submitted> {
+    let report = fs::read_to_string(report_path).context("Falha ao ler o relatório local")?;
+    let filename = report_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let body = report_issue_body(message, &filename, &report, 48_000);
+    if body.len() > 60 * 1024 {
+        return Err(anyhow!(
+            "O relatório ultrapassou o limite seguro de 60 KiB."
+        ));
+    }
+    crate::report::submit(&report_title(), &body)
 }
 
 fn report_issue_body(message: &str, filename: &str, report: &str, log_limit: usize) -> String {
@@ -1482,7 +1677,7 @@ fn primary_button<'a>(ui: &egui::Ui, label: &'a str) -> egui::Button<'a> {
 
 #[cfg(test)]
 mod report_tests {
-    use super::{percent_encode, report_issue_body};
+    use super::{percent_encode, report_issue_body, report_issue_url};
 
     #[test]
     fn technical_report_becomes_a_markdown_table_and_recent_log() {
@@ -1500,5 +1695,25 @@ mod report_tests {
         assert!(body.contains("<summary>Eventos recentes do relatório</summary>"));
         assert!(body.contains("AVISO [webrtc] estado=failed"));
         assert!(percent_encode(&body).contains("%7C%20Sistema%20%7C"));
+    }
+
+    #[test]
+    fn browser_fallback_stays_below_common_request_target_limit() {
+        let report = "Relatório do Janjinha 0.11.0\n\
+2026-11-20T14:17:06.573Z INFO [sistema] SO=linux · arquitetura=x86_64 · threads=12\n\
+2026-11-20T14:17:06.573Z INFO [sessão] Tipo=Wayland · desktop=KDE · compositor=kwin_wayland\n\
+2026-11-20T14:17:06.573Z INFO [hardware] CPU=Ryzen 5 5600 · GPU=RX 6600 · RAM=16 GiB\n\
+2026-11-20T14:17:06.573Z INFO [plugins] Captura · pipewiresrc=1.6.9 · ximagesrc=1.22.0\n";
+        let path =
+            std::env::temp_dir().join(format!("janjinha-report-{}.txt", uuid::Uuid::new_v4()));
+        std::fs::write(&path, report).unwrap();
+        let url = report_issue_url(&"descrição longa ".repeat(140), &path).unwrap();
+        let _ = std::fs::remove_file(path);
+        assert!(
+            url.len() <= 7_000,
+            "URL do fallback tem {} bytes",
+            url.len()
+        );
+        assert!(url.contains("issues/new?title="));
     }
 }

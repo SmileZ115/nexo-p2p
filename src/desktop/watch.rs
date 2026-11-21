@@ -1101,7 +1101,7 @@ impl Stream {
                 if icon(ui, Icon::Leave, leave, false).clicked() {
                     action = Some(Action::Leave(self.id));
                 }
-                if own && icon(ui, Icon::Close, "Encerrar transmissão", false).clicked() {
+                if own && icon(ui, Icon::StopBroadcast, "Encerrar transmissão", false).clicked() {
                     action = Some(Action::Local(LocalAction::Stop(self.id)));
                 }
             });

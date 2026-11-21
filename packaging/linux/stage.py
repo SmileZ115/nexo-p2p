@@ -15,7 +15,7 @@ APP_ID = "io.github.SmileZ115.Janjinha"
 MULTIARCH = "x86_64-linux-gnu"
 NSS_MODULES = ("libsoftokn3.so", "libfreeblpriv3.so", "libfreebl3.so", "libnssdbm3.so", "libnssckbi.so")
 PLUGINS = (
-    "app", "audioconvert", "audioresample", "audiotestsrc", "coreelements", "dtls",
+    "app", "audioconvert", "audiomixer", "audioresample", "audiotestsrc", "coreelements", "dtls",
     "jpeg", "nice", "openh264", "opus", "pipewire", "pulseaudio", "rtp", "rtpmanager", "sctp", "srtp",
     "va", "video4linux2", "videoconvertscale", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx", "webrtc", "ximagesrc",
 )
@@ -44,12 +44,22 @@ def main():
     parser.add_argument("sysroot", type=Path)
     parser.add_argument("appdir", type=Path)
     parser.add_argument("--pipewire-root", type=Path, help="separate sysroot with a newer PipeWire client")
+    parser.add_argument(
+        "--pipewire-plugin",
+        type=Path,
+        help="newer libgstpipewire.so while keeping the host PipeWire client library",
+    )
     args = parser.parse_args()
     root = args.sysroot.resolve()
     app = args.appdir.resolve()
     lib = root / "usr/lib" / MULTIARCH
     lookup = [lib, root / "lib" / MULTIARCH, root / "usr/lib"]
     pipewire = args.pipewire_root.resolve() if args.pipewire_root else None
+    pipewire_plugin = args.pipewire_plugin.resolve() if args.pipewire_plugin else None
+    if pipewire and pipewire_plugin:
+        parser.error("use either --pipewire-root or --pipewire-plugin, not both")
+    if pipewire_plugin and not pipewire_plugin.is_file():
+        parser.error(f"PipeWire plugin not found: {pipewire_plugin}")
     pipewire_lib = pipewire / "usr/lib" / MULTIARCH if pipewire else lib
     host_libraries = set(HOST_LIBRARIES)
     if pipewire:
@@ -99,8 +109,12 @@ def main():
     shutil.copy2(scanner, app / "usr/libexec/gst-plugin-scanner")
     for plugin in PLUGINS:
         name = f"libgst{plugin}.so"
-        source = pipewire_lib if plugin == "pipewire" else lib
-        shutil.copy2(source / "gstreamer-1.0" / name, app / "usr/lib/gstreamer-1.0" / name)
+        if plugin == "pipewire" and pipewire_plugin:
+            source = pipewire_plugin
+        else:
+            plugin_lib = pipewire_lib if plugin == "pipewire" else lib
+            source = plugin_lib / "gstreamer-1.0" / name
+        shutil.copy2(source, app / "usr/lib/gstreamer-1.0" / name)
 
     pending = [app / "usr/bin/janjinha", app / "usr/libexec/gst-plugin-scanner",
                *(app / "usr/lib/gstreamer-1.0").glob("*.so")]
@@ -143,6 +157,12 @@ def main():
                     check = extra.with_suffix(".chk")
                     if check.is_file():
                         shutil.copy2(check, app / "usr/lib" / check.name)
+    # The build workspace can use umask 077. AppImage contents must still be
+    # readable by the user who downloads the package, and every directory must
+    # be traversable. Preserve executable bits from binaries and scripts.
+    for path in (app, *app.rglob("*")):
+        mode = path.stat().st_mode
+        path.chmod(mode | 0o044 | (0o011 if path.is_dir() or mode & 0o111 else 0))
     print(f"{len(seen - host_libraries)} shared libraries and {len(PLUGINS)} GStreamer plugins staged")
 
 
