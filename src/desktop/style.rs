@@ -154,6 +154,8 @@ pub enum Icon {
     ExitFullscreen,
     Minimize,
     Restore,
+    WindowMaximize,
+    WindowRestore,
     Play,
     Send,
     Audio,
@@ -290,8 +292,19 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
         }
         Icon::Send => {
-            path(&[(2.0, 8.0), (14.0, 8.0)]);
-            path(&[(9.0, 3.0), (14.0, 8.0), (9.0, 13.0)]);
+            path(&[
+                (14.7, 1.6),
+                (9.7, 14.4),
+                (6.9, 8.8),
+                (1.3, 6.2),
+                (14.7, 1.6),
+            ]);
+            path(&[(6.9, 8.8), (14.7, 1.6)]);
+        }
+        Icon::WindowMaximize => outline(3.0, 3.0, 10.0, 10.0, 1.5),
+        Icon::WindowRestore => {
+            path(&[(6.0, 2.0), (13.0, 2.0), (14.0, 3.0), (14.0, 10.0)]);
+            outline(2.0, 5.0, 9.0, 9.0, 1.5);
         }
         Icon::Grid => {
             for (x, y) in [(1.0, 1.0), (8.8, 1.0), (1.0, 8.8), (8.8, 8.8)] {

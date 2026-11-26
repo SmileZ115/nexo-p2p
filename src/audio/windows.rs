@@ -1,4 +1,15 @@
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::Path, ptr::null_mut};
+use std::{
+    ffi::OsString,
+    os::windows::ffi::OsStringExt,
+    path::Path,
+    ptr::null_mut,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use gst::prelude::*;
@@ -13,7 +24,9 @@ use windows_sys::Win32::{
 };
 
 use super::{App, Source};
-use crate::capture::require;
+use crate::{capture::require, diagnostics::Diagnostics};
+
+const MIX_CAPS: &str = "audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2";
 
 #[derive(Clone)]
 pub(super) struct Target {
@@ -67,23 +80,130 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
             require("audioconvert")?;
             require("audioresample")?;
             require("audiomixer")?;
+            require("appsrc")?;
+            require("appsink")?;
             let mut branches = String::new();
-            for (index, app) in apps.iter().enumerate() {
-                let Target { pid, created } = app.target;
-                ensure!(
-                    process_info(pid).is_some_and(|(current, _)| current == created),
-                    "O aplicativo {} saiu ou reiniciou. Atualize a lista de fontes.",
-                    app.label
-                );
+            for index in 0..apps.len() {
                 branches.push_str(&format!(
-                    "wasapi2src name=capture_audio_{index} low-latency=true loopback-mode=include-process-tree loopback-target-pid={pid} ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 ! queue max-size-buffers=4 leaky=downstream ! capture_audio. "
+                    "appsrc name=capture_audio_{index} is-live=true format=time do-timestamp=true max-buffers=4 leaky-type=downstream caps={MIX_CAPS} ! queue max-size-buffers=4 leaky=downstream ! capture_audio. "
                 ));
             }
             Ok(format!(
-                "audiotestsrc name=capture_audio_clock is-live=true wave=silence samplesperbuffer=960 ! audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels=2 ! queue max-size-buffers=4 leaky=downstream ! capture_audio. {branches} audiomixer name=capture_audio ignore-inactive-pads=true latency=10000000"
+                "audiotestsrc name=capture_audio_clock is-live=true wave=silence samplesperbuffer=960 ! {MIX_CAPS} ! queue max-size-buffers=4 leaky=downstream ! capture_audio. {branches} audiomixer name=capture_audio ignore-inactive-pads=true latency=10000000"
             ))
         }
     }
+}
+
+#[derive(Default)]
+pub struct AppCapture {
+    stop: Arc<AtomicBool>,
+}
+
+impl AppCapture {
+    pub fn start(
+        source: &Source,
+        pipeline: &gst::Pipeline,
+        log: Diagnostics,
+    ) -> Result<Option<Self>> {
+        let Source::Applications(apps) = source else {
+            return Ok(None);
+        };
+        let capture = Self::default();
+        for (index, app) in apps.iter().cloned().enumerate() {
+            let output = pipeline
+                .by_name(&format!("capture_audio_{index}"))
+                .and_downcast::<gst_app::AppSrc>()
+                .context("Entrada de áudio indisponível.")?;
+            let stop = capture.stop.clone();
+            let log = log.clone();
+            thread::Builder::new().name(format!("janjinha-wasapi-{index}")).spawn(move || {
+                let Target { pid, created } = app.target;
+                let label = crate::diagnostics::label(&app.label);
+                while !stop.load(Ordering::Relaxed) {
+                    if !process_info(pid).is_some_and(|(current, _)| current == created) {
+                        log.warn("áudio", format_args!("{label} · PID {pid} encerrou. Selecione a nova instância em Trocar áudio."));
+                        break;
+                    }
+                    match capture_process(pid, &output, &stop, &log, &label) {
+                        Ok(()) => break,
+                        Err(error) if !stop.load(Ordering::Relaxed) => {
+                            log.warn("áudio", format_args!("{label} · PID {pid} · {error:#} · tentando novamente em 5 s"));
+                        }
+                        Err(_) => break,
+                    }
+                    for _ in 0..50 {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            })?;
+        }
+        Ok(Some(capture))
+    }
+}
+
+impl Drop for AppCapture {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        // A WASAPI activation can block inside Windows. Let its worker own
+        // teardown so closing a transmission cannot block the session lock.
+    }
+}
+
+fn capture_process(
+    pid: u32,
+    output: &gst_app::AppSrc,
+    stop: &AtomicBool,
+    log: &Diagnostics,
+    label: &str,
+) -> Result<()> {
+    let pipeline = gst::parse::launch(&format!(
+        "wasapi2src low-latency=true loopback-mode=include-process-tree loopback-target-pid={pid} ! audioconvert ! audioresample ! {MIX_CAPS} ! appsink name=pcm sync=false max-buffers=4 drop=true"
+    ))?.downcast::<gst::Pipeline>().map_err(|_| anyhow::anyhow!("Pipeline WASAPI indisponível."))?;
+    let sink = pipeline
+        .by_name("pcm")
+        .and_downcast::<gst_app::AppSink>()
+        .context("Saída WASAPI indisponível.")?;
+    let bus = pipeline
+        .bus()
+        .context("Canal de eventos WASAPI indisponível.")?;
+    let result = (|| {
+        let state = pipeline.set_state(gst::State::Playing);
+        let mut first = true;
+        while !stop.load(Ordering::Relaxed) {
+            while let Some(message) = bus.pop() {
+                match message.view() {
+                    gst::MessageView::Error(error) => {
+                        anyhow::bail!("{} · {}", error.error(), error.debug().unwrap_or_default())
+                    }
+                    gst::MessageView::Eos(..) => anyhow::bail!("Fluxo WASAPI encerrado."),
+                    _ => {}
+                }
+            }
+            state.context("Falha ao iniciar WASAPI.")?;
+            if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
+                let mut buffer = sample.buffer_owned().context("Amostra WASAPI vazia.")?;
+                buffer.make_mut().set_pts(gst::ClockTime::NONE);
+                buffer.make_mut().set_dts(gst::ClockTime::NONE);
+                if output.push_buffer(buffer).is_err() {
+                    break;
+                }
+                if first {
+                    log.info(
+                        "áudio",
+                        format_args!("{label} · PID {pid} · primeiras amostras WASAPI"),
+                    );
+                    first = false;
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = pipeline.set_state(gst::State::Null);
+    result
 }
 
 fn require_process_loopback() -> Result<()> {

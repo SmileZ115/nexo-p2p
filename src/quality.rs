@@ -178,16 +178,15 @@ impl Quality {
         };
         let budget = video_budget(upload, parallel);
         let encoder_fps = encoder_fps / parallel.max(1) as u32;
-        // Leave headroom for the game and for frame conversion. Give a
-        // sustainable 60 fps profile priority over more pixels at 30 fps.
+        // Keep full HD when the encoder can sustain 30 fps with headroom.
         let (id, width, height, fps, kbps) = match (encoder_fps, budget) {
             (165.., 15_000..) => ("1440p60", 2560, 1440, 60, 15_000),
             // The benchmark already measures a full 1080p pipeline. About 20% of
             // headroom above the target is sufficient; requiring 85 fps made a
             // measured 73 fps machine fall back to 720p despite ample upload.
             (72.., 7_800..) => ("1080p60", 1920, 1080, 60, 10_000),
+            (37.., 3_800..) => ("1080p30", 1920, 1080, 30, 6_500),
             (42.., 3_700..) => ("720p60", 1280, 720, 60, 5_200),
-            (37.., 4_800..) => ("1080p30", 1920, 1080, 30, 6_500),
             (27.., 2_100..) => ("720p30", 1280, 720, 30, 3_200),
             (18.., 1_000..) => ("480p30", 854, 480, 30, 1_600),
             _ => ("360p24", 640, 360, 24, 900),
@@ -220,12 +219,12 @@ pub struct Adaptation {
     pub reason: &'static str,
 }
 
-// Reduce detail while keeping motion smooth first. The lowest two
-// profiles also reduce FPS to give a saturated encoder or link headroom.
-const PROFILE_STEPS: [(u32, u32, u32); 5] = [
+// Reduce frame rate before reducing resolution.
+const PROFILE_STEPS: [(u32, u32, u32); 6] = [
     (100, 60, 62),
-    (75, 60, 43),
-    (56, 60, 28),
+    (100, 30, 50),
+    (75, 30, 43),
+    (56, 30, 28),
     (44, 30, 17),
     (33, 24, 0),
 ];
@@ -366,21 +365,23 @@ fn video_budget(upload: Option<u32>, viewers: usize) -> u32 {
 
 #[cfg(test)]
 #[test]
-fn automatic_quality_preserves_motion_during_loss_and_recovers() {
+fn automatic_quality_preserves_resolution_first_during_loss_and_recovers() {
     let quality = Quality::Auto {
         upload_kbps: Some(100_000),
     };
     let original = quality.initial(95, 1);
     assert_eq!((original.width, original.fps), (1920, 60));
-    assert_eq!(quality.initial(48, 1).fps, 60);
+    assert_eq!(
+        (quality.initial(48, 1).width, quality.initial(48, 1).fps),
+        (1920, 30)
+    );
     let mut controller = Adaptive::new(quality, original.kbps).unwrap();
     for _ in 0..3 {
         controller.last_update -= Duration::from_secs(5);
         controller.adjust(1, 1, Some(0.15), false, false);
     }
     let reduced = smaller_profile(original, controller.step);
-    assert!(reduced.width < original.width);
-    assert_eq!(reduced.fps, original.fps);
+    assert_eq!((reduced.width, reduced.fps), (original.width, 30));
     assert!(controller.target_kbps < original.kbps);
     for _ in 0..12 {
         controller.last_update -= Duration::from_secs(5);

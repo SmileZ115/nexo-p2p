@@ -79,6 +79,9 @@ impl Capture {
         match capture.display.target {
             Target::Test => {}
             Target::Camera { key } => {
+                for component in ["videorate", "videoconvertscale", "appsrc", "appsink"] {
+                    require(component)?;
+                }
                 capture.camera_device = Some(
                     tokio::task::spawn_blocking(move || {
                         camera::devices()

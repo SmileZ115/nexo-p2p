@@ -1,4 +1,7 @@
-use std::sync::mpsc;
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Align, Color32, Key, Layout, Rect, RichText, Vec2};
@@ -63,6 +66,7 @@ pub struct WatchGrid {
     rx: mpsc::Receiver<Connection>,
     focused: Option<Uuid>,
     fullscreen: bool,
+    focus_before_fullscreen: Option<Uuid>,
     pip: Option<Uuid>,
     events: Vec<WatchEvent>,
     local_actions: Vec<LocalAction>,
@@ -132,6 +136,7 @@ impl WatchGrid {
             rx,
             focused: None,
             fullscreen: false,
+            focus_before_fullscreen: None,
             pip: None,
             events: Vec::new(),
             local_actions: Vec::new(),
@@ -308,6 +313,7 @@ impl WatchGrid {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
+        let mut exit_fullscreen = false;
         for stream in &mut self.streams {
             if let State::Watching { viewer, .. } = &mut stream.connection {
                 if let Err(error) = viewer.poll() {
@@ -325,14 +331,13 @@ impl WatchGrid {
                         self.pip = None;
                     }
                     if self.focused == Some(stream.id) && self.fullscreen {
-                        self.fullscreen = false;
-                        ctx.send_viewport_cmd_to(
-                            egui::ViewportId::ROOT,
-                            egui::ViewportCommand::Fullscreen(false),
-                        );
+                        exit_fullscreen = true;
                     }
                 }
             }
+        }
+        if exit_fullscreen {
+            self.set_fullscreen(ctx, false);
         }
     }
 
@@ -589,20 +594,28 @@ impl WatchGrid {
                 }
             }
             Action::Maximize(id) => {
+                if self.fullscreen {
+                    self.set_fullscreen(ctx, false);
+                }
                 self.focused = Some(id);
                 if self.pip == Some(id) {
                     self.pip = None;
                 }
             }
             Action::Grid => {
-                self.focused = None;
                 if self.fullscreen {
                     self.set_fullscreen(ctx, false);
                 }
+                self.focused = None;
             }
             Action::Fullscreen(id) => {
                 let active = !self.fullscreen || self.focused != Some(id);
-                self.focused = Some(id);
+                if active {
+                    if !self.fullscreen {
+                        self.focus_before_fullscreen = self.focused;
+                    }
+                    self.focused = Some(id);
+                }
                 if self.pip == Some(id) {
                     self.pip = None;
                 }
@@ -681,6 +694,13 @@ impl WatchGrid {
     }
 
     fn set_fullscreen(&mut self, ctx: &egui::Context, active: bool) {
+        if self.fullscreen && !active {
+            self.focused = self.focus_before_fullscreen.take().filter(|id| {
+                self.streams
+                    .iter()
+                    .any(|stream| stream.id == *id && !stream.is_collapsed())
+            });
+        }
         self.fullscreen = active;
         ctx.send_viewport_cmd_to(
             egui::ViewportId::ROOT,
@@ -958,8 +978,24 @@ impl Stream {
                 ui.menu_button("Estatísticas", |ui| self.stats(ui));
             }
         });
-        if action.is_none() && !video.context_menu_opened() && ui.rect_contains_pointer(video.rect)
-        {
+        let hover_id = video.id.with("toolbar-activity");
+        let pointer = ui
+            .input(|input| input.pointer.hover_pos())
+            .filter(|pos| video.rect.contains(*pos) || self.volume_open);
+        let now = Instant::now();
+        let tools_visible = ui.data_mut(|data| {
+            let Some(pos) = pointer else {
+                data.remove::<(egui::Pos2, Instant)>(hover_id);
+                return false;
+            };
+            let (last, activity) = data.get_temp_mut_or_insert_with(hover_id, || (pos, now));
+            if *last != pos {
+                *last = pos;
+                *activity = now;
+            }
+            now.duration_since(*activity) < Duration::from_secs(3)
+        });
+        if action.is_none() && !video.context_menu_opened() && tools_visible {
             return self.toolbar(ui, video.rect, mode, floating);
         }
         self.volume_open = false;
@@ -1045,7 +1081,7 @@ impl Stream {
                 {
                     action = Some(Action::Pip(self.id));
                 }
-                let focused = matches!(mode, LayoutMode::Focus | LayoutMode::Fullscreen);
+                let focused = mode == LayoutMode::Focus;
                 let focus_label = if focused {
                     "Voltar à grade"
                 } else {

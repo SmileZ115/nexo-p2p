@@ -20,7 +20,7 @@ use tokio::runtime::Handle;
 use uuid::Uuid;
 
 use crate::{
-    Host, SourceChange, Start, Status, audio, camera, cancel_capture, display, media,
+    Capture, Host, SourceChange, Start, Status, audio, camera, cancel_capture, display, media,
     preferences::{OpusMode, Preferences, Theme, VideoEncoder},
     quality::{self, Performance},
     signal, start_broadcast, stop_stream,
@@ -30,6 +30,7 @@ use style::{Icon, bandwidth, icon, palette, popup, stats_header};
 
 enum Event {
     Displays(Vec<display::Display>),
+    VideoPrepared(Result<Capture>),
     CameraAvailable(bool),
     Sources(Result<Vec<audio::App>>),
     Capture(Result<Uuid>),
@@ -60,6 +61,7 @@ struct Desktop {
     capture_busy: bool,
     screens: Vec<display::Display>,
     screen: usize,
+    prepared_video: Option<Capture>,
     change: Option<SourceChange>,
     nick_input: String,
     sound: AudioChoice,
@@ -167,6 +169,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 capture_busy: false,
                 screens: Vec::new(),
                 screen: 0,
+                prepared_video: None,
                 change: None,
                 nick_input: String::new(),
                 sound: AudioChoice::System,
@@ -243,7 +246,11 @@ impl Desktop {
                     }
                     if icon(
                         ui,
-                        Icon::Restore,
+                        if maximized {
+                            Icon::WindowRestore
+                        } else {
+                            Icon::WindowMaximize
+                        },
                         if maximized {
                             "Restaurar janela"
                         } else {
@@ -359,6 +366,26 @@ impl Desktop {
                     self.screens = displays;
                     if !self.screens.iter().any(|display| display.id == self.screen) {
                         self.screen = self.screens.first().map_or(0, |display| display.id);
+                    }
+                    if self.transmit_open
+                        && !self.capture_busy
+                        && self.prepared_video.is_none()
+                        && !matches!(self.change, Some(SourceChange::Audio { .. }))
+                        && self.screens.iter().any(|screen| {
+                            screen.system_picker && screen.target.supports(self.capture_kind)
+                        })
+                    {
+                        self.prepare_video(ctx);
+                    }
+                }
+                Event::VideoPrepared(result) => {
+                    self.capture_busy = false;
+                    if !self.transmit_open {
+                        continue;
+                    }
+                    match result {
+                        Ok(capture) => self.prepared_video = Some(capture),
+                        Err(error) => self.host_error = Some(format!("{error:#}")),
                     }
                 }
                 Event::CameraAvailable(available) => {
@@ -551,6 +578,7 @@ impl Desktop {
         self.rooms.open = false;
         self.host_error = None;
         self.transmit_open = true;
+        self.prepared_video = None;
         self.capture_kind = kind;
         self.change = change;
         if matches!(change, Some(SourceChange::Audio { .. })) {
@@ -573,9 +601,11 @@ impl Desktop {
         let title = match self.change {
             Some(SourceChange::Audio { .. }) => "Trocar áudio",
             Some(SourceChange::Video { .. }) => "Trocar vídeo",
+            _ if self.prepared_video.is_some() => "Escolher áudio da transmissão",
             _ => self.capture_kind.action(),
         };
         egui::Window::new(title)
+            .id(egui::Id::new("transmit-dialog"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -585,6 +615,9 @@ impl Desktop {
                 self.transmit_content(ui);
             });
         self.transmit_open = open;
+        if !open {
+            self.prepared_video = None;
+        }
     }
 
     fn transmit_content(&mut self, ui: &mut egui::Ui) {
@@ -622,12 +655,26 @@ impl Desktop {
             .clone()
             .find(|screen| screen.id == self.screen)
             .map(|screen| screen.target);
-        if use_video {
+        if use_video && self.prepared_video.is_none() {
             self.video_source(ui);
-            ui.add_space(6.0);
+            if ui
+                .add_enabled(target.is_some(), primary_button(ui, "Selecionar fonte"))
+                .clicked()
+            {
+                self.prepare_video(&ctx);
+            }
+            return;
         }
         if use_audio {
             self.audio_source(ui);
+            if use_video && ui.button("Trocar fonte de vídeo").clicked() {
+                self.prepared_video = None;
+                self.host_error = None;
+                if self.screens.iter().any(|screen| screen.system_picker) {
+                    self.prepare_video(&ctx);
+                }
+                return;
+            }
         }
         let audio = match self.sound {
             AudioChoice::Application if use_audio => {
@@ -648,10 +695,7 @@ impl Desktop {
             "Iniciar transmissão"
         };
         if ui
-            .add_enabled(
-                audio.is_some() && (!use_video || target.is_some()),
-                primary_button(ui, button),
-            )
+            .add_enabled(audio.is_some(), primary_button(ui, button))
             .clicked()
             && let Some(audio) = audio
         {
@@ -677,6 +721,7 @@ impl Desktop {
                 change: self.change,
                 sound: self.sound != AudioChoice::Off,
                 audio,
+                prepared: self.prepared_video.take(),
             };
             let host = self.host.clone();
             self.capture_busy = true;
@@ -687,8 +732,38 @@ impl Desktop {
         }
     }
 
+    fn prepare_video(&mut self, ctx: &egui::Context) {
+        let kind = self.capture_kind;
+        let Some(display) = self
+            .screens
+            .iter()
+            .find(|screen| {
+                screen.target.supports(kind) && (screen.id == self.screen || screen.system_picker)
+            })
+            .cloned()
+        else {
+            return;
+        };
+        self.capture_busy = true;
+        self.host_error = None;
+        let log = self.host.log.clone();
+        self.submit(ctx, async move {
+            let result = tokio::time::timeout(
+                Duration::from_secs(120),
+                Capture::prepare(display, Some(kind), &log),
+            )
+            .await
+            .context("O seletor de vídeo não respondeu a tempo.")
+            .and_then(|result| result);
+            Event::VideoPrepared(result)
+        });
+    }
+
     fn video_source(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if self.screens.iter().any(|screen| screen.system_picker) {
+            return;
+        }
         ui.label(RichText::new("Fonte de vídeo").strong());
         ui.horizontal_wrapped(|ui| {
             let label = self
@@ -719,16 +794,6 @@ impl Desktop {
                 self.refresh_displays(&ctx);
             }
         });
-        if self
-            .screens
-            .iter()
-            .any(|screen| screen.id == self.screen && screen.system_picker)
-        {
-            ui.weak(match self.capture_kind {
-                display::Kind::Window => "Escolha a janela do aplicativo no seletor do Wayland.",
-                _ => "Escolha a tela no seletor do Wayland.",
-            });
-        }
     }
 
     fn audio_source(&mut self, ui: &mut egui::Ui) {
@@ -841,6 +906,8 @@ impl Desktop {
         }
         self.watch.poll(ctx);
         if self.transmit_open
+            && (self.prepared_video.is_some()
+                || matches!(self.change, Some(SourceChange::Audio { .. })))
             && self.sound == AudioChoice::Application
             && !self.loading_sources
             && self.last_source_refresh.elapsed() >= Duration::from_secs(2)
@@ -1325,6 +1392,9 @@ impl eframe::App for Desktop {
         );
         if !self.rooms.active() {
             self.transmit_open = false;
+        }
+        if !self.transmit_open {
+            self.prepared_video = None;
         }
         if !self.watch.fullscreen() {
             self.dock(ctx);

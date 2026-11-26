@@ -109,6 +109,8 @@ struct Start {
     sound: bool,
     #[serde(skip)]
     audio: audio::Source,
+    #[serde(skip)]
+    prepared: Option<Capture>,
 }
 
 fn sound_on() -> bool {
@@ -132,6 +134,7 @@ impl SourceChange {
 }
 
 enum CapturePlan {
+    Prepared(Capture),
     Select(display::Display, Option<display::Kind>),
     Reopen(CaptureSource),
 }
@@ -468,6 +471,9 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
             "Aguarde a seleção da captura em andamento."
         );
         let select = || -> Result<CapturePlan> {
+            if let Some(capture) = start.prepared {
+                return Ok(CapturePlan::Prepared(capture));
+            }
             display::list(host.options.test_pattern)
                 .into_iter()
                 .find(|display| {
@@ -519,6 +525,9 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
                     start.upload_kbps.or(host.options.lan.then_some(100_000)),
                 )?,
             };
+            if session.broadcasts.is_empty() {
+                session.next_capture = 0;
+            }
             session.next_capture += 1;
             let title = signal::stream_title(&start.title).unwrap_or_else(|| {
                 let source = start.kind.map_or("Captura", display::Kind::title);
@@ -569,6 +578,7 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
     let log = host.log.for_stream(id);
     let prepare = async {
         match plan {
+            CapturePlan::Prepared(capture) => Ok(capture),
             CapturePlan::Select(display, kind) => Capture::prepare(display, kind, &log).await,
             CapturePlan::Reopen(source) => source.reopen().await,
         }

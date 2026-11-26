@@ -9,8 +9,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
+pub use platform::AppCapture;
 #[cfg(target_os = "linux")]
-pub use platform::{AppCapture, record_environment};
+pub use platform::record_environment;
 
 #[derive(Clone)]
 pub struct App {
