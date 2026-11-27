@@ -1,4 +1,5 @@
 mod cues;
+mod native_player;
 mod party;
 mod rooms;
 mod style;
@@ -1024,7 +1025,7 @@ impl Desktop {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let controls = 4.0 * 28.0 + 5.0 * ui.spacing().item_spacing.x;
+                    let controls = 5.0 * 28.0 + 6.0 * ui.spacing().item_spacing.x;
                     let side = (ui.available_width() - controls) / 2.0;
                     ui.allocate_ui_with_layout(
                         Vec2::new(side, 28.0),
@@ -1058,6 +1059,16 @@ impl Desktop {
                         self.transmit_open = false;
                         self.close_settings(ctx);
                         self.rooms.open = !self.rooms.open;
+                    }
+                    if icon(
+                        ui,
+                        Icon::Media,
+                        "Mídia · vídeos e músicas",
+                        self.rooms.media_open(),
+                    )
+                    .clicked()
+                    {
+                        self.rooms.toggle_media();
                     }
                     if icon(ui, Icon::Settings, "Configurações", self.settings.is_some()).clicked()
                     {
@@ -1496,6 +1507,7 @@ impl eframe::App for Desktop {
         }
         self.settings_window(ctx);
         self.report_window(ctx);
+        self.rooms.media_window(ctx);
         ctx.request_repaint_after(Duration::from_millis(300));
     }
 }

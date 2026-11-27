@@ -3,6 +3,7 @@ set -eu
 appdir=${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}
 export LD_LIBRARY_PATH="$appdir/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export GST_PLUGIN_SYSTEM_PATH_1_0="$appdir/usr/lib/gstreamer-1.0"
+export GIO_MODULE_DIR="$appdir/usr/lib/gio/modules"
 export GST_PLUGIN_PATH_1_0=""
 export GST_PLUGIN_SCANNER_1_0="$appdir/usr/libexec/gst-plugin-scanner"
 if [ -f "$appdir/usr/share/pipewire/client.conf" ]; then

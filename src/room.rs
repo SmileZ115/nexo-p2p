@@ -753,11 +753,11 @@ fn apply(
     }
     match command {
         Command::Video { action } => match action {
-            shared_video::Action::Load { url } if sender == owner => {
+            shared_video::Action::Load { url, controls } if sender == owner => {
                 let Ok(source) = shared_video::Source::parse(&url) else {
                     return false;
                 };
-                *video = Some(Playback::new(source));
+                *video = Some(Playback::new(source, controls));
                 true
             }
             shared_video::Action::Close { id }
@@ -963,6 +963,7 @@ mod tests {
         let guest_id = guest.id;
         host.video(Action::Load {
             url: "https://youtu.be/dQw4w9WgXcQ".into(),
+            controls: true,
         })?;
         let RoomEvent::State {
             video: Some(video), ..

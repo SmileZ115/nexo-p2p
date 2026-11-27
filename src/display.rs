@@ -173,15 +173,48 @@ pub fn enable_dpi_awareness() {
 }
 
 #[cfg(windows)]
+pub fn window_size(handle: u64) -> Option<(u32, u32)> {
+    use std::mem::size_of;
+    use windows_sys::Win32::{
+        Foundation::{HWND, RECT},
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        UI::WindowsAndMessaging::{GetWindowRect, IsIconic, IsWindowVisible},
+    };
+    let handle = handle as HWND;
+    let mut rect = RECT::default();
+    let mut cloaked = 0_u32;
+    // HWND is only passed to system APIs that validate the handle.
+    unsafe {
+        if IsWindowVisible(handle) == 0
+            || IsIconic(handle) != 0
+            || GetWindowRect(handle, &mut rect) == 0
+        {
+            return None;
+        }
+        if DwmGetWindowAttribute(
+            handle,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        ) >= 0
+            && cloaked != 0
+        {
+            return None;
+        }
+    }
+    let width = rect.right.saturating_sub(rect.left);
+    let height = rect.bottom.saturating_sub(rect.top);
+    (width >= 96 && height >= 64).then_some((width as u32, height as u32))
+}
+
+#[cfg(windows)]
 fn platform_displays() -> Vec<Display> {
     use std::{mem::size_of, ptr::null_mut};
 
     use windows_sys::Win32::{
         Foundation::{LPARAM, RECT},
         Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO},
-        UI::WindowsAndMessaging::{
-            EnumWindows, GetWindowRect, GetWindowTextW, IsWindowVisible, MONITORINFOF_PRIMARY,
-        },
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, MONITORINFOF_PRIMARY},
     };
 
     unsafe extern "system" fn add_monitor(
@@ -217,20 +250,18 @@ fn platform_displays() -> Vec<Display> {
         handle: windows_sys::Win32::Foundation::HWND,
         data: LPARAM,
     ) -> i32 {
-        let mut rect = RECT::default();
         let mut text = [0_u16; 384];
+        let Some((width, height)) = window_size(handle as u64) else {
+            return 1;
+        };
         unsafe {
-            if IsWindowVisible(handle) == 0 || GetWindowRect(handle, &mut rect) == 0 {
-                return 1;
-            }
             let size = GetWindowTextW(handle, text.as_mut_ptr(), text.len() as i32);
-            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
-            if size > 0 && width > 1 && height > 1 {
+            if size > 0 {
                 let displays = &mut *(data as *mut Vec<Display>);
                 displays.push(Display {
                     id: 0,
-                    width: width as u32,
-                    height: height as u32,
+                    width,
+                    height,
                     primary: false,
                     system_picker: false,
                     title: Some(String::from_utf16_lossy(&text[..size as usize])),

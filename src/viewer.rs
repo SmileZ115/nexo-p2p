@@ -11,7 +11,8 @@ use eframe::egui;
 use gst::prelude::*;
 use gst_video::prelude::*;
 use gst_webrtc::{
-    WebRTCICEConnectionState, WebRTCPeerConnectionState, WebRTCSDPType, WebRTCSessionDescription,
+    WebRTCICEConnectionState, WebRTCKind, WebRTCPeerConnectionState, WebRTCRTPTransceiver,
+    WebRTCSDPType, WebRTCSessionDescription,
 };
 
 use crate::{
@@ -32,6 +33,9 @@ struct Playback {
     audio_peak: AtomicU32,
     audio_overruns: AtomicU64,
     video_overruns: AtomicU64,
+    compressed_frames: AtomicU64,
+    keyframes: AtomicU64,
+    video_feedback: Mutex<Option<gst::Pad>>,
     size: AtomicU64,
     visible: AtomicBool,
     audio_output: Mutex<AudioOutput>,
@@ -98,6 +102,7 @@ pub struct Viewer {
     id: String,
     last_state: Option<(WebRTCPeerConnectionState, WebRTCICEConnectionState)>,
     last_stats: Instant,
+    video_waiting_since: Option<Instant>,
     disconnected_since: Option<Instant>,
     log: Diagnostics,
     pub fps: u64,
@@ -180,6 +185,67 @@ fn playout_buffer_grows_with_jitter_and_recovers_gradually() {
     assert_eq!(playout.adjust(sample), Some(117));
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn vp8_receiver_decodes_video_over_webrtc() -> Result<()> {
+    use crate::{
+        capture::Capture,
+        display,
+        media::{Broadcast, BroadcastOptions, PRESETS},
+        preferences::VideoEncoder,
+        quality::{Quality, ViewQuality},
+    };
+
+    gst::init()?;
+    let log = Diagnostics::default();
+    let display = display::list(true).remove(0);
+    let source = Capture::prepare(display, None, &log).await?;
+    let preset = PRESETS[0];
+    let mut broadcast = Broadcast::start(
+        source,
+        None,
+        BroadcastOptions {
+            id: uuid::Uuid::new_v4(),
+            title: "Padrão de teste".into(),
+            nick: "Transmissor".into(),
+            quality: Quality::Preset(preset),
+            performance: None,
+            lan: true,
+            hardware: false,
+            encoder: VideoEncoder::Vp8,
+            opus: Default::default(),
+            revision: 0,
+            preview: false,
+            parallel: 1,
+            camera_effects: Default::default(),
+        },
+        log.clone(),
+    )?;
+    let (_, offer) = broadcast.invite(ViewQuality::Original)?;
+    let (mut viewer, answer) = Viewer::connect(
+        Signal::decode(&offer, Kind::Offer)?,
+        "Espectador".into(),
+        egui::Context::default(),
+        log,
+    )?;
+    viewer.set_visible(true);
+    broadcast.answer(Signal::decode(&answer, Kind::Answer)?)?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        broadcast.monitor(1);
+        viewer.poll()?;
+        if viewer.frame()?.is_some() {
+            assert_eq!(viewer.video_size(), (preset.width, preset.height));
+            return Ok(());
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "A recepção VP8 não entregou imagem."
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
 impl Viewer {
     pub fn connect(
         signal: Signal,
@@ -221,6 +287,14 @@ impl Viewer {
         let id = signal.id.simple().to_string()[..8].to_owned();
         let receive_log = log.clone();
         let peer = id.clone();
+        rtc.connect("on-new-transceiver", false, |values| {
+            if let Ok(media) = values[1].get::<WebRTCRTPTransceiver>()
+                && media.kind() == WebRTCKind::Video
+            {
+                media.set_property("do-nack", true);
+            }
+            None
+        });
         rtc.connect_pad_added(move |_, pad| {
             if pad.direction() != gst::PadDirection::Src {
                 return;
@@ -245,6 +319,7 @@ impl Viewer {
             id,
             last_state: None,
             last_stats: Instant::now(),
+            video_waiting_since: None,
             disconnected_since: Some(Instant::now()),
             log,
             fps: 0,
@@ -349,6 +424,13 @@ impl Viewer {
             .rtc
             .property::<WebRTCPeerConnectionState>("connection-state")
         {
+            Connected
+                if self
+                    .video_waiting_since
+                    .is_some_and(|time| time.elapsed() >= Duration::from_secs(3)) =>
+            {
+                "Conectado · aguardando imagem"
+            }
             Connected => "Conectado",
             Connecting => "Conectando…",
             Disconnected => "Conexão interrompida",
@@ -475,6 +557,28 @@ impl Viewer {
         let elapsed = self.last_stats.elapsed();
         if elapsed >= Duration::from_secs(3) && state == WebRTCPeerConnectionState::Connected {
             let count = self.playback.frames.swap(0, Relaxed);
+            let compressed = self.playback.compressed_frames.swap(0, Relaxed);
+            let keys = self.playback.keyframes.swap(0, Relaxed);
+            if count == 0 {
+                self.video_waiting_since.get_or_insert(self.last_stats);
+                let feedback = self.playback.video_feedback.lock().unwrap().clone();
+                if let Some(pad) = feedback {
+                    let requested = pad.push_event(
+                        gst_video::UpstreamForceKeyUnitEvent::builder()
+                            .all_headers(true)
+                            .build(),
+                    );
+                    self.log.warn(
+                        "recepção",
+                        format_args!(
+                            "amigo={} · sem quadros decodificados · quadros após RTP={compressed} · quadros-chave={keys} · pedido de quadro-chave aceito={requested}",
+                            self.id,
+                        ),
+                    );
+                }
+            } else {
+                self.video_waiting_since = None;
+            }
             let rate = |count| (count as f64 / elapsed.as_secs_f64()).round() as u64;
             self.fps = rate(count);
             self.render_fps = rate(self.playback.rendered.swap(0, Relaxed));
@@ -499,7 +603,7 @@ impl Viewer {
             self.log.info(
                 "recepção",
                 format_args!(
-                    "amigo={} · vídeo={width}×{height} a {} fps · interface={} fps · quadros substituídos={} · fila de vídeo cheia={video_overruns} · áudio={audio} buffers · fila de áudio cheia={audio_overruns} · nível={level}",
+                    "amigo={} · vídeo={width}×{height} a {} fps · após RTP={compressed} quadros ({keys} quadros-chave) · interface={} fps · quadros substituídos={} · fila de vídeo cheia={video_overruns} · áudio={audio} buffers · fila de áudio cheia={audio_overruns} · nível={level}",
                     self.id, self.fps, self.render_fps, self.skipped_frames,
                 ),
             );
@@ -632,7 +736,7 @@ fn attach(
             _ => bail!("O convite trouxe um codec de mídia incompatível."),
         };
         format!(
-            "queue name=playback_video_queue max-size-buffers=512 max-size-bytes=0 max-size-time=240000000 leaky=downstream ! {decode} ! \
+            "queue name=playback_video_queue max-size-buffers=1024 max-size-bytes=0 max-size-time=350000000 leaky=downstream ! {decode} ! \
              valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
              queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
              videoconvertscale ! capsfilter name=video_size ! \
@@ -647,6 +751,22 @@ fn attach(
                 depay.set_property(property, true);
             }
         }
+        let counters = Arc::downgrade(output);
+        if let Some(pad) = depay.static_pad("src") {
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let (Some(counters), Some(buffer)) = (counters.upgrade(), info.buffer()) {
+                    counters.compressed_frames.fetch_add(1, Relaxed);
+                    if !buffer
+                        .flags()
+                        .intersects(gst::BufferFlags::DELTA_UNIT | gst::BufferFlags::HEADER)
+                    {
+                        counters.keyframes.fetch_add(1, Relaxed);
+                    }
+                }
+                gst::PadProbeReturn::Ok
+            });
+        }
+        *output.video_feedback.lock().unwrap() = depay.static_pad("sink");
     }
     let audio_branch = codec == "OPUS";
     let queue_name = if audio_branch {

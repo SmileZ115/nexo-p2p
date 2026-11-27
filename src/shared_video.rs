@@ -28,7 +28,8 @@ impl Source {
             .domain()
             .context("Informe um endereço HTTPS de vídeo.")?;
         match host {
-            "youtu.be" | "youtube.com" | "www.youtube.com" | "m.youtube.com" => {
+            "youtu.be" | "youtube.com" | "www.youtube.com" | "m.youtube.com"
+            | "music.youtube.com" => {
                 let mut segments = url.path_segments().into_iter().flatten();
                 let first = segments.next().unwrap_or("");
                 let id = match (host, first) {
@@ -95,6 +96,8 @@ impl Snapshot {
 pub enum Action {
     Load {
         url: String,
+        #[serde(default = "controls_enabled")]
+        controls: bool,
     },
     Close {
         id: Uuid,
@@ -122,13 +125,17 @@ pub enum Action {
     },
 }
 
+fn controls_enabled() -> bool {
+    true
+}
+
 pub struct Playback {
     state: Snapshot,
     updated: Instant,
 }
 
 impl Playback {
-    pub fn new(source: Source) -> Self {
+    pub fn new(source: Source, controls: bool) -> Self {
         Self {
             state: Snapshot {
                 id: Uuid::new_v4(),
@@ -136,7 +143,7 @@ impl Playback {
                 position: 0.0,
                 rate: 1.0,
                 playing: false,
-                controls: true,
+                controls,
                 blocked: Vec::new(),
             },
             updated: Instant::now(),

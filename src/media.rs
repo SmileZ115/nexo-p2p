@@ -387,6 +387,7 @@ pub fn configure_portable_runtime() -> Result<()> {
             std::env::set_var("GST_PLUGIN_PATH_1_0", "");
             std::env::set_var("GST_PLUGIN_SYSTEM_PATH_1_0", plugins);
             std::env::set_var("GST_PLUGIN_SCANNER_1_0", scanner);
+            std::env::set_var("GIO_MODULE_DIR", root.join("lib/gio/modules"));
         }
     }
     Ok(())
@@ -400,6 +401,17 @@ impl Broadcast {
         log: Diagnostics,
     ) -> Result<Self> {
         let mut capture = capture;
+        #[cfg(windows)]
+        if let Target::Windows {
+            handle,
+            window: true,
+        } = capture.display.target
+        {
+            let (width, height) = crate::display::window_size(handle)
+                .context("A janela saiu, está minimizada ou ficou pequena demais. Restaure-a e selecione novamente.")?;
+            capture.display.width = width;
+            capture.display.height = height;
+        }
         let test = matches!(capture.display.target, Target::Test);
         let threads =
             (thread::available_parallelism().map_or(2, usize::from) / options.parallel).max(1);
@@ -765,6 +777,12 @@ impl Broadcast {
             thread::sleep(Duration::from_millis(20));
         }
         if !ready.0 {
+            #[cfg(windows)]
+            if matches!(broadcast.target, Target::Windows { window: true, .. }) {
+                bail!(
+                    "A captura da janela não recebeu o primeiro quadro. Restaure a janela e confira se o Windows ou o aplicativo permite capturá-la."
+                );
+            }
             bail!(
                 "A fonte de vídeo ({}) não entregou o primeiro quadro. Confira o seletor do sistema e se a tela está ativa.",
                 broadcast.target.name()
@@ -1400,6 +1418,9 @@ impl Peer {
                     self.label()
                 ));
             }
+            if state == "connected" && self.last_state != state {
+                self.request_keyframe();
+            }
             self.last_state = state;
             self.last_ice_state = Some(ice);
         }
@@ -1420,13 +1441,7 @@ impl Peer {
             self.congested = video >= 8 && self.network.lock().unwrap().sampled_at.is_some();
             let audio = self.audio_overruns.swap(0, Ordering::Relaxed);
             if video > 0 {
-                if let Some(pad) = self.video_source.static_pad("sink") {
-                    pad.push_event(
-                        gst_video::UpstreamForceKeyUnitEvent::builder()
-                            .all_headers(true)
-                            .build(),
-                    );
-                }
+                self.request_keyframe();
             }
             if video > 0 || audio > 0 {
                 log.warn(
@@ -1445,6 +1460,16 @@ impl Peer {
                 false,
             );
             self.last_stats = Instant::now();
+        }
+    }
+
+    fn request_keyframe(&self) {
+        if let Some(pad) = self.video_source.static_pad("sink") {
+            pad.push_event(
+                gst_video::UpstreamForceKeyUnitEvent::builder()
+                    .all_headers(true)
+                    .build(),
+            );
         }
     }
 
@@ -1737,6 +1762,14 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
         }
         #[cfg(windows)]
         Target::Windows { handle, window } => {
+            if window && !matches!(codec, Codec::H264Gpu) {
+                return Ok(format!(
+                    "d3d11screencapturesrc name=capture_video capture-api=wgc window-handle={handle} show-cursor=true ! \
+                     video/x-raw(memory:D3D11Memory),format=BGRA ! {queue} ! d3d11download ! \
+                     videorate max-rate={fps} drop-only=true ! videoconvertscale add-borders=true ! \
+                     video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1"
+                ));
+            }
             let target = if window {
                 format!("capture-api=wgc window-handle={handle}")
             } else {

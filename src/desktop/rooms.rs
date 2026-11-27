@@ -152,6 +152,18 @@ impl Rooms {
         self.room.is_some()
     }
 
+    pub fn media_open(&self) -> bool {
+        self.party.open()
+    }
+
+    pub fn toggle_media(&mut self) {
+        self.party.toggle();
+    }
+
+    pub fn media_window(&mut self, ctx: &egui::Context) {
+        self.party.show(ctx, self.room.as_ref(), &self.runtime);
+    }
+
     fn submit(
         &self,
         ctx: &egui::Context,
@@ -215,7 +227,7 @@ impl Rooms {
 
     fn close_room(&mut self, ctx: &egui::Context, watch: &mut WatchGrid) {
         let room = self.room.take();
-        self.party = Party::default();
+        self.party.close_room();
         if let Some(room) = room.as_ref().filter(|room| room.creator) {
             let bookmark = room.bookmark();
             let mut recent = self.recent.clone();
@@ -285,12 +297,8 @@ impl Rooms {
         }
         for event in events {
             match event {
-                RoomEvent::State {
-                    members,
-                    video,
-                    video_supported,
-                } => {
-                    self.party.update(video, video_supported);
+                RoomEvent::State { members, video, .. } => {
+                    self.party.update(video);
                     if let Some(room) = &mut self.room {
                         if room_sounds && !room.members.is_empty() {
                             if members.iter().any(|member| {
@@ -1002,7 +1010,6 @@ impl Rooms {
                 });
             },
         );
-        self.party.show(ui, room, &self.runtime);
         if let Some(error) = self.error.clone() {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(ui.visuals().error_fg_color, error);

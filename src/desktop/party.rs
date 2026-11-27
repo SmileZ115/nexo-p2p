@@ -1,7 +1,8 @@
 use std::{
     net::{Ipv4Addr, TcpListener},
-    sync::{Arc, Mutex},
-    time::Instant,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -15,88 +16,340 @@ use crate::{
     shared_video::{Action, RATES, Snapshot, Source},
 };
 
+use super::native_player::{NativePlayer, choose_file};
+
 type LocalState = Arc<Mutex<Option<(Snapshot, Instant)>>>;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Service {
+    #[default]
+    Youtube,
+    YoutubeMusic,
+    Spotify,
+    Direct,
+    File,
+}
+
+struct NativeSlot {
+    room_id: Option<Uuid>,
+    label: String,
+    player: NativePlayer,
+}
 
 #[derive(Default)]
 pub(super) struct Party {
-    supported: bool,
     shared: LocalState,
     open: bool,
     url: String,
     seek: String,
     error: Option<String>,
     player: Option<Player>,
+    native: Option<NativeSlot>,
+    file: Option<mpsc::Receiver<Result<Option<PathBuf>>>>,
+    service: Service,
+    music: bool,
+    shared_controls: bool,
+    local_volume: Option<f64>,
+    local_muted: bool,
 }
 
 impl Party {
-    pub fn update(&mut self, video: Option<Snapshot>, supported: bool) {
-        self.supported = supported;
+    pub fn update(&mut self, video: Option<Snapshot>) {
         *self.shared.lock().unwrap() = video.map(|video| (video, Instant::now()));
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, room: &Room, runtime: &Handle) {
+    pub fn close_room(&mut self) {
+        self.update(None);
+        self.player = None;
+        if self
+            .native
+            .as_ref()
+            .is_some_and(|media| media.room_id.is_some())
+        {
+            self.native = None;
+        }
+    }
+
+    pub fn open(&self) -> bool {
+        self.open
+    }
+
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, room: Option<&Room>, runtime: &Handle) {
         let snapshot = current(&self.shared);
-        let has_video = snapshot.is_some();
-        if !room.creator && (!self.supported || !has_video) {
+        if let Some(result) = self
+            .file
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
+            self.file = None;
+            self.error = result
+                .and_then(|path| {
+                    if let Some(path) = path {
+                        let mut player = NativePlayer::from_file(&path)?;
+                        player.play(true)?;
+                        self.native = Some(NativeSlot {
+                            room_id: None,
+                            label: path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                            player,
+                        });
+                    }
+                    Ok(())
+                })
+                .err()
+                .map(|error| error.to_string());
+        }
+        if let Some(native) = &mut self.native {
+            let result = match native.room_id {
+                Some(id) => match snapshot.as_ref().filter(|state| state.id == id) {
+                    Some(state) => native
+                        .player
+                        .poll(ctx)
+                        .and_then(|_| native.player.sync(state)),
+                    None => {
+                        self.native = None;
+                        Ok(())
+                    }
+                },
+                None => native.player.poll(ctx),
+            };
+            if let Err(error) = result {
+                self.native = None;
+                self.error = Some(error.to_string());
+            }
+        }
+        if !self.open {
             return;
         }
-        ui.horizontal(|ui| {
-            if ui
-                .button(if has_video {
-                    "Vídeo da sala"
-                } else {
-                    "Adicionar vídeo"
-                })
-                .clicked()
-            {
-                self.open = !self.open;
-            }
-            if has_video && ui.button("Abrir player").clicked() {
-                self.error = self
-                    .open_player(runtime)
-                    .err()
-                    .map(|error| error.to_string());
-                self.open |= self.error.is_some();
-            }
-        });
         let mut open = self.open;
-        egui::Window::new("Vídeo da sala")
+        egui::Window::new("Mídia")
             .open(&mut open)
+            .default_width(430.0)
             .collapsible(false)
-            .show(ui.ctx(), |ui| {
-                if room.creator {
+            .show(ctx, |ui| {
+                self.source_form(ui, room, runtime, snapshot.is_some());
+                if let (Some(room), Some(video)) = (room, snapshot.as_ref()) {
+                    ui.separator();
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.url)
-                                .hint_text("YouTube ou link HTTPS direto")
-                                .char_limit(2048),
-                        );
-                        if ui
-                            .button(if has_video { "Substituir" } else { "Adicionar" })
-                            .clicked()
-                        {
-                            match Source::parse(&self.url).and_then(|_| {
-                                room.video(Action::Load {
-                                    url: self.url.trim().into(),
-                                })
-                            }) {
-                                Ok(()) => {
-                                    self.error = None;
-                                    self.url.clear();
+                        ui.heading("Reprodução da sala");
+                        match &video.source {
+                            Source::Direct(uri) => {
+                                if ui.button("Assistir no Janjinha").clicked() {
+                                    self.error = NativePlayer::open(uri)
+                                        .map(|player| {
+                                            self.native = Some(NativeSlot {
+                                                room_id: Some(video.id),
+                                                label: "Mídia da sala".into(),
+                                                player,
+                                            });
+                                        })
+                                        .err()
+                                        .map(|error| error.to_string());
                                 }
-                                Err(error) => self.error = Some(error.to_string()),
+                                if ui.small_button("Abrir no navegador").clicked() {
+                                    self.open_external(runtime);
+                                }
+                            }
+                            Source::Youtube(_) => {
+                                if ui.button("Abrir player oficial").clicked() {
+                                    self.open_external(runtime);
+                                }
                             }
                         }
                     });
-                }
-                if let Some(video) = &snapshot {
                     self.controls(ui, room, video);
+                }
+                let mut close_player = false;
+                if let Some(native) = &mut self.native {
+                    ui.separator();
+                    ui.label(&native.label);
+                    native.player.show(ui);
+                    if native.player.playing() {
+                        ctx.request_repaint_after(Duration::from_millis(33));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if native.room_id.is_none()
+                            && !native.player.ended
+                            && ui
+                                .button(if native.player.playing() {
+                                    "Pausar"
+                                } else {
+                                    "Reproduzir"
+                                })
+                                .clicked()
+                        {
+                            self.error = native
+                                .player
+                                .play(!native.player.playing())
+                                .err()
+                                .map(|error| error.to_string());
+                        }
+                        if let Some(position) = native.player.position() {
+                            let position = position as u64;
+                            ui.label(format!("{:02}:{:02}", position / 60, position % 60));
+                        }
+                        if native.player.ended {
+                            ui.weak("Reprodução concluída");
+                        }
+                        let volume = self.local_volume.get_or_insert(0.7);
+                        ui.add(egui::Slider::new(volume, 0.0..=1.0).text("Volume local"));
+                        ui.checkbox(&mut self.local_muted, "Mudo");
+                        close_player = ui.button("Fechar player local").clicked();
+                    });
+                }
+                if close_player {
+                    self.native = None;
                 }
                 if let Some(error) = &self.error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
                 }
             });
         self.open = open;
+        if let Some(native) = &self.native {
+            native
+                .player
+                .volume(self.local_volume.unwrap_or(0.7), self.local_muted);
+        }
+    }
+
+    fn source_form(
+        &mut self,
+        ui: &mut egui::Ui,
+        room: Option<&Room>,
+        runtime: &Handle,
+        has_video: bool,
+    ) {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_value(&mut self.music, false, "Vídeo")
+                .changed()
+            {
+                self.service = Service::Youtube;
+            }
+            if ui
+                .selectable_value(&mut self.music, true, "Música")
+                .changed()
+            {
+                self.service = Service::YoutubeMusic;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            if self.music {
+                ui.selectable_value(&mut self.service, Service::YoutubeMusic, "YouTube Music");
+                ui.selectable_value(&mut self.service, Service::Spotify, "Spotify");
+            } else {
+                ui.selectable_value(&mut self.service, Service::Youtube, "YouTube");
+            }
+            ui.selectable_value(&mut self.service, Service::Direct, "Link direto");
+            ui.selectable_value(&mut self.service, Service::File, "Arquivo");
+        });
+        if self.service == Service::File {
+            if ui
+                .add_enabled(self.file.is_none(), egui::Button::new("Escolher arquivo…"))
+                .clicked()
+            {
+                let (tx, rx) = mpsc::channel();
+                let ctx = ui.ctx().clone();
+                runtime.spawn(async move {
+                    let _ = tx.send(choose_file().await);
+                    ctx.request_repaint();
+                });
+                self.file = Some(rx);
+            }
+            ui.weak("O arquivo toca somente neste computador.");
+            return;
+        }
+        let share = room.is_some_and(|room| room.creator) && self.service != Service::Spotify;
+        if share {
+            ui.label("Quem pode controlar?");
+            ui.radio_value(&mut self.shared_controls, false, "Somente eu");
+            ui.radio_value(&mut self.shared_controls, true, "Todos na sala");
+        }
+        let button = if share {
+            if has_video {
+                "Substituir na sala"
+            } else {
+                "Adicionar à sala"
+            }
+        } else {
+            "Abrir para mim"
+        };
+        if self.service == Service::Spotify {
+            ui.weak("Abre no Spotify. As contas e os controles são individuais.");
+        } else if matches!(self.service, Service::Youtube | Service::YoutubeMusic) {
+            ui.weak("Usa o player oficial em uma aba.");
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.url)
+                    .hint_text("Cole o link")
+                    .char_limit(2048),
+            );
+            if ui.button(button).clicked() {
+                self.error = self
+                    .load(room.filter(|_| share))
+                    .err()
+                    .map(|error| error.to_string());
+                if self.error.is_none() {
+                    self.url.clear();
+                }
+            }
+        });
+    }
+
+    fn load(&mut self, room: Option<&Room>) -> Result<()> {
+        let url = self.url.trim();
+        if self.service == Service::Spotify {
+            let url = url::Url::parse(url).context("Informe um link do Spotify.")?;
+            anyhow::ensure!(
+                url.scheme() == "https"
+                    && url.host_str() == Some("open.spotify.com")
+                    && url.username().is_empty()
+                    && url.password().is_none(),
+                "Informe um link de open.spotify.com."
+            );
+            super::open_url(url.as_str())?;
+            return Ok(());
+        }
+        let source = Source::parse(url)?;
+        match (&source, self.service) {
+            (Source::Youtube(_), Service::Youtube | Service::YoutubeMusic)
+            | (Source::Direct(_), Service::Direct) => {}
+            _ => anyhow::bail!("O link não corresponde à fonte selecionada."),
+        }
+        if let Some(room) = room {
+            return room.video(Action::Load {
+                url: url.into(),
+                controls: self.shared_controls,
+            });
+        }
+        match source {
+            Source::Youtube(_) => super::open_url(url)?,
+            Source::Direct(uri) => {
+                let mut player = NativePlayer::open(&uri)?;
+                player.play(true)?;
+                self.native = Some(NativeSlot {
+                    room_id: None,
+                    label: "Link direto".into(),
+                    player,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn open_external(&mut self, runtime: &Handle) {
+        self.error = self
+            .open_player(runtime)
+            .err()
+            .map(|error| error.to_string());
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, room: &Room, video: &Snapshot) {

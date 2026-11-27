@@ -157,6 +157,7 @@ pub enum Icon {
     WindowMaximize,
     WindowRestore,
     Play,
+    Media,
     Send,
     Audio,
     Muted,
@@ -290,6 +291,15 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 color,
                 Stroke::NONE,
             ));
+        }
+        Icon::Media => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![pos(1.5, 3.5), pos(8.0, 8.0), pos(1.5, 12.5)],
+                color,
+                Stroke::NONE,
+            ));
+            path(&[(10.5, 4.0), (10.5, 12.0)]);
+            path(&[(14.0, 4.0), (14.0, 12.0)]);
         }
         Icon::Send => {
             path(&[

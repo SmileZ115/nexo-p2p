@@ -8,8 +8,8 @@ Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.13.0-linux-x86_64.AppImage
-./Janjinha-0.13.0-linux-x86_64.AppImage
+chmod +x Janjinha-0.14.0-linux-x86_64.AppImage
+./Janjinha-0.14.0-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
@@ -62,9 +62,11 @@ Se o filme e o Discord estiverem misturados no mesmo fluxo de áudio ou no mesmo
 
 ## Vídeo compartilhado da sala
 
-O criador da sala pode selecionar **Adicionar vídeo** e colar um link do YouTube que aceite incorporação ou um link HTTPS direto para um arquivo que o navegador consiga reproduzir, como MP4 ou WebM. Cada participante abre **Abrir player** e ativa a reprodução na aba local. O vídeo vem da fonte original e a sala sincroniza pausa, minutagem e velocidade. A disponibilidade de velocidades no YouTube varia conforme o vídeo.
+Abra **Mídia** pelo botão de play/pause na barra inferior e escolha **Vídeo** ou **Música**. Links HTTPS diretos, como WebM e MP4 compatíveis, tocam no player nativo. O criador pode adicioná-los à sala, e cada participante pode selecionar **Assistir no Janjinha** ou usar o navegador como alternativa.
 
-Os controles compartilhados ficam no Janjinha. O criador pode habilitá-los para todos ou bloquear pessoas individualmente. Mudo e volume são individuais no player. Quem entra depois recebe a posição atual. A transmissão de tela continua no aplicativo desktop.
+YouTube e links individuais do YouTube Music que aceitam incorporação tocam no player oficial em uma aba e podem ser sincronizados na sala. A disponibilidade de velocidades depende do vídeo. O botão Spotify abre o link no serviço oficial para reprodução individual. Para ouvir música ou assistir a um vídeo do PC, use **Arquivo**. O arquivo e seu caminho ficam locais.
+
+O criador escolhe se todos podem pausar, mudar a posição e ajustar a velocidade e pode restringir cada participante na sessão ativa. Mudo e volume são individuais. Quem entra depois recebe a posição atual.
 
 ## Qualidade e conexão
 
@@ -133,12 +135,12 @@ Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os 
 
 ```sh
 python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-plugin /caminho/do/libgstpipewire.so
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.13.0-linux-x86_64.AppImage
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.14.0-linux-x86_64.AppImage
 ```
 
 Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O estágio usa `objdump` para incluir as dependências DLL e os plugins usados. Em seguida, gere o instalador com NSIS.
 
 ```sh
 python3 packaging/windows/stage.py target/release/janjinha.exe /caminho/do/gstreamer Janjinha
-python3 packaging/windows/installer.py Janjinha Janjinha-0.13.0-Windows-x64-Setup.exe
+python3 packaging/windows/installer.py Janjinha Janjinha-0.14.0-Windows-x64-Setup.exe
 ```
