@@ -1,6 +1,6 @@
 [package]
 name = "janjinha"
-version = "0.12.1"
+version = "0.13.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
@@ -27,6 +27,7 @@ subtle = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ureq = { version = "3.2", default-features = false, features = ["rustls", "platform-verifier"] }
 uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.12", default-features = false, features = ["tokio"] }

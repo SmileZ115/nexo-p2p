@@ -1,4 +1,5 @@
 mod cues;
+mod party;
 mod rooms;
 mod style;
 mod watch;

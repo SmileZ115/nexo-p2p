@@ -13,6 +13,7 @@ mod preview;
 mod quality;
 mod report;
 mod room;
+mod shared_video;
 mod signal;
 mod viewer;
 

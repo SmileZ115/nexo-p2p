@@ -23,6 +23,7 @@ use crate::{
 use super::{
     code_edit,
     cues::{Cue, Cues},
+    party::Party,
     primary_button,
     style::{Icon, icon, palette, popup},
     watch::{WatchEvent, WatchGrid},
@@ -101,6 +102,7 @@ pub struct Rooms {
     rx: mpsc::Receiver<(Uuid, Task)>,
     generation: Uuid,
     room: Option<Room>,
+    party: Party,
     recent: Vec<RecentRoom>,
     cues: Cues,
     heard_viewers: HashMap<(Uuid, Uuid), Instant>,
@@ -129,6 +131,7 @@ impl Rooms {
             rx,
             generation: Uuid::new_v4(),
             room: None,
+            party: Party::default(),
             recent,
             cues,
             heard_viewers: HashMap::new(),
@@ -212,6 +215,7 @@ impl Rooms {
 
     fn close_room(&mut self, ctx: &egui::Context, watch: &mut WatchGrid) {
         let room = self.room.take();
+        self.party = Party::default();
         if let Some(room) = room.as_ref().filter(|room| room.creator) {
             let bookmark = room.bookmark();
             let mut recent = self.recent.clone();
@@ -281,7 +285,12 @@ impl Rooms {
         }
         for event in events {
             match event {
-                RoomEvent::State { members } => {
+                RoomEvent::State {
+                    members,
+                    video,
+                    video_supported,
+                } => {
+                    self.party.update(video, video_supported);
                     if let Some(room) = &mut self.room {
                         if room_sounds && !room.members.is_empty() {
                             if members.iter().any(|member| {
@@ -408,8 +417,20 @@ impl Rooms {
             return;
         };
         let mut removed = Vec::new();
-        self.transmissions.retain(|(to, _), transmission| {
-            let keep = room.members.iter().any(|member| member.id == *to)
+        self.transmissions.retain(|(to, request), transmission| {
+            let failed = transmission.peer.is_some_and(|peer| {
+                status.broadcasts.iter().any(|item| item.id == transmission.stream
+                    && item.revision == transmission.revision
+                    && item.peers.iter().any(|item| item.id == peer && item.state == "failed"))
+            });
+            if failed {
+                let _ = room.route(*to, PeerMessage::Failed {
+                    stream: transmission.stream,
+                    request: *request,
+                    message: "A conexão de mídia (ICE) falhou. Se a rede bloquear a conexão direta, configure TURN.".into(),
+                });
+            }
+            let keep = !failed && room.members.iter().any(|member| member.id == *to)
                 && status.broadcasts.iter().any(|item| {
                     item.id == transmission.stream && item.revision == transmission.revision
                 });
@@ -981,6 +1002,7 @@ impl Rooms {
                 });
             },
         );
+        self.party.show(ui, room, &self.runtime);
         if let Some(error) = self.error.clone() {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(ui.visuals().error_fg_color, error);

@@ -98,6 +98,7 @@ pub struct Viewer {
     id: String,
     last_state: Option<(WebRTCPeerConnectionState, WebRTCICEConnectionState)>,
     last_stats: Instant,
+    disconnected_since: Option<Instant>,
     log: Diagnostics,
     pub fps: u64,
     pub render_fps: u64,
@@ -244,6 +245,7 @@ impl Viewer {
             id,
             last_state: None,
             last_stats: Instant::now(),
+            disconnected_since: Some(Instant::now()),
             log,
             fps: 0,
             render_fps: 0,
@@ -432,11 +434,32 @@ impl Viewer {
             );
             self.last_state = Some((state, ice));
         }
-        if matches!(
-            state,
-            WebRTCPeerConnectionState::Failed | WebRTCPeerConnectionState::Closed
-        ) {
-            bail!("A conexão P2P foi encerrada. Confira a rede e gere um novo convite.");
+        if ice == WebRTCICEConnectionState::Failed
+            || matches!(
+                state,
+                WebRTCPeerConnectionState::Failed | WebRTCPeerConnectionState::Closed
+            )
+        {
+            bail!(
+                "A conexão de mídia (ICE) falhou. Se a rede bloquear a conexão direta, configure TURN."
+            );
+        }
+        if state == WebRTCPeerConnectionState::Connected {
+            self.disconnected_since = None;
+        } else if self
+            .disconnected_since
+            .get_or_insert_with(Instant::now)
+            .elapsed()
+            >= Duration::from_secs(25)
+        {
+            self.log.warn(
+                "recepção",
+                format_args!(
+                    "amigo={} · tempo limite da mídia · estado={state:?} · ICE={ice:?}",
+                    self.id
+                ),
+            );
+            bail!("A mídia não conectou em 25 segundos. Confira a rede ou configure TURN.");
         }
         let network = *self.network.lock().unwrap();
         if let Some(latency) = self.playout.adjust(network) {
