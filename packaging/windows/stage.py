@@ -12,7 +12,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 PLUGINS = (
     "app", "audioconvert", "audiomixer", "audioresample", "audiotestsrc", "coreelements", "d3d11",
     "dtls", "jpeg", "mediafoundation", "nice", "openh264", "opus", "rtp", "rtpmanager",
-    "sctp", "srtp", "videoconvertscale", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx",
+    "sctp", "srtp", "videoconvertscale", "videofilter", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx",
     "wasapi", "wasapi2", "webrtc",
 )
 

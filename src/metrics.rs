@@ -527,6 +527,7 @@ fn milliseconds(stats: &gst::StructureRef, field: &str) -> Option<f64> {
 pub fn report_candidates(side: &str, id: &str, sdp: &str, lan: bool, log: &Diagnostics) {
     let mut hosts = 0;
     let mut mapped = 0;
+    let mut relayed = 0;
     let mut other = 0;
     for line in sdp
         .lines()
@@ -536,13 +537,14 @@ pub fn report_candidates(side: &str, id: &str, sdp: &str, lan: bool, log: &Diagn
         match kind {
             Some("host") => hosts += 1,
             Some("srflx") => mapped += 1,
+            Some("relay") => relayed += 1,
             _ => other += 1,
         }
     }
     log.info(
         "ice",
         format_args!(
-            "amigo={id} {side} · locais={hosts} · mapeados por STUN={mapped} · outros={other}"
+            "amigo={id} {side} · locais={hosts} · mapeados por STUN={mapped} · retransmitidos por TURN={relayed} · outros={other}"
         ),
     );
     if !lan && mapped == 0 {

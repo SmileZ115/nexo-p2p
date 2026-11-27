@@ -62,6 +62,7 @@ struct Desktop {
     screens: Vec<display::Display>,
     screen: usize,
     prepared_video: Option<Capture>,
+    camera_effects: camera::Effects,
     change: Option<SourceChange>,
     nick_input: String,
     sound: AudioChoice,
@@ -170,6 +171,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 screens: Vec::new(),
                 screen: 0,
                 prepared_video: None,
+                camera_effects: camera::Effects::default(),
                 change: None,
                 nick_input: String::new(),
                 sound: AudioChoice::System,
@@ -665,12 +667,40 @@ impl Desktop {
             }
             return;
         }
+        if use_video && self.capture_kind == display::Kind::Camera {
+            ui.collapsing("Efeitos da webcam", |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Rotação");
+                    egui::ComboBox::from_id_salt("camera-rotation")
+                        .selected_text(self.camera_effects.rotation.label())
+                        .show_ui(ui, |ui| {
+                            for rotation in camera::Rotation::ALL {
+                                ui.selectable_value(
+                                    &mut self.camera_effects.rotation,
+                                    rotation,
+                                    rotation.label(),
+                                );
+                            }
+                        });
+                });
+                ui.checkbox(&mut self.camera_effects.mirror, "Espelhar");
+                ui.checkbox(&mut self.camera_effects.monochrome, "Preto e branco");
+                ui.add(
+                    egui::Slider::new(&mut self.camera_effects.brightness, -0.5..=0.5)
+                        .text("Brilho"),
+                );
+            });
+        }
         if use_audio {
             self.audio_source(ui);
             if use_video && ui.button("Trocar fonte de vídeo").clicked() {
                 self.prepared_video = None;
                 self.host_error = None;
-                if self.screens.iter().any(|screen| screen.system_picker) {
+                if self
+                    .screens
+                    .iter()
+                    .any(|screen| screen.system_picker && screen.target.supports(self.capture_kind))
+                {
                     self.prepare_video(&ctx);
                 }
                 return;
@@ -722,6 +752,7 @@ impl Desktop {
                 sound: self.sound != AudioChoice::Off,
                 audio,
                 prepared: self.prepared_video.take(),
+                camera_effects: self.camera_effects,
             };
             let host = self.host.clone();
             self.capture_busy = true;
@@ -761,7 +792,11 @@ impl Desktop {
 
     fn video_source(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if self.screens.iter().any(|screen| screen.system_picker) {
+        if self
+            .screens
+            .iter()
+            .any(|screen| screen.system_picker && screen.target.supports(self.capture_kind))
+        {
             return;
         }
         ui.label(RichText::new("Fonte de vídeo").strong());
@@ -839,7 +874,21 @@ impl Desktop {
                                     {
                                         ui.image((texture.id(), Vec2::splat(20.0)));
                                     } else {
-                                        ui.allocate_space(Vec2::splat(20.0));
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(20.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        let p = palette(ui.ctx());
+                                        ui.painter().rect_filled(rect.shrink(1.0), 5.0, p.surface);
+                                        if let Some(initial) = source.label.chars().next() {
+                                            ui.painter().text(
+                                                rect.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                initial.to_uppercase().to_string(),
+                                                egui::FontId::proportional(12.0),
+                                                p.text,
+                                            );
+                                        }
                                     }
                                     if let Some(selected) = self.selected_sources.get_mut(index) {
                                         ui.checkbox(selected, &source.label);
@@ -1643,6 +1692,40 @@ fn percent_encode(value: &str) -> String {
 
 fn load_source_icon(ctx: &egui::Context, source: &audio::App) -> Option<egui::TextureHandle> {
     let path = source.icon.as_ref()?;
+    #[cfg(target_os = "linux")]
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        use resvg::{tiny_skia, usvg};
+        let options = usvg::Options {
+            image_href_resolver: usvg::ImageHrefResolver {
+                resolve_string: Box::new(|_, _| None),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let data = fs::read(path).ok()?;
+        let tree = usvg::Tree::from_data(&data, &options).ok()?;
+        let scale = 64.0 / tree.size().width().max(tree.size().height());
+        let width = (tree.size().width() * scale).round().clamp(1.0, 64.0) as u32;
+        let height = (tree.size().height() * scale).round().clamp(1.0, 64.0) as u32;
+        let mut pixmap = tiny_skia::Pixmap::new(width, height)?;
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::from_scale(scale, scale),
+            &mut pixmap.as_mut(),
+        );
+        let image = egui::ColorImage::from_rgba_premultiplied(
+            [width as usize, height as usize],
+            pixmap.data(),
+        );
+        return Some(ctx.load_texture(
+            format!("audio-app:{}", path.display()),
+            image,
+            egui::TextureOptions::LINEAR,
+        ));
+    }
     let image = image::open(path).ok()?.thumbnail(64, 64).into_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     let pixels = image.into_raw();

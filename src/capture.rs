@@ -119,9 +119,9 @@ impl Capture {
         Ok(capture)
     }
 
-    pub fn start_camera(&mut self, profile: Preset) -> Result<()> {
+    pub fn start_camera(&mut self, profile: Preset, effects: camera::Effects) -> Result<()> {
         if let Some(device) = self.camera_device.take() {
-            self.camera = Some(Arc::new(camera::Feed::open(device, profile)?));
+            self.camera = Some(Arc::new(camera::Feed::open(device, profile, effects)?));
         }
         Ok(())
     }

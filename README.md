@@ -8,8 +8,8 @@ Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.12.0-linux-x86_64.AppImage
-./Janjinha-0.12.0-linux-x86_64.AppImage
+chmod +x Janjinha-0.12.1-linux-x86_64.AppImage
+./Janjinha-0.12.1-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
@@ -74,6 +74,8 @@ O Janjinha limita a fila de quadros antes da codificação e usa blocos de áudi
 
 Os relays comunitários do Iroh conectam os participantes à sala quando necessário. A comunicação da sala é criptografada e transporta presença, catálogo e negociação. O vídeo e o áudio usam a conexão direta WebRTC com auxílio de STUN. O aplicativo dispensa VPN, conta, domínio e hospedagem própria. Alguns NATs, CGNATs ou firewalls podem impedir a conexão direta de mídia. Use `--lan` para montar uma sala na mesma rede e testar sem consultar os serviços externos. [Iroh](https://www.iroh.computer/)
 
+Em redes onde a sala conecta, mas o vídeo falha em `ICE=Failed`, confira se o firewall permite o Janjinha e tente outra rede para isolar o problema. Se a conexão direta continuar indisponível, é possível configurar um servidor TURN próprio ou autorizado nos dois computadores. Defina `JANJINHA_TURN_SERVER` com a URI `turns://USUARIO:SENHA@SERVIDOR:5349` no ambiente antes de abrir o aplicativo. O Janjinha mantém os candidatos diretos e acrescenta a opção de retransmitir mídia via TURN. O modo LAN ignora essa configuração. O instalador não inclui um servidor TURN.
+
 ## Logs e estatísticas
 
 O Janjinha grava automaticamente os eventos de captura, conexão e mídia durante a sessão. O início do log registra a versão do sistema, a sessão gráfica e o compositor, CPU, RAM, GPUs e drivers detectáveis, além das versões dos componentes de captura e áudio. Cada captura registra o perfil solicitado, os elementos usados e os formatos negociados. A recepção registra o codec, o formato de vídeo decodificado, o formato da saída de áudio e as filas cheias. As métricas de RTP indicam perdas, jitter e pedidos de recuperação por faixa quando o backend fornece os dados. Veja ou copie a pasta de logs em **Configurações → Geral**. Os horários do log usam UTC. Os códigos de convite e o conteúdo transmitido ficam fora do log.
@@ -125,12 +127,12 @@ Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os 
 
 ```sh
 python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-plugin /caminho/do/libgstpipewire.so
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.12.0-linux-x86_64.AppImage
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.12.1-linux-x86_64.AppImage
 ```
 
 Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O estágio usa `objdump` para incluir as dependências DLL e os plugins usados. Em seguida, gere o instalador com NSIS.
 
 ```sh
 python3 packaging/windows/stage.py target/release/janjinha.exe /caminho/do/gstreamer Janjinha
-python3 packaging/windows/installer.py Janjinha Janjinha-0.12.0-Windows-x64-Setup.exe
+python3 packaging/windows/installer.py Janjinha Janjinha-0.12.1-Windows-x64-Setup.exe
 ```

@@ -248,10 +248,24 @@ fn find_application_icon(icon_name: Option<&str>, key: &str, label: &str) -> Opt
         if path.is_absolute() && path.is_file() {
             return Some(path.to_path_buf());
         }
-        let name = path.file_stem()?.to_string_lossy().to_lowercase();
+        let name = if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("svg"))
+        {
+            path.file_stem()?.to_string_lossy().to_lowercase()
+        } else {
+            path.file_name()?.to_string_lossy().to_lowercase()
+        };
         if !names.contains(&name) {
             names.push(name);
         }
+    }
+    for alias in match key {
+        "zen" => &["app.zen_browser.zen", "zen-browser", "zen-browser-bin"][..],
+        "spotify" => &["com.spotify.client", "spotify-client"][..],
+        _ => &[],
+    } {
+        names.push((*alias).to_owned());
     }
     let catalog = icon_catalog();
     names
@@ -334,9 +348,9 @@ fn index_icon_directory(directory: &Path, catalog: &mut HashMap<String, PathBuf>
     };
     for path in entries.flatten().map(|entry| entry.path()) {
         if !path.is_file()
-            || !path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+            || !path.extension().is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("png") || extension.eq_ignore_ascii_case("svg")
+            })
         {
             continue;
         }

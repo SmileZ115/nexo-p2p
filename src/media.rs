@@ -30,6 +30,26 @@ use crate::{
 };
 
 pub const STUN: &str = "stun://stun.l.google.com:19302";
+
+pub fn configure_ice(rtc: &gst::Element, lan: bool, log: &Diagnostics) {
+    if lan {
+        return;
+    }
+    rtc.set_property("stun-server", STUN);
+    if let Ok(server) = std::env::var("JANJINHA_TURN_SERVER") {
+        let server = server.trim();
+        if (server.starts_with("turn://") || server.starts_with("turns://"))
+            && rtc.emit_by_name::<bool>("add-turn-server", &[&server])
+        {
+            log.info("ice", "Rota alternativa TURN habilitada para a mídia.");
+        } else {
+            log.warn(
+                "ice",
+                "JANJINHA_TURN_SERVER inválido. Confira a configuração TURN.",
+            );
+        }
+    }
+}
 pub const MAX_PEERS: usize = 8;
 const INVITE_LIFETIME: Duration = Duration::from_secs(600);
 const ENCODER_TIMEOUT: Duration = Duration::from_secs(4);
@@ -148,6 +168,7 @@ pub struct BroadcastOptions {
     pub revision: u64,
     pub preview: bool,
     pub parallel: usize,
+    pub camera_effects: crate::camera::Effects,
 }
 
 #[derive(Clone, Serialize)]
@@ -421,7 +442,7 @@ impl Broadcast {
             )
         };
         let camera_profile = preset(&capture, if gpu { Codec::H264Gpu } else { codec });
-        capture.start_camera(camera_profile)?;
+        capture.start_camera(camera_profile, options.camera_effects)?;
         if let Some(audio::Source::Applications(apps)) = audio.as_ref() {
             log.info(
                 "áudio",
@@ -1194,23 +1215,19 @@ impl Peer {
         quality: ViewQuality,
         video_layer: Option<Preset>,
     ) -> Result<Self> {
-        let stun = if broadcast.lan {
-            String::new()
-        } else {
-            format!(" stun-server={STUN}")
-        };
         let audio = broadcast.audio.as_ref().map(|_| {
             "queue name=audio_in max-size-time=120000000 max-size-bytes=0 max-size-buffers=12 leaky=downstream ! \
              rtpopuspay pt=111 mtu=1200 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=111 ! rtc."
         }).unwrap_or_default();
         let description = format!(
-            "webrtcbin name=rtc bundle-policy=max-bundle latency=80{stun} \
+            "webrtcbin name=rtc bundle-policy=max-bundle latency=80 \
              queue name=video_in max-size-time=180000000 max-size-bytes=0 max-size-buffers=8 leaky=downstream ! {} ! rtc. \
              {audio}",
             codec.rtp_pipeline(),
         );
         let bin = gst::parse::bin_from_description(&description, false)?;
         let rtc = bin.by_name("rtc").context("WebRTC indisponível.")?;
+        configure_ice(&rtc, broadcast.lan, &broadcast.log);
         let mut peer = Self {
             pipeline: broadcast.pipeline.clone(),
             bin,
@@ -1379,7 +1396,7 @@ impl Peer {
             );
             if state == "failed" {
                 log.warn("webrtc", format_args!(
-                    "amigo={} falha na conexão direta. Compare os candidatos ICE e verifique NAT ou firewall se a negociação não avançou.",
+                    "amigo={} nenhum caminho de mídia ICE funcionou. Confira UDP no firewall ou configure TURN.",
                     self.label()
                 ));
             }

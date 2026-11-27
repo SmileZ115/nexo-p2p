@@ -111,6 +111,8 @@ struct Start {
     audio: audio::Source,
     #[serde(skip)]
     prepared: Option<Capture>,
+    #[serde(skip)]
+    camera_effects: camera::Effects,
 }
 
 fn sound_on() -> bool {
@@ -488,6 +490,9 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
         let (plan, options, audio) = if let Some(change) = change {
             let broadcast = session.active(Some(change.id()))?;
             let (mut options, source, old_audio) = broadcast.replacement()?;
+            if matches!(change, SourceChange::Video { .. }) {
+                options.camera_effects = start.camera_effects;
+            }
             match change {
                 SourceChange::Audio { .. } => (CapturePlan::Reopen(source), options, sound),
                 SourceChange::Video { .. } => (select()?, options, old_audio),
@@ -547,6 +552,7 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
                 revision: 0,
                 preview: start.preview,
                 parallel: session.broadcasts.len() + 1,
+                camera_effects: start.camera_effects,
             };
             (select()?, options, sound)
         };

@@ -16,7 +16,7 @@ use gst_webrtc::{
 
 use crate::{
     diagnostics::Diagnostics,
-    media::{self, STUN, rtc_request},
+    media::{self, rtc_request},
     metrics,
     signal::{Kind, Signal},
 };
@@ -211,9 +211,7 @@ impl Viewer {
                 agent.set_property("idle-timeout", 60_000_u32);
             }
         }
-        if !signal.lan {
-            rtc.set_property("stun-server", STUN);
-        }
+        media::configure_ice(&rtc, signal.lan, &log);
         pipeline.add(&rtc)?;
 
         let playback = Arc::new(Playback::default());

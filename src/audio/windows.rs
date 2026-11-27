@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -173,6 +173,7 @@ fn capture_process(
     let result = (|| {
         let state = pipeline.set_state(gst::State::Playing);
         let mut first = true;
+        let mut last_sample = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             while let Some(message) = bus.pop() {
                 match message.view() {
@@ -185,6 +186,7 @@ fn capture_process(
             }
             state.context("Falha ao iniciar WASAPI.")?;
             if let Some(sample) = sink.try_pull_sample(gst::ClockTime::from_mseconds(100)) {
+                last_sample = Instant::now();
                 let mut buffer = sample.buffer_owned().context("Amostra WASAPI vazia.")?;
                 buffer.make_mut().set_pts(gst::ClockTime::NONE);
                 buffer.make_mut().set_dts(gst::ClockTime::NONE);
@@ -198,6 +200,8 @@ fn capture_process(
                     );
                     first = false;
                 }
+            } else if last_sample.elapsed() >= Duration::from_secs(3) {
+                anyhow::bail!("WASAPI ficou 3 s sem entregar amostras. O fluxo será reaberto.");
             }
         }
         Ok(())
