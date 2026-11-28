@@ -1,6 +1,5 @@
+mod avatar;
 mod cues;
-mod native_player;
-mod party;
 mod rooms;
 mod style;
 mod watch;
@@ -31,6 +30,7 @@ use crate::{
 use style::{Icon, bandwidth, icon, palette, popup, stats_header};
 
 enum Event {
+    Avatar(Option<Uuid>, Result<Option<Vec<u8>>>),
     Displays(Vec<display::Display>),
     VideoPrepared(Result<Capture>),
     CameraAvailable(bool),
@@ -67,6 +67,9 @@ struct Desktop {
     camera_effects: camera::Effects,
     change: Option<SourceChange>,
     nick_input: String,
+    avatar_loading: bool,
+    avatar_error: Option<String>,
+    avatar_texture: Option<(egui::Id, egui::TextureHandle)>,
     sound: AudioChoice,
     sources: Vec<audio::App>,
     source_icons: Vec<Option<egui::TextureHandle>>,
@@ -103,6 +106,7 @@ enum AudioChoice {
 }
 
 struct Settings {
+    id: Uuid,
     preferences: Preferences,
     tab: SettingsTab,
     log_input: String,
@@ -176,6 +180,9 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 camera_effects: camera::Effects::default(),
                 change: None,
                 nick_input: String::new(),
+                avatar_loading: false,
+                avatar_error: None,
+                avatar_texture: None,
                 sound: AudioChoice::System,
                 preferences,
                 sources: Vec::new(),
@@ -366,6 +373,27 @@ impl Desktop {
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Event::Avatar(target, result) => {
+                    self.avatar_loading = false;
+                    let update =
+                        |photo: &mut Option<Vec<u8>>, error: &mut Option<String>| match result {
+                            Ok(Some(new_photo)) => {
+                                *photo = Some(new_photo);
+                                *error = None;
+                            }
+                            Ok(None) => {}
+                            Err(failure) => *error = Some(failure.to_string()),
+                        };
+                    if let Some(id) = target {
+                        if let Some(settings) =
+                            self.settings.as_mut().filter(|settings| settings.id == id)
+                        {
+                            update(&mut settings.preferences.avatar, &mut settings.error);
+                        }
+                    } else if self.preferences.nick.is_empty() {
+                        update(&mut self.preferences.avatar, &mut self.avatar_error);
+                    }
+                }
                 Event::Displays(displays) => {
                     self.screens = displays;
                     if !self.screens.iter().any(|display| display.id == self.screen) {
@@ -579,7 +607,6 @@ impl Desktop {
         change: Option<SourceChange>,
     ) {
         self.close_settings(ctx);
-        self.rooms.open = false;
         self.host_error = None;
         self.transmit_open = true;
         self.prepared_video = None;
@@ -931,6 +958,21 @@ impl Desktop {
                 watch::LocalAction::Video(id, kind) => {
                     self.open_capture(ctx, kind, Some(SourceChange::Video { id }))
                 }
+                watch::LocalAction::Quality(id, profile) if !self.capture_busy => {
+                    let start = Start {
+                        preset: "auto".into(),
+                        upload_kbps: self.upload_kbps,
+                        custom: profile,
+                        change: Some(SourceChange::Quality { id }),
+                        ..Default::default()
+                    };
+                    self.capture_busy = true;
+                    let host = self.host.clone();
+                    self.submit(ctx, async move {
+                        Event::Capture(start_broadcast(host, start).await)
+                    });
+                }
+                watch::LocalAction::Quality(..) => {}
                 watch::LocalAction::Stop(id) => {
                     self.host_action(ctx, stop_stream(self.host.clone(), id))
                 }
@@ -967,6 +1009,14 @@ impl Desktop {
         }
     }
 
+    fn choose_avatar(&mut self, ctx: &egui::Context, target: Option<Uuid>) {
+        self.avatar_loading = true;
+        self.submit(
+            ctx,
+            async move { Event::Avatar(target, avatar::choose().await) },
+        );
+    }
+
     fn identity(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette(ctx).background))
@@ -986,6 +1036,12 @@ impl Desktop {
                 );
                 if self.nick_input.is_empty() {
                     input.request_focus();
+                }
+                if avatar::controls(ui, &mut self.preferences.avatar, self.avatar_loading) {
+                    self.choose_avatar(ctx, None);
+                }
+                if let Some(error) = &self.avatar_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 let nick = signal::nickname(&self.nick_input);
                 let enter =
@@ -1009,124 +1065,94 @@ impl Desktop {
             });
     }
 
-    fn dock(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::bottom("dock")
+    fn room_sidebar(&mut self, ctx: &egui::Context) {
+        let colors = palette(ctx);
+        egui::SidePanel::left("room-sidebar")
+            .exact_width(228.0)
+            .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(palette(ctx).mantle)
-                    .stroke(egui::Stroke::new(1.0_f32, palette(ctx).border))
-                    .corner_radius(egui::CornerRadius {
-                        nw: 0,
-                        ne: 0,
-                        sw: 10,
-                        se: 10,
-                    })
-                    .inner_margin(egui::Margin::symmetric(12, 5)),
+                    .fill(colors.mantle)
+                    .stroke(egui::Stroke::new(1.0_f32, colors.border))
+                    .inner_margin(egui::Margin::same(13)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let controls = 5.0 * 28.0 + 6.0 * ui.spacing().item_spacing.x;
-                    let side = (ui.available_width() - controls) / 2.0;
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(side, 28.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.set_min_width(side);
-                            ui.add(
-                                egui::Label::new(RichText::new(&self.preferences.nick).strong())
-                                    .truncate(),
-                            );
-                        },
-                    );
-                    let transmit_hint = match self.status.broadcasts.len() {
-                        0 => "Transmitir".to_owned(),
-                        1 => "Transmitir · 1 ativa".to_owned(),
-                        count => format!("Transmitir · {count} ativas"),
-                    };
-                    let transmit = icon(
-                        ui,
-                        Icon::Broadcast,
-                        &transmit_hint,
-                        self.transmit_open || !self.status.broadcasts.is_empty(),
-                    );
-                    if self.rooms.active() {
-                        self.capture_menu(ui, &transmit);
-                    } else if transmit.clicked() {
-                        self.close_settings(ctx);
-                        self.rooms.open = true;
-                    }
-                    if icon(ui, Icon::Room, "Sala", self.rooms.open).clicked() {
-                        self.transmit_open = false;
-                        self.close_settings(ctx);
-                        self.rooms.open = !self.rooms.open;
-                    }
-                    if icon(
-                        ui,
-                        Icon::Media,
-                        "Mídia · vídeos e músicas",
-                        self.rooms.media_open(),
-                    )
-                    .clicked()
-                    {
-                        self.rooms.toggle_media();
-                    }
-                    if icon(ui, Icon::Settings, "Configurações", self.settings.is_some()).clicked()
-                    {
-                        self.transmit_open = false;
-                        self.rooms.open = false;
-                        self.settings = self.settings.is_none().then(|| Settings {
-                            preferences: self.preferences.clone(),
-                            tab: SettingsTab::default(),
-                            log_input: self
-                                .preferences
-                                .log_directory
-                                .as_ref()
-                                .map_or_else(String::new, |path| {
-                                    path.to_string_lossy().into_owned()
-                                }),
-                            error: None,
-                        });
-                        if self.settings.is_none() {
-                            style::install(ctx, self.preferences.theme);
-                        }
-                    }
-                    let muted = self.watch.muted_all();
-                    if icon(
-                        ui,
-                        if muted { Icon::Muted } else { Icon::Audio },
-                        if muted {
-                            "Reativar som das transmissões"
-                        } else {
-                            "Mutar todas as transmissões"
-                        },
-                        muted,
-                    )
-                    .clicked()
-                    {
-                        self.watch.toggle_mute_all();
-                    }
-                    if self.rooms.active() {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let copied = ui.id().with("convite-copiado");
-                            let recent = ui
-                                .data(|data| data.get_temp::<Instant>(copied))
-                                .is_some_and(|time| time.elapsed() < Duration::from_secs(2));
-                            let label = if recent {
-                                "Convite copiado"
-                            } else {
-                                "Copiar convite"
-                            };
-                            let invite = icon(ui, Icon::Send, label, recent);
-                            if invite.clicked() && self.rooms.copy_invite(ctx) {
-                                ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
-                            }
-                            if recent {
-                                ui.weak("Convite copiado");
-                            }
-                        });
-                    }
-                });
+                egui::TopBottomPanel::bottom("room-profile")
+                    .frame(egui::Frame::NONE)
+                    .show_inside(ui, |ui| {
+                        ui.separator();
+                        ui.add_space(5.0);
+                        self.profile_bar(ui);
+                    });
+                self.rooms.sidebar(ui, &mut self.watch);
             });
+    }
+
+    fn profile_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            avatar::show(
+                ui,
+                &self.preferences.nick,
+                self.preferences.avatar.as_deref(),
+                &mut self.avatar_texture,
+            );
+            let width =
+                (ui.available_width() - 3.0 * (28.0 + ui.spacing().item_spacing.x)).max(0.0);
+            ui.add_sized(
+                [width, 28.0],
+                egui::Label::new(RichText::new(&self.preferences.nick).strong()).truncate(),
+            )
+            .on_hover_text(&self.preferences.nick);
+            let transmit = icon(
+                ui,
+                Icon::Broadcast,
+                "Transmitir",
+                !self.status.broadcasts.is_empty(),
+            );
+            self.capture_menu(ui, &transmit);
+            if icon(ui, Icon::Settings, "Configurações", self.settings.is_some()).clicked() {
+                self.transmit_open = false;
+                self.open_settings(&ctx);
+            }
+            let copied = ui.id().with("convite-copiado");
+            let recent = ui
+                .data(|data| data.get_temp::<Instant>(copied))
+                .is_some_and(|time| time.elapsed() < Duration::from_secs(2));
+            if icon(
+                ui,
+                Icon::Send,
+                if recent {
+                    "Convite copiado"
+                } else {
+                    "Copiar convite"
+                },
+                recent,
+            )
+            .clicked()
+                && self.rooms.copy_invite(&ctx)
+            {
+                ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
+            }
+        });
+    }
+
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        if self.settings.is_some() {
+            self.close_settings(ctx);
+        } else {
+            self.settings = Some(Settings {
+                id: Uuid::new_v4(),
+                preferences: self.preferences.clone(),
+                tab: SettingsTab::default(),
+                log_input: self
+                    .preferences
+                    .log_directory
+                    .as_ref()
+                    .map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
+                error: None,
+            });
+        }
     }
 
     fn capture_menu(&mut self, ui: &mut egui::Ui, button: &egui::Response) {
@@ -1186,6 +1212,7 @@ impl Desktop {
         let mut open = true;
         let mut saved = false;
         let mut prepare_report = false;
+        let mut choose_avatar = false;
         egui::Window::new("Configurações")
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1205,6 +1232,11 @@ impl Desktop {
                     SettingsTab::General => {
                         ui.checkbox(&mut settings.preferences.auto_watch, "Entrar automaticamente nas transmissões da sala");
                         ui.checkbox(&mut settings.preferences.room_sounds, "Sons de entrada e saída");
+                        ui.separator();
+                        ui.label(RichText::new("Rede · TURN opcional").strong());
+                        ui.add(egui::TextEdit::singleline(settings.preferences.turn.get_or_insert_with(String::new))
+                            .password(true).hint_text("turns://usuario:senha@servidor:5349")
+                            .char_limit(2048).desired_width(f32::INFINITY));
                         ui.separator();
                         ui.label(RichText::new("Pasta de logs").strong());
                         if let Some(path) = self.host.log.directory() {
@@ -1231,6 +1263,7 @@ impl Desktop {
                         ui.label(RichText::new("Nick").strong());
                         ui.add(egui::TextEdit::singleline(&mut settings.preferences.nick)
                             .char_limit(24).desired_width(280.0));
+                        choose_avatar = avatar::controls(ui, &mut settings.preferences.avatar, self.avatar_loading);
                     }
                     SettingsTab::Audio => {
                         ui.label(RichText::new("Opus · 48 kHz").strong());
@@ -1254,7 +1287,7 @@ impl Desktop {
                         ui.weak(if cfg!(target_os = "linux") {
                             "Automático usa H.264 por VA-API quando disponível e VP8 nos demais casos."
                         } else {
-                            "Automático usa H.264 por Media Foundation quando disponível e VP8 nos demais casos."
+                            "Automático tenta H.264 por AMD AMF ou Media Foundation e usa VP8 se necessário."
                         });
                     }
                     SettingsTab::Interface => {
@@ -1273,6 +1306,15 @@ impl Desktop {
                         return;
                     };
                     settings.preferences.nick = nick;
+                    if let Some(turn) = &mut settings.preferences.turn {
+                        *turn = turn.trim().to_owned();
+                        if turn.is_empty() {
+                            settings.preferences.turn = None;
+                        } else if !crate::preferences::valid_turn(turn) {
+                            settings.error = Some("Use um endereço TURN válido que comece com turn:// ou turns://.".into());
+                            return;
+                        }
+                    }
                     settings.preferences.log_directory = (!settings.log_input.trim().is_empty())
                         .then(|| PathBuf::from(settings.log_input.trim()));
                     let change = if self.preferences.log_directory != settings.preferences.log_directory
@@ -1296,6 +1338,11 @@ impl Desktop {
                 }
                 if let Some(error) = &settings.error { ui.colored_label(ui.visuals().error_fg_color, error); }
             });
+        if choose_avatar {
+            let id = settings.id;
+            self.choose_avatar(ctx, Some(id));
+            return;
+        }
         if prepare_report {
             self.preparing_report = true;
             let log = self.host.log.clone();
@@ -1458,7 +1505,9 @@ impl eframe::App for Desktop {
             self.prepared_video = None;
         }
         if !self.watch.fullscreen() {
-            self.dock(ctx);
+            if self.rooms.active() {
+                self.room_sidebar(ctx);
+            }
             if let Some(error) = self.seen_failure.as_ref().filter(|_| self.show_failure) {
                 egui::TopBottomPanel::bottom("capture-error").show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -1479,35 +1528,18 @@ impl eframe::App for Desktop {
             )
             .show(ctx, |ui| {
                 if self.rooms.active() {
-                    if !self.watch.fullscreen() {
-                        self.rooms.header(ui);
-                        ui.separator();
-                    }
                     self.watch.show(ui);
-                } else if !self.rooms.open {
-                    let rect = egui::Rect::from_center_size(
-                        ui.available_rect_before_wrap().center(),
-                        Vec2::new(232.0, 34.0),
-                    );
-                    if ui
-                        .put(rect, primary_button(ui, "Criar ou entrar em uma sala"))
-                        .clicked()
-                    {
-                        self.close_settings(ctx);
-                        self.rooms.open = true;
-                    }
+                } else {
+                    self.rooms.menu(ui, &self.preferences.nick);
                 }
             });
         self.watch.show_pip(ctx);
         self.local_actions(ctx);
-        self.rooms
-            .dialog(ctx, &self.preferences.nick, &mut self.watch);
         if self.transmit_open {
             self.transmit_window(ctx);
         }
         self.settings_window(ctx);
         self.report_window(ctx);
-        self.rooms.media_window(ctx);
         ctx.request_repaint_after(Duration::from_millis(300));
     }
 }

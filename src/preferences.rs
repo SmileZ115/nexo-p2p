@@ -95,6 +95,8 @@ impl Theme {
 #[serde(default)]
 pub struct Preferences {
     pub nick: String,
+    pub avatar: Option<Vec<u8>>,
+    pub turn: Option<String>,
     pub hardware: bool,
     pub opus: OpusSettings,
     pub encoder: VideoEncoder,
@@ -109,6 +111,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             nick: String::new(),
+            avatar: None,
+            turn: None,
             hardware: true,
             opus: OpusSettings::default(),
             encoder: VideoEncoder::default(),
@@ -133,6 +137,12 @@ impl Preferences {
     pub fn save(&self) -> io::Result<()> {
         write_config("config.json", self)
     }
+}
+
+pub fn valid_turn(value: &str) -> bool {
+    value.len() <= 2048
+        && url::Url::parse(value)
+            .is_ok_and(|url| matches!(url.scheme(), "turn" | "turns") && url.host_str().is_some())
 }
 
 pub fn read_config<T: serde::de::DeserializeOwned + Default>(file: &str) -> T {

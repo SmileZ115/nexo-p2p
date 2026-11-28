@@ -15,10 +15,10 @@ APP_ID = "io.github.SmileZ115.Janjinha"
 MULTIARCH = "x86_64-linux-gnu"
 NSS_MODULES = ("libsoftokn3.so", "libfreeblpriv3.so", "libfreebl3.so", "libnssdbm3.so", "libnssckbi.so")
 PLUGINS = (
-    "app", "audioconvert", "audiomixer", "audioparsers", "audioresample", "audiotestsrc", "coreelements", "dtls",
-    "faad", "flac", "isomp4", "jpeg", "matroska", "mpg123", "nice", "ogg", "openh264", "opus",
-    "pipewire", "playback", "pulseaudio", "rtp", "rtpmanager", "sctp", "soup", "srtp", "typefindfunctions",
-    "va", "video4linux2", "videoconvertscale", "videofilter", "videoparsersbad", "videorate", "videotestsrc", "volume", "vorbis", "vpx", "wavparse", "webrtc", "ximagesrc",
+    "app", "audioconvert", "audiomixer", "audioresample", "audiotestsrc", "coreelements", "dtls",
+    "jpeg", "nice", "openh264", "opus",
+    "pipewire", "pulseaudio", "rtp", "rtpmanager", "sctp", "srtp", "typefindfunctions",
+    "va", "video4linux2", "videoconvertscale", "videofilter", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx", "webrtc", "ximagesrc",
 )
 # Audio/video servers and the display belong to the desktop session. Their
 # client libraries stay with the host to match the system's own configuration.
@@ -120,8 +120,8 @@ def main():
     pending = [app / "usr/bin/janjinha", app / "usr/libexec/gst-plugin-scanner",
                *(app / "usr/lib/gstreamer-1.0").glob("*.so")]
     seen = set(host_libraries)
-    # The HTTP plugin loads libsoup and GLib loads its TLS backend dynamically.
-    for name in ("libsoup-3.0.so.0", "gio/modules/libgiognutls.so"):
+    # GLib loads the TLS backend dynamically.
+    for name in ("gio/modules/libgiognutls.so",):
         target = app / "usr/lib" / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(lib / name, target)

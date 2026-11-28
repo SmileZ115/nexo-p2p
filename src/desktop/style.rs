@@ -145,7 +145,6 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
 pub enum Icon {
     Broadcast,
     StopBroadcast,
-    Room,
     Settings,
     Pip,
     Focus,
@@ -157,7 +156,6 @@ pub enum Icon {
     WindowMaximize,
     WindowRestore,
     Play,
-    Media,
     Send,
     Audio,
     Muted,
@@ -239,12 +237,6 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             path(&[(5.5, 4.0), (10.5, 9.0)]);
             path(&[(10.5, 4.0), (5.5, 9.0)]);
         }
-        Icon::Room => {
-            painter.circle_stroke(pos(5.7, 4.6), 2.35, stroke);
-            painter.circle_stroke(pos(12.1, 5.1), 1.85, stroke);
-            curve([(0.9, 14.1), (0.9, 8.0), (10.5, 8.0), (10.5, 14.1)]);
-            curve([(11.0, 9.5), (13.3, 9.1), (15.3, 11.0), (15.3, 13.4)]);
-        }
         Icon::Settings => {
             let center = pos(8.0, 8.0);
             let mut gear = Vec::with_capacity(25);
@@ -291,15 +283,6 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 color,
                 Stroke::NONE,
             ));
-        }
-        Icon::Media => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![pos(1.5, 3.5), pos(8.0, 8.0), pos(1.5, 12.5)],
-                color,
-                Stroke::NONE,
-            ));
-            path(&[(10.5, 4.0), (10.5, 12.0)]);
-            path(&[(14.0, 4.0), (14.0, 12.0)]);
         }
         Icon::Send => {
             path(&[

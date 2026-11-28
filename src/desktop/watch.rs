@@ -12,7 +12,7 @@ use crate::{
     diagnostics::Diagnostics,
     display::Kind as CaptureKind,
     media::BroadcastStatus,
-    quality::{Resolution, ViewFps, ViewQuality, ViewSource},
+    quality::{Resolution, VideoProfile},
     room::StreamKey,
     signal::{Kind, Signal},
     viewer::Viewer,
@@ -32,27 +32,15 @@ struct Connection {
 }
 
 pub enum WatchEvent {
-    Join {
-        key: StreamKey,
-        quality: ViewQuality,
-    },
-    Answer {
-        tile: Uuid,
-        code: String,
-    },
-    Left {
-        tile: Uuid,
-        retry: bool,
-    },
+    Join { key: StreamKey },
+    Answer { tile: Uuid, code: String },
+    Left { tile: Uuid, retry: bool },
     Failed(Uuid),
-    Quality {
-        tile: Uuid,
-        quality: ViewQuality,
-    },
 }
 
 pub(super) enum LocalAction {
     Audio(Uuid),
+    Quality(Uuid, Option<VideoProfile>),
     Video(Uuid, CaptureKind),
     Stop(Uuid),
     RemoveViewer(Uuid, Uuid),
@@ -71,7 +59,6 @@ pub struct WatchGrid {
     events: Vec<WatchEvent>,
     local_actions: Vec<LocalAction>,
     camera_available: bool,
-    mute_all: bool,
 }
 
 struct Stream {
@@ -82,8 +69,6 @@ struct Stream {
     texture: Option<egui::TextureHandle>,
     volume: u32,
     muted: bool,
-    mute_all: bool,
-    quality: ViewQuality,
     collapsed: bool,
     volume_open: bool,
 }
@@ -91,7 +76,6 @@ struct Stream {
 struct Remote {
     key: StreamKey,
     request: Option<Uuid>,
-    video: Option<ViewSource>,
 }
 
 enum State {
@@ -112,7 +96,7 @@ enum LayoutMode {
 }
 
 enum Action {
-    Join(StreamKey, ViewQuality),
+    Join(StreamKey),
     Collapse(Uuid, bool),
     Maximize(Uuid),
     Grid,
@@ -121,7 +105,6 @@ enum Action {
     Reorder { from: Uuid, to: Uuid },
     Leave(Uuid),
     Retry(Uuid),
-    Quality(Uuid, ViewQuality),
     Local(LocalAction),
 }
 
@@ -141,7 +124,6 @@ impl WatchGrid {
             events: Vec::new(),
             local_actions: Vec::new(),
             camera_available: false,
-            mute_all: false,
         }
     }
 
@@ -172,8 +154,6 @@ impl WatchGrid {
                     texture: None,
                     volume: 0,
                     muted: true,
-                    mute_all: self.mute_all,
-                    quality: ViewQuality::Original,
                     collapsed: false,
                     volume_open: false,
                 });
@@ -189,7 +169,6 @@ impl WatchGrid {
             };
             if let Some(live) = catalogue.iter().find(|live| live.key == remote.key) {
                 stream.name.clone_from(&live.name);
-                remote.video = live.video;
                 true
             } else {
                 close(
@@ -213,15 +192,12 @@ impl WatchGrid {
                 remote: Some(Remote {
                     key: live.key,
                     request: None,
-                    video: live.video,
                 }),
                 name: live.name.clone(),
                 connection: State::Idle,
                 texture: None,
                 volume: 100,
                 muted: false,
-                mute_all: self.mute_all,
-                quality: ViewQuality::Original,
                 collapsed: false,
                 volume_open: false,
             });
@@ -259,7 +235,7 @@ impl WatchGrid {
                         stream.request() == Some(message.tile)
                             && matches!(stream.connection, State::Negotiating)
                     }) {
-                        viewer.set_volume(stream.volume, stream.muted || stream.mute_all);
+                        viewer.set_volume(stream.volume, stream.muted);
                         stream.connection = State::Watching {
                             viewer: Box::new(viewer),
                         };
@@ -576,7 +552,7 @@ impl WatchGrid {
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Local(action) => self.queue_local_action(action),
-            Action::Join(key, quality) => self.events.push(WatchEvent::Join { key, quality }),
+            Action::Join(key) => self.events.push(WatchEvent::Join { key }),
             Action::Collapse(id, collapsed) => {
                 if let Some(stream) = self.streams.iter_mut().find(|stream| stream.id == id) {
                     stream.collapsed = collapsed;
@@ -636,19 +612,6 @@ impl WatchGrid {
                 if let (Some(start), Some(end)) = (start, end) {
                     let stream = self.streams.remove(start);
                     self.streams.insert(end, stream);
-                }
-            }
-            Action::Quality(tile, quality) => {
-                if let Some(request) = self
-                    .streams
-                    .iter()
-                    .find(|stream| stream.id == tile)
-                    .and_then(Stream::request)
-                {
-                    self.events.push(WatchEvent::Quality {
-                        tile: request,
-                        quality,
-                    });
                 }
             }
             Action::Leave(id) | Action::Retry(id) => {
@@ -731,7 +694,7 @@ impl WatchGrid {
             < MAX_STREAMS
     }
 
-    pub fn start_remote(&mut self, key: StreamKey, request: Uuid, quality: ViewQuality) {
+    pub fn start_remote(&mut self, key: StreamKey, request: Uuid) {
         if let Some(stream) = self.streams.iter_mut().find(|stream| {
             stream
                 .remote
@@ -740,23 +703,10 @@ impl WatchGrid {
         }) {
             stream.remote.as_mut().unwrap().request = Some(request);
             stream.connection = State::Joining;
-            stream.quality = quality;
         }
     }
 
-    pub fn muted_all(&self) -> bool {
-        self.mute_all
-    }
-
-    pub fn toggle_mute_all(&mut self) {
-        self.mute_all = !self.mute_all;
-        for stream in &mut self.streams {
-            stream.mute_all = self.mute_all;
-            stream.apply_volume();
-        }
-    }
-
-    pub fn reconnect_remote(&mut self, current: Uuid, next: Uuid, quality: ViewQuality) {
+    pub fn reconnect_remote(&mut self, current: Uuid, next: Uuid) {
         let Some(stream) = self
             .streams
             .iter_mut()
@@ -769,7 +719,6 @@ impl WatchGrid {
             std::mem::replace(&mut stream.connection, State::Joining),
         );
         stream.remote.as_mut().unwrap().request = Some(next);
-        stream.quality = quality;
         stream.texture = None;
     }
 
@@ -829,9 +778,7 @@ impl Stream {
     }
 
     fn watch_action(&self) -> Option<Action> {
-        self.remote
-            .as_ref()
-            .map(|remote| Action::Join(remote.key, self.quality))
+        self.remote.as_ref().map(|remote| Action::Join(remote.key))
     }
 
     fn request(&self) -> Option<Uuid> {
@@ -967,14 +914,6 @@ impl Stream {
                     .local_menu(ui, status, camera_available)
                     .map(Action::Local);
             } else {
-                ui.menu_button("Qualidade", |ui| {
-                    let limits = ui.id().with("limites");
-                    if let Some(quality) = self.quality_menu(ui, limits) {
-                        ui.data_mut(|data| data.remove::<ViewQuality>(limits));
-                        ui.close_menu();
-                        action = Some(Action::Quality(self.id, quality));
-                    }
-                });
                 ui.menu_button("Estatísticas", |ui| self.stats(ui));
             }
         });
@@ -1022,6 +961,49 @@ impl Stream {
             action = Some(LocalAction::Audio(id));
             ui.close_menu();
         }
+        ui.menu_button("Qualidade da transmissão", |ui| {
+            let mut profile = ui
+                .data(|data| data.get_temp::<VideoProfile>(ui.id()))
+                .unwrap_or(VideoProfile {
+                    resolution: Resolution::ALL
+                        .into_iter()
+                        .rfind(|r| r.dimensions().1 <= status.preset.height)
+                        .unwrap_or(Resolution::P360),
+                    fps: status.preset.fps,
+                    kbps: status.target_kbps,
+                });
+            egui::ComboBox::from_id_salt("resolução")
+                .selected_text(profile.resolution.label())
+                .show_ui(ui, |ui| {
+                    for resolution in Resolution::ALL {
+                        ui.selectable_value(
+                            &mut profile.resolution,
+                            resolution,
+                            resolution.label(),
+                        );
+                    }
+                });
+            ui.add(egui::Slider::new(&mut profile.fps, 30..=60).text("FPS alvo"));
+            ui.add(
+                egui::Slider::new(&mut profile.kbps, 420..=30_000)
+                    .step_by(100.0)
+                    .suffix(" kb/s"),
+            );
+            let profile_id = ui.id();
+            ui.data_mut(|data| data.insert_temp(profile_id, profile));
+            ui.horizontal(|ui| {
+                if ui.button("Aplicar").clicked() {
+                    action = Some(LocalAction::Quality(id, Some(profile)));
+                }
+                if ui.button("Automática").clicked() {
+                    action = Some(LocalAction::Quality(id, None));
+                }
+            });
+            if matches!(action, Some(LocalAction::Quality(..))) {
+                ui.data_mut(|data| data.remove::<VideoProfile>(profile_id));
+                ui.close_menu();
+            }
+        });
         ui.menu_button("Estatísticas", |ui| broadcast_stats(ui, status));
         if !status.peers.is_empty() {
             ui.menu_button("Espectadores", |ui| {
@@ -1193,61 +1175,9 @@ impl Stream {
             });
     }
 
-    fn quality_menu(&self, ui: &mut egui::Ui, id: egui::Id) -> Option<ViewQuality> {
-        ui.set_min_width(205.0);
-        let mut selected = None;
-        ui.horizontal(|ui| {
-            for option in [ViewQuality::Original, ViewQuality::Economy] {
-                if ui
-                    .selectable_label(self.quality == option, option.label())
-                    .clicked()
-                {
-                    selected = Some(option);
-                }
-            }
-        });
-        if selected.is_some() {
-            return selected.filter(|option| *option != self.quality);
-        }
-        let limits = self.remote.as_ref()?.video?;
-        let draft = ui
-            .data(|data| data.get_temp::<ViewQuality>(id))
-            .unwrap_or(self.quality);
-        let (mut resolution, mut fps) = match draft {
-            ViewQuality::Custom { resolution, fps } => (resolution, fps),
-            _ => (None, None),
-        };
-        ui.separator();
-        ui.label("Resolução máxima");
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut resolution, None, "Da fonte");
-            for option in Resolution::ALL {
-                let (width, height) = option.dimensions();
-                if width < limits.width || height < limits.height {
-                    ui.selectable_value(&mut resolution, Some(option), option.label());
-                }
-            }
-        });
-        ui.label("FPS máximo");
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut fps, None, "Da fonte");
-            for option in ViewFps::ALL {
-                if option.value() < limits.fps {
-                    ui.selectable_value(&mut fps, Some(option), option.value().to_string());
-                }
-            }
-        });
-        let custom = ViewQuality::Custom { resolution, fps };
-        ui.data_mut(|data| data.insert_temp(id, custom));
-        let enabled = (resolution.is_some() || fps.is_some()) && custom != self.quality;
-        ui.add_enabled(enabled, primary_button(ui, "Aplicar limites"))
-            .clicked()
-            .then_some(custom)
-    }
-
     fn apply_volume(&self) {
         if let Some(viewer) = self.viewer() {
-            viewer.set_volume(self.volume, self.muted || self.mute_all);
+            viewer.set_volume(self.volume, self.muted);
         }
     }
 

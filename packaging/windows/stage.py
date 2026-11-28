@@ -10,11 +10,11 @@ import subprocess
 
 PROJECT = Path(__file__).resolve().parents[2]
 PLUGINS = (
-    "app", "audioconvert", "audiomixer", "audioparsers", "audioresample", "audiotestsrc", "coreelements", "d3d11",
-    "dtls", "flac", "isomp4", "jpeg", "matroska", "mediafoundation", "mpg123", "nice", "ogg",
-    "openh264", "opus", "playback", "rtp", "rtpmanager", "sctp", "soup", "srtp", "typefindfunctions",
-    "videoconvertscale", "videofilter", "videoparsersbad", "videorate", "videotestsrc", "volume", "vorbis", "vpx",
-    "wasapi", "wasapi2", "wavparse", "webrtc",
+    "amfcodec", "app", "audioconvert", "audiomixer", "audioresample", "audiotestsrc", "coreelements", "d3d11",
+    "dtls", "jpeg", "mediafoundation", "nice", "ogg",
+    "openh264", "opus", "rtp", "rtpmanager", "sctp", "srtp", "typefindfunctions",
+    "videoconvertscale", "videofilter", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx",
+    "wasapi", "wasapi2", "webrtc",
 )
 
 
@@ -45,10 +45,7 @@ def main():
     tls = destination / "lib/gio/modules/gioopenssl.dll"
     tls.parent.mkdir(parents=True)
     shutil.copy2(args.gstreamer / "lib/gio/modules/gioopenssl.dll", tls)
-    soup = destination / "soup-3.0-0.dll"
-    shutil.copy2(available[soup.name], soup)
-    pending.extend((tls, soup))
-    copied.add(soup.name)
+    pending.append(tls)
     external = set()
     while pending:
         binary = pending.pop()

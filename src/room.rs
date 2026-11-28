@@ -25,12 +25,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{
-    diagnostics::Diagnostics,
-    quality::{ViewQuality, ViewSource},
-    shared_video::{self, Playback, Snapshot},
-    signal,
-};
+use crate::{diagnostics::Diagnostics, signal};
 
 const LINK_PREFIX: &str = "janjinha://sala/2/";
 const LEGACY_LINK_PREFIX: &str = "janjinha://sala/1/";
@@ -52,8 +47,6 @@ pub struct LiveStream {
     #[serde(default)]
     pub revision: u64,
     pub title: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video: Option<ViewSource>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -75,8 +68,6 @@ pub enum PeerMessage {
     Watch {
         stream: Uuid,
         request: Uuid,
-        #[serde(default)]
-        quality: ViewQuality,
     },
     Offer {
         stream: Uuid,
@@ -102,24 +93,10 @@ pub enum PeerMessage {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RoomEvent {
-    Welcome {
-        id: Uuid,
-        title: String,
-    },
-    State {
-        members: Vec<Member>,
-        #[serde(default)]
-        video_supported: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        video: Option<Snapshot>,
-    },
-    Peer {
-        from: Uuid,
-        message: PeerMessage,
-    },
-    Denied {
-        message: String,
-    },
+    Welcome { id: Uuid, title: String },
+    State { members: Vec<Member> },
+    Peer { from: Uuid, message: PeerMessage },
+    Denied { message: String },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -134,9 +111,8 @@ enum Command {
         to: Uuid,
         message: PeerMessage,
     },
-    Video {
-        action: shared_video::Action,
-    },
+    #[serde(other)]
+    Ignored,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -499,12 +475,6 @@ impl Room {
             .map_err(|_| anyhow::anyhow!("A conexão com a sala está indisponível."))
     }
 
-    pub fn video(&self, action: shared_video::Action) -> Result<()> {
-        self.tx
-            .try_send(Command::Video { action })
-            .map_err(|_| anyhow!("A conexão com a sala está indisponível."))
-    }
-
     pub fn event(&mut self) -> Option<RoomEvent> {
         self.rx.try_recv().ok()
     }
@@ -687,11 +657,8 @@ async fn serve(
     )]);
     let (events, mut remote) = mpsc::channel(QUEUE);
     let mut peers = JoinSet::new();
-    let mut video: Option<Playback> = None;
-    let mut sync_video = tokio::time::interval(Duration::from_secs(5));
     loop {
         let changed = tokio::select! {
-            _ = sync_video.tick() => video.as_ref().is_some_and(|video| video.snapshot().playing),
             incoming = endpoint.accept() => {
                 let Some(incoming) = incoming else { break; };
                 if peers.len() >= MAX_MEMBERS - 1 {
@@ -709,7 +676,6 @@ async fn serve(
             result = peers.join_next(), if !peers.is_empty() => {
                 if let Some(Ok(id)) = result {
                     let removed = people.remove(&id).is_some();
-                    if let Some(video) = &mut video { video.remove_member(id); }
                     if removed { log.info("sala", "Um participante saiu."); }
                     removed
                 } else { false }
@@ -723,17 +689,17 @@ async fn serve(
                             true
                         } else { false }
                     }
-                    Some(Remote::Command { id, command }) => apply(&mut people, &mut video, local_id, id, command),
+                    Some(Remote::Command { id, command }) => apply(&mut people, id, command),
                     None => break,
                 }
             }
             command = inbox.recv() => {
                 let Some(command) = command else { break; };
-                apply(&mut people, &mut video, local_id, local_id, command)
+                apply(&mut people, local_id, command)
             }
         };
         if changed {
-            while !publish_members(&mut people, video.as_ref()) {}
+            while !publish_members(&mut people) {}
             if !people.contains_key(&local_id) {
                 break;
             }
@@ -741,43 +707,12 @@ async fn serve(
     }
 }
 
-fn apply(
-    people: &mut BTreeMap<Uuid, Participant>,
-    video: &mut Option<Playback>,
-    owner: Uuid,
-    sender: Uuid,
-    command: Command,
-) -> bool {
+fn apply(people: &mut BTreeMap<Uuid, Participant>, sender: Uuid, command: Command) -> bool {
     if !people.contains_key(&sender) {
         return false;
     }
     match command {
-        Command::Video { action } => match action {
-            shared_video::Action::Load { url, controls } if sender == owner => {
-                let Ok(source) = shared_video::Source::parse(&url) else {
-                    return false;
-                };
-                *video = Some(Playback::new(source, controls));
-                true
-            }
-            shared_video::Action::Close { id }
-                if sender == owner
-                    && video
-                        .as_ref()
-                        .is_some_and(|video| video.snapshot().id == id) =>
-            {
-                *video = None;
-                true
-            }
-            shared_video::Action::Block { member, .. }
-                if member == owner || !people.contains_key(&member) =>
-            {
-                false
-            }
-            action => video
-                .as_mut()
-                .is_some_and(|video| video.apply(sender, sender == owner, action)),
-        },
+        Command::Ignored => false,
         Command::Publish { mut streams, nick } => {
             streams.truncate(MAX_STREAMS_PER_MEMBER);
             for stream in &mut streams {
@@ -821,15 +756,12 @@ fn apply(
     }
 }
 
-fn publish_members(people: &mut BTreeMap<Uuid, Participant>, video: Option<&Playback>) -> bool {
+fn publish_members(people: &mut BTreeMap<Uuid, Participant>) -> bool {
     let members: Vec<_> = people.values().map(|peer| peer.member.clone()).collect();
-    let video = video.map(Playback::snapshot);
     people.retain(|_, peer| {
         peer.outbox
             .try_send(RoomEvent::State {
                 members: members.clone(),
-                video_supported: true,
-                video: video.clone(),
             })
             .is_ok()
     });
@@ -954,74 +886,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_video_permissions_and_late_joiners_are_synchronized() -> Result<()> {
-        use crate::shared_video::Action;
-        let log = Diagnostics::default();
-        let mut host = Room::create("Filme".into(), "Lia".into(), true, log.clone()).await?;
-        let invite = host.invite_link()?;
-        let mut guest = Room::join(invite.clone(), "Ana".into(), true, log.clone()).await?;
-        let guest_id = guest.id;
-        host.video(Action::Load {
-            url: "https://youtu.be/dQw4w9WgXcQ".into(),
-            controls: true,
-        })?;
-        let RoomEvent::State {
-            video: Some(video), ..
-        } = next(&mut guest, |event| {
-            matches!(event, RoomEvent::State { video: Some(_), .. })
-        })
-        .await
-        else {
-            unreachable!()
-        };
-        let id = video.id;
-        guest.video(Action::Seek { id, seconds: 52.0 })?;
-        next(&mut host, |event| {
-            matches!(event, RoomEvent::State { video: Some(video), .. }
-            if video.id == id && video.position == 52.0)
-        })
-        .await;
-
-        host.video(Action::Block {
-            id,
-            member: guest_id,
-            blocked: true,
-        })?;
-        next(&mut guest, |event| {
-            matches!(event, RoomEvent::State { video: Some(video), .. }
-            if video.id == id && video.blocked.contains(&guest_id))
-        })
-        .await;
-        guest.video(Action::Seek { id, seconds: 95.0 })?;
-        guest.video(Action::Controls { id, enabled: false })?;
-        guest.publish(vec![], "Ana 2");
-        let state = next(&mut host, |event| {
-            matches!(event, RoomEvent::State { members, .. }
-            if members.iter().any(|member| member.id == guest.id && member.nick == "Ana 2"))
-        })
-        .await;
-        assert!(matches!(state, RoomEvent::State { video: Some(video), .. }
-            if video.position == 52.0 && video.controls));
-
-        host.video(Action::Controls { id, enabled: false })?;
-        host.video(Action::Rate { id, rate: 1.5 })?;
-        next(&mut host, |event| {
-            matches!(event, RoomEvent::State { video: Some(video), .. }
-            if video.id == id && !video.controls && video.rate == 1.5)
-        })
-        .await;
-        let mut late = Room::join(invite, "Bia".into(), true, log).await?;
-        let state = next(&mut late, |event| {
-            matches!(event, RoomEvent::State { video: Some(_), .. })
-        })
-        .await;
-        assert!(matches!(state, RoomEvent::State { video: Some(video), .. }
-            if video.id == id && video.position == 52.0 && video.rate == 1.5
-                && !video.can_control(late.id, false)));
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn one_link_shows_existing_and_new_broadcasts_and_routes_only_to_the_target() -> Result<()>
     {
         let log = Diagnostics::default();
@@ -1031,7 +895,6 @@ mod tests {
             id: Uuid::new_v4(),
             title: "Tela".into(),
             revision: 0,
-            video: None,
         };
         host.publish(vec![first.clone()], "Lia");
         next(&mut host, |packet| matches!(packet, RoomEvent::State { members, .. } if members[0].streams.contains(&first))).await;
@@ -1043,7 +906,6 @@ mod tests {
             id: Uuid::new_v4(),
             title: "Filme".into(),
             revision: 0,
-            video: None,
         };
         ana.publish(vec![second.clone()], "Ana");
         next(&mut bia, |packet| matches!(packet, RoomEvent::State { members, .. } if members.iter().any(|item| item.id == ana.id && item.streams.contains(&second)))).await;
@@ -1054,7 +916,6 @@ mod tests {
             PeerMessage::Watch {
                 stream: second.id,
                 request,
-                quality: ViewQuality::Original,
             },
         )?;
         next(&mut ana, |packet| matches!(packet, RoomEvent::Peer { from, message: PeerMessage::Watch { stream, request: id, .. } }

@@ -25,7 +25,7 @@ use crate::{
     metrics::{self, Metrics, Sample},
     preferences::{OpusMode, OpusSettings, VideoEncoder},
     preview::Preview,
-    quality::{Adaptive, Performance, Quality, ViewQuality, smaller_profile},
+    quality::{Adaptive, Performance, Quality, smaller_profile},
     signal::{Kind, Signal},
 };
 
@@ -36,18 +36,25 @@ pub fn configure_ice(rtc: &gst::Element, lan: bool, log: &Diagnostics) {
         return;
     }
     rtc.set_property("stun-server", STUN);
-    if let Ok(server) = std::env::var("JANJINHA_TURN_SERVER") {
-        let server = server.trim();
-        if (server.starts_with("turn://") || server.starts_with("turns://"))
-            && rtc.emit_by_name::<bool>("add-turn-server", &[&server])
+    let settings: crate::preferences::Preferences = crate::preferences::read_config("config.json");
+    let turn = std::env::var("JANJINHA_TURN_SERVER")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or(settings.turn);
+    if let Some(turn) = turn {
+        let turn = turn.trim();
+        if crate::preferences::valid_turn(turn)
+            && rtc.emit_by_name::<bool>("add-turn-server", &[&turn])
         {
             log.info("ice", "Rota alternativa TURN habilitada para a mídia.");
         } else {
-            log.warn(
-                "ice",
-                "JANJINHA_TURN_SERVER inválido. Confira a configuração TURN.",
-            );
+            log.warn("ice", "Configuração TURN inválida ou recusada pelo WebRTC.");
         }
+    } else {
+        log.info(
+            "ice",
+            "Mídia direta por STUN · nenhum servidor TURN configurado.",
+        );
     }
 }
 pub const MAX_PEERS: usize = 8;
@@ -130,9 +137,7 @@ pub struct Broadcast {
     pipeline: gst::Pipeline,
     video: gst::Element,
     audio: Option<gst::Element>,
-    raw_video: gst::Element,
-    video_layers: Vec<VideoLayer>,
-    rate_limit: Option<RateLimit>,
+    rate_limit: RateLimit,
     setup: BroadcastOptions,
     captured_audio: Option<audio::Source>,
     codec: Codec,
@@ -147,7 +152,7 @@ pub struct Broadcast {
     target: Target,
     audio_source: &'static str,
     nick: String,
-    adaptive: Option<Adaptive>,
+    adaptive: Adaptive,
     app_audio: Option<audio::AppCapture>,
     _capture: Option<Capture>,
     started: Instant,
@@ -201,7 +206,6 @@ pub struct PeerStatus {
     #[serde(skip)]
     pub network: metrics::Network,
     pub nick: Option<String>,
-    pub quality: ViewQuality,
 }
 
 struct Peer {
@@ -217,8 +221,6 @@ struct Peer {
     answered_at: Option<Instant>,
     last_state: &'static str,
     last_ice_state: Option<WebRTCICEConnectionState>,
-    quality: ViewQuality,
-    video_layer: Option<Preset>,
     last_stats: Instant,
     slow_connection_reported: bool,
     ended_at: Option<Instant>,
@@ -228,15 +230,6 @@ struct Peer {
     congested: bool,
     video_source: gst::Element,
     nick: Option<String>,
-}
-
-struct VideoLayer {
-    pipeline: gst::Pipeline,
-    source: gst::Element,
-    bin: gst::Bin,
-    tee: gst::Element,
-    pad: Option<gst::Pad>,
-    preset: Preset,
 }
 
 struct FrameRate {
@@ -418,7 +411,7 @@ impl Broadcast {
         let gpu = !test
             && options.encoder == VideoEncoder::Automatic
             && options.hardware
-            && h264_encoder(PRESETS[1]).is_some();
+            && !hardware_encoders(PRESETS[1]).is_empty();
         let codec = if options.encoder == VideoEncoder::OpenH264 {
             Codec::OpenH264
         } else {
@@ -483,9 +476,9 @@ impl Broadcast {
         let audio_label = audio.as_ref().map_or("sem áudio", |source| {
             if test { "tom de teste" } else { source.label() }
         });
-        let open = |capture: &Capture, codec, preset| {
+        let open = |capture: &Capture, codec, preset, encoder: Option<String>| {
             let video = video_source(capture, preset, codec)?;
-            let encoder = encoder_pipeline(codec, preset, threads)?;
+            let encoder = encoder.map_or_else(|| encoder_pipeline(codec, preset, threads), Ok)?;
             Self::open(
                 &video,
                 &encoder,
@@ -501,28 +494,37 @@ impl Broadcast {
         };
         let mut accelerated = None;
         if gpu {
-            match open(&capture, Codec::H264Gpu, preset(&capture, Codec::H264Gpu)) {
-                Ok(broadcast) => accelerated = Some(broadcast),
-                Err(error) => {
-                    log.warn(
-                        "vídeo",
-                        format_args!(
-                            "Falha ao iniciar H.264 na GPU · {error:#} · tentando VP8 na CPU"
-                        ),
-                    );
-                    #[cfg(target_os = "linux")]
-                    capture.refresh_remote()?;
+            let profile = preset(&capture, Codec::H264Gpu);
+            for encoder in hardware_encoders(profile) {
+                let factory = encoder
+                    .split_ascii_whitespace()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                match open(&capture, Codec::H264Gpu, profile, Some(encoder)) {
+                    Ok(broadcast) => {
+                        accelerated = Some(broadcast);
+                        break;
+                    }
+                    Err(error) => {
+                        log.warn(
+                            "vídeo",
+                            format_args!("Não foi possível iniciar {factory} · {error:#}"),
+                        );
+                        #[cfg(target_os = "linux")]
+                        capture.refresh_remote()?;
+                    }
                 }
             }
         }
         let mut broadcast = match accelerated {
             Some(broadcast) => broadcast,
-            None => open(&capture, codec, preset(&capture, codec))?,
+            None => open(&capture, codec, preset(&capture, codec), None)?,
         };
         let preset = broadcast.preset;
         broadcast.requested = requested(broadcast.codec);
-        broadcast.adaptive = Adaptive::new(options.quality, preset.kbps);
-        if let Some(adaptive) = &broadcast.adaptive {
+        if broadcast.adaptive.network {
+            let adaptive = &broadcast.adaptive;
             log.info("desempenho", format_args!(
                 "Automático · núcleos disponíveis={threads} · perfil={} · upload={} · vídeo={} kb/s",
                 preset.id,
@@ -566,10 +568,22 @@ impl Broadcast {
         options: &BroadcastOptions,
         log: Diagnostics,
     ) -> Result<Self> {
-        let download = if cfg!(windows) && matches!(codec, Codec::H264Gpu) {
-            "d3d11download ! "
+        #[cfg(not(windows))]
+        let d3d_capture = false;
+        #[cfg(windows)]
+        let d3d_capture = matches!(capture.display.target, Target::Windows { .. });
+        let (scaler, encoder_input, preview_input) = if d3d_capture {
+            (
+                "d3d11convert",
+                if matches!(codec, Codec::H264Gpu) {
+                    "d3d11download ! "
+                } else {
+                    "d3d11download ! videoconvert ! video/x-raw,format=I420 ! "
+                },
+                "d3d11convert ! video/x-raw(memory:D3D11Memory),format=BGRA,width=(int)[1,960] ! d3d11download ! ",
+            )
         } else {
-            ""
+            ("videoconvertscale", "", "")
         };
         let audio_branch = audio_pipeline.map_or_else(String::new, |source| {
             let opus = options.opus;
@@ -587,20 +601,10 @@ impl Broadcast {
                 opus.kbps * 1000,
             )
         });
-        let automatic = matches!(options.quality, Quality::Auto { .. });
-        let main_profile = if automatic {
-            let scaler = if download.is_empty() {
-                "videoconvertscale"
-            } else {
-                "d3d11convert"
-            };
-            format!(
-                "{scaler} ! capsfilter name=main_size caps={} ! ",
-                main_caps(preset, codec),
-            )
-        } else {
-            String::new()
-        };
+        let main_profile = format!(
+            "{scaler} ! capsfilter name=main_size caps={} ! {encoder_input}",
+            main_caps(preset, d3d_capture),
+        );
         let description = format!(
             "{video} ! tee name=raw_video ! \
              queue name=encoder_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
@@ -608,7 +612,7 @@ impl Broadcast {
              queue max-size-buffers=2 leaky=downstream ! fakesink sync=false async=false \
              raw_video. ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
              valve name=preview_gate drop=true drop-mode=forward-sticky-events ! \
-             {download}videoconvertscale ! video/x-raw,format=RGBA,width=(int)[1,960],pixel-aspect-ratio=1/1 ! \
+             {preview_input}videoconvertscale ! video/x-raw,format=RGBA,width=(int)[1,960],pixel-aspect-ratio=1/1 ! \
              appsink name=preview_frames max-buffers=1 drop=true sync=false async=false enable-last-sample=false wait-on-eos=false \
              {audio_branch}",
         );
@@ -688,15 +692,11 @@ impl Broadcast {
         }
         // A desktop or camera can send variable-rate video even with a fixed
         // target. Keep the source caps and pace the encoder on the buffer PTS.
-        let rate_limit = if automatic {
-            let pad = pipeline
-                .by_name("encoder_queue")
-                .and_then(|queue| queue.static_pad("src"))
-                .context("Fila do codificador indisponível.")?;
-            Some(limit_frame_rate(&pad, None)?)
-        } else {
-            None
-        };
+        let pad = pipeline
+            .by_name("encoder_queue")
+            .and_then(|queue| queue.static_pad("src"))
+            .context("Fila do codificador indisponível.")?;
+        let rate_limit = limit_frame_rate(&pad, d3d_capture.then_some(preset.fps))?;
         let video = pipeline.by_name("video").context("Vídeo indisponível.")?;
         let metrics = Metrics::attach(&pipeline, &video)?;
         let preview = Preview::attach(&pipeline, options.preview)?;
@@ -705,10 +705,6 @@ impl Broadcast {
             title: options.title.clone(),
             video,
             audio: pipeline.by_name("audio"),
-            raw_video: pipeline
-                .by_name("raw_video")
-                .context("Vídeo bruto indisponível.")?,
-            video_layers: Vec::new(),
             rate_limit,
             setup: options.clone(),
             captured_audio: audio.cloned(),
@@ -725,7 +721,7 @@ impl Broadcast {
             target: capture.display.target,
             audio_source,
             nick: options.nick.clone(),
-            adaptive: None,
+            adaptive: Adaptive::new(options.quality, preset.kbps),
             app_audio: None,
             _capture: None,
             started: Instant::now(),
@@ -818,24 +814,6 @@ impl Broadcast {
                         );
                         continue;
                     }
-                    if let Some(layer) = self.video_layers.iter().find(|layer| {
-                        error.src().is_some_and(|src| {
-                            src == layer.bin.upcast_ref::<gst::Object>()
-                                || src.has_as_ancestor(&layer.bin)
-                        })
-                    }) {
-                        let preset = layer.preset;
-                        self.log.warn(
-                            "vídeo",
-                            format_args!(
-                                "Falha no perfil {}×{} a {} fps · {gst_error}",
-                                preset.width, preset.height, preset.fps,
-                            ),
-                        );
-                        self.peers.retain(|peer| peer.video_layer != Some(preset));
-                        self.release_unused_layers();
-                        continue;
-                    }
                     self.log.warn(
                         "gstreamer",
                         format_args!(
@@ -895,13 +873,16 @@ impl Broadcast {
         for peer in &mut self.peers {
             peer.monitor(&self.log);
         }
-        if let Some(adaptive) = &mut self.adaptive {
+        {
+            let adaptive = &mut self.adaptive;
             let mut viewers = 0;
             let mut congested = true;
             let mut losses = Vec::new();
-            for peer in self.peers.iter().filter(|peer| {
-                peer.video_layer.is_none() && matches!(peer.last_state, "connected" | "connecting")
-            }) {
+            for peer in self
+                .peers
+                .iter()
+                .filter(|peer| matches!(peer.last_state, "connected" | "connecting"))
+            {
                 viewers += 1;
                 congested &= peer.congested;
                 let network = *peer.network.lock().unwrap();
@@ -914,8 +895,7 @@ impl Broadcast {
                 }
             }
             // The original profile is one shared encoded stream. A bad route
-            // from one friend must not lower quality for every healthy friend;
-            // that viewer can select a dedicated smaller layer. Adapt the
+            // from one friend must not lower quality for every healthy friend. Adapt the
             // shared stream only when every connected original viewer reports
             // pressure, using the best of those routes as the threshold.
             let loss = (viewers > 0 && losses.len() == viewers)
@@ -923,8 +903,10 @@ impl Broadcast {
                 .flatten();
             congested &= viewers > 0;
             let slow = self.metrics.latest.is_some_and(|sample| {
-                sample.capture_fps * 10 >= self.preset.fps * 9
-                    && sample.encoded_fps * 5 < self.preset.fps * 4
+                sample.encoded_fps < 30
+                    && (sample.capture_fps >= 29
+                        || (sample.capture_fps >= 8
+                            && sample.encoded_fps * 5 < sample.capture_fps * 4))
             });
             if let Some(change) =
                 adaptive.adjust(viewers, total_viewers.max(viewers), loss, congested, slow)
@@ -938,13 +920,16 @@ impl Broadcast {
                         != (profile.width, profile.height, profile.fps)
                 {
                     if (self.preset.width, self.preset.height) != (profile.width, profile.height) {
-                        size.set_property_from_str("caps", &main_caps(profile, self.codec));
+                        let old_caps = size.property::<gst::Caps>("caps");
+                        let mut caps = old_caps.clone();
+                        if let Some(raw) = caps.make_mut().structure_mut(0) {
+                            raw.set("width", profile.width as i32);
+                            raw.set("height", profile.height as i32);
+                        }
+                        size.set_property("caps", caps);
                     }
-                    if self.preset.fps != profile.fps
-                        && let Some(limit) = &self.rate_limit
-                    {
-                        *limit.lock().unwrap() =
-                            (profile.fps < self.nominal.fps).then(|| FrameRate::new(profile.fps));
+                    if self.preset.fps != profile.fps {
+                        *self.rate_limit.lock().unwrap() = Some(FrameRate::new(profile.fps));
                     }
                     self.preset = profile;
                 }
@@ -977,11 +962,8 @@ impl Broadcast {
             audio_enabled: self.audio.is_some(),
             metrics: self.metrics.latest,
             nick: self.nick.clone(),
-            target_kbps: self
-                .adaptive
-                .as_ref()
-                .map_or(self.preset.kbps, |auto| auto.target_kbps),
-            automatic: self.adaptive.is_some(),
+            target_kbps: self.adaptive.target_kbps,
+            automatic: self.adaptive.network,
             source_size: self
                 .metrics
                 .source_size()
@@ -1015,11 +997,6 @@ impl Broadcast {
             .by_name("video_encoder")
             .context("Codificador indisponível.")?;
         self.codec.set_bitrate(&encoder, requested.kbps);
-        for layer in &self.video_layers {
-            if let Some(encoder) = layer.bin.by_name("video_encoder") {
-                Codec::Vp8.set_bitrate(&encoder, layer.preset.kbps.min(requested.kbps));
-            }
-        }
         self.requested = requested;
         self.preset.kbps = requested.kbps;
         self.nominal.kbps = requested.kbps;
@@ -1029,66 +1006,24 @@ impl Broadcast {
             "desempenho",
             format_args!(
                 "Bitrate alterado ao vivo · alvo={} kb/s · automático={}",
-                requested.kbps,
-                self.adaptive.is_some()
+                requested.kbps, self.adaptive.network
             ),
         );
         Ok(true)
     }
 
-    pub fn invite(&mut self, quality: ViewQuality) -> Result<(Uuid, String)> {
+    pub fn invite(&mut self) -> Result<(Uuid, String)> {
         self.expire_invites();
         ensure!(
             self.peers.len() < MAX_PEERS,
             "A transmissão aceita até {MAX_PEERS} conexões."
         );
-        let profile = view_preset(self.nominal, quality);
-        let result = (|| {
-            let (video, codec) = if let Some(profile) = profile {
-                let index = if let Some(index) = self
-                    .video_layers
-                    .iter()
-                    .position(|item| item.preset == profile)
-                {
-                    index
-                } else {
-                    self.video_layers.push(VideoLayer::open(self, profile)?);
-                    self.video_layers.len() - 1
-                };
-                (&self.video_layers[index].tee, Codec::Vp8)
-            } else {
-                (&self.video, self.codec)
-            };
-            let mut peer = Peer::add(self, video, codec, quality, profile)?;
-            let code = peer.create_offer(self.lan, &self.nick, &self.title, &self.log)?;
-            peer.offer = Some(code.clone());
-            let id = peer.id;
-            if let Some(profile) = profile {
-                self.log.info(
-                    "vídeo",
-                    format_args!(
-                        "Espectador={} · {}×{} a {} fps · alvo={} kb/s",
-                        peer.label(),
-                        profile.width,
-                        profile.height,
-                        profile.fps,
-                        profile.kbps,
-                    ),
-                );
-            }
-            self.peers.push(peer);
-            Ok((id, code))
-        })();
-        self.release_unused_layers();
-        result
-    }
-
-    fn release_unused_layers(&mut self) {
-        self.video_layers.retain(|layer| {
-            self.peers
-                .iter()
-                .any(|peer| peer.video_layer == Some(layer.preset))
-        });
+        let mut peer = Peer::add(self)?;
+        let code = peer.create_offer(self.lan, &self.nick, &self.title, &self.log)?;
+        peer.offer = Some(code.clone());
+        let id = peer.id;
+        self.peers.push(peer);
+        Ok((id, code))
     }
 
     pub fn answer(&mut self, answer: Signal) -> Result<()> {
@@ -1110,7 +1045,6 @@ impl Broadcast {
                 .info("webrtc", format_args!("amigo={} removido", peer.label()));
             false
         });
-        self.release_unused_layers();
     }
 
     fn expire_invites(&mut self) {
@@ -1132,7 +1066,6 @@ impl Broadcast {
             }
             active
         });
-        self.release_unused_layers();
     }
 }
 
@@ -1142,7 +1075,6 @@ impl Drop for Broadcast {
         let _ = self.pipeline.set_state(gst::State::Null);
         let _ = self.pipeline.state(Some(gst::ClockTime::from_seconds(2)));
         self.peers.clear();
-        self.video_layers.clear();
         if self._capture.is_some() {
             self.log.info(
                 "captura",
@@ -1155,84 +1087,10 @@ impl Drop for Broadcast {
     }
 }
 
-impl VideoLayer {
-    fn open(broadcast: &Broadcast, preset: Preset) -> Result<Self> {
-        let download = if cfg!(windows) && matches!(broadcast.codec, Codec::H264Gpu) {
-            "d3d11download ! "
-        } else {
-            ""
-        };
-        let encoder = vp8_encoder(preset, 2);
-        let Preset {
-            width, height, fps, ..
-        } = preset;
-        let bin = gst::parse::bin_from_description(
-            &format!(
-                "queue name=layer_queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-                 {download}videoconvertscale ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1 ! \
-                 {encoder}"
-            ),
-            true,
-        )?;
-        let input = bin
-            .static_pad("sink")
-            .context("Entrada do perfil indisponível.")?;
-        let output = bin
-            .by_name("layer_queue")
-            .and_then(|queue| queue.static_pad("src"))
-            .context("Saída do perfil indisponível.")?;
-        limit_frame_rate(&output, Some(fps))?;
-        let tee = gst::ElementFactory::make("tee")
-            .property("allow-not-linked", true)
-            .build()?;
-        broadcast.pipeline.add(&bin)?;
-        let mut layer = Self {
-            pipeline: broadcast.pipeline.clone(),
-            source: broadcast.raw_video.clone(),
-            bin,
-            tee,
-            pad: None,
-            preset,
-        };
-        layer.pipeline.add(&layer.tee)?;
-        layer.bin.link(&layer.tee)?;
-        layer.tee.sync_state_with_parent()?;
-        layer.bin.sync_state_with_parent()?;
-        let pad = layer
-            .source
-            .request_pad_simple("src_%u")
-            .context("Vídeo bruto indisponível.")?;
-        layer.pad = Some(pad.clone());
-        pad.link(&input)?;
-        Ok(layer)
-    }
-}
-
-impl Drop for VideoLayer {
-    fn drop(&mut self) {
-        if let Some(pad) = self.pad.take() {
-            if let Some(input) = pad.peer() {
-                let _ = pad.unlink(&input);
-            }
-            self.source.release_request_pad(&pad);
-        }
-        let _ = self.bin.set_state(gst::State::Null);
-        let _ = self.pipeline.remove(&self.bin);
-        if self.tee.parent().is_some() {
-            let _ = self.tee.set_state(gst::State::Null);
-            let _ = self.pipeline.remove(&self.tee);
-        }
-    }
-}
-
 impl Peer {
-    fn add(
-        broadcast: &Broadcast,
-        video: &gst::Element,
-        codec: Codec,
-        quality: ViewQuality,
-        video_layer: Option<Preset>,
-    ) -> Result<Self> {
+    fn add(broadcast: &Broadcast) -> Result<Self> {
+        let video = &broadcast.video;
+        let codec = broadcast.codec;
         let audio = broadcast.audio.as_ref().map(|_| {
             "queue name=audio_in max-size-time=120000000 max-size-bytes=0 max-size-buffers=12 leaky=downstream ! \
              rtpopuspay pt=111 mtu=1200 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=111 ! rtc."
@@ -1259,8 +1117,6 @@ impl Peer {
             answered_at: None,
             last_state: "pending",
             last_ice_state: None,
-            quality,
-            video_layer,
             last_stats: Instant::now(),
             slow_connection_reported: false,
             ended_at: None,
@@ -1496,7 +1352,6 @@ impl Peer {
             invite: self.offer.clone(),
             network: *self.network.lock().unwrap(),
             nick: self.nick.clone(),
-            quality: self.quality,
         }
     }
 }
@@ -1574,9 +1429,9 @@ fn fit(mut preset: Preset, width: u32, height: u32) -> Preset {
     preset
 }
 
-fn main_caps(preset: Preset, codec: Codec) -> String {
-    let memory = if cfg!(windows) && matches!(codec, Codec::H264Gpu) {
-        "(memory:D3D11Memory)"
+fn main_caps(preset: Preset, d3d_capture: bool) -> String {
+    let memory = if d3d_capture {
+        "(memory:D3D11Memory),format=NV12"
     } else {
         ""
     };
@@ -1586,53 +1441,11 @@ fn main_caps(preset: Preset, codec: Codec) -> String {
     )
 }
 
-fn view_preset(original: Preset, quality: ViewQuality) -> Option<Preset> {
-    let mut reduced = Preset {
-        id: "reduzida",
-        ..original
-    };
-    let (width, height) = match quality {
-        ViewQuality::Original => return None,
-        ViewQuality::Economy => {
-            reduced.fps = original.fps.min(24);
-            reduced.kbps = (original.kbps * 45 / 100).clamp(180, 1200);
-            if original.height <= 480 {
-                (640, 360)
-            } else {
-                (854, 480)
-            }
-        }
-        ViewQuality::Custom { resolution, fps } => {
-            if let Some(fps) = fps {
-                reduced.fps = original.fps.min(fps.value());
-            }
-            resolution.map_or((original.width, original.height), |limit| {
-                limit.dimensions()
-            })
-        }
-    };
-    reduced.width = width;
-    reduced.height = height;
-    let mut reduced = fit(reduced, original.width, original.height);
-    if matches!(quality, ViewQuality::Custom { .. }) {
-        let pixels_per_second = |profile: Preset| {
-            f64::from(profile.width) * f64::from(profile.height) * f64::from(profile.fps)
-        };
-        let share = pixels_per_second(reduced) / pixels_per_second(original);
-        if share >= 1.0 {
-            return None;
-        }
-        reduced.kbps =
-            ((f64::from(original.kbps) * share.sqrt()).round() as u32).clamp(180, original.kbps);
-    }
-    Some(reduced)
-}
-
 fn vp8_encoder(preset: Preset, threads: usize) -> String {
     let threads = threads.clamp(1, 6);
     format!(
         "vp8enc name=video_encoder deadline=1 cpu-used={} threads={threads} target-bitrate={} end-usage=cbr lag-in-frames=0 keyframe-max-dist={} error-resilient=default",
-        if threads >= 4 { 6 } else { 8 },
+        if cfg!(windows) || threads < 4 { 8 } else { 6 },
         preset.kbps * 1000,
         preset.fps,
     )
@@ -1641,9 +1454,10 @@ fn vp8_encoder(preset: Preset, threads: usize) -> String {
 fn encoder_pipeline(codec: Codec, preset: Preset, threads: usize) -> Result<String> {
     match codec {
         Codec::Vp8 => Ok(vp8_encoder(preset, threads)),
-        Codec::H264Gpu => {
-            h264_encoder(preset).context("Codificador H.264 por hardware indisponível.")
-        }
+        Codec::H264Gpu => hardware_encoders(preset)
+            .into_iter()
+            .next()
+            .context("Codificador H.264 por hardware indisponível."),
         Codec::OpenH264 => {
             capture::require("openh264enc")?;
             Ok(format!(
@@ -1661,12 +1475,10 @@ pub fn test_performance(encoder: VideoEncoder, hardware: bool) -> Result<Perform
     let threads = thread::available_parallelism().map_or(2, usize::from);
     let (codec, encoder_fps) = match encoder {
         VideoEncoder::OpenH264 => (Codec::OpenH264, benchmark(Codec::OpenH264, threads)?),
-        VideoEncoder::Automatic if hardware && h264_encoder(PRESETS[1]).is_some() => {
-            match benchmark(Codec::H264Gpu, threads) {
-                Ok(fps) => (Codec::H264Gpu, fps),
-                Err(_) => (Codec::Vp8, benchmark(Codec::Vp8, threads)?),
-            }
-        }
+        VideoEncoder::Automatic if hardware => match benchmark(Codec::H264Gpu, threads) {
+            Ok(fps) => (Codec::H264Gpu, fps),
+            Err(_) => (Codec::Vp8, benchmark(Codec::Vp8, threads)?),
+        },
         _ => (Codec::Vp8, benchmark(Codec::Vp8, threads)?),
     };
     Ok(Performance {
@@ -1679,20 +1491,24 @@ pub fn test_performance(encoder: VideoEncoder, hardware: bool) -> Result<Perform
 
 fn benchmark(codec: Codec, threads: usize) -> Result<u32> {
     let preset = PRESETS[1];
-    let encoder = encoder_pipeline(codec, preset, threads)?;
-    let (format, upload) = if matches!(codec, Codec::H264Gpu) {
-        let upload = if cfg!(windows) {
-            "d3d11upload ! video/x-raw(memory:D3D11Memory),format=NV12 ! "
-        } else {
-            ""
-        };
-        ("NV12", upload)
+    if matches!(codec, Codec::H264Gpu) {
+        return hardware_encoders(preset)
+            .into_iter()
+            .find_map(|encoder| benchmark_encoder(codec, &encoder).ok())
+            .context("Nenhum codificador de hardware completou o teste.");
+    }
+    benchmark_encoder(codec, &encoder_pipeline(codec, preset, threads)?)
+}
+
+fn benchmark_encoder(codec: Codec, encoder: &str) -> Result<u32> {
+    let format = if matches!(codec, Codec::H264Gpu) {
+        "NV12"
     } else {
-        ("I420", "")
+        "I420"
     };
     let description = format!(
         "videotestsrc num-buffers=90 pattern=ball ! \
-        video/x-raw,format={format},width=1920,height=1080,framerate=60/1 ! {upload}{encoder} ! fakesink name=measurement sync=false"
+        video/x-raw,format={format},width=1920,height=1080,framerate=60/1 ! {encoder} ! fakesink name=measurement sync=false"
     );
     let pipeline = gst::parse::launch(&description)?
         .downcast::<gst::Pipeline>()
@@ -1749,41 +1565,22 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
             } else {
                 "I420"
             };
-            let upload = if cfg!(windows) && matches!(codec, Codec::H264Gpu) {
-                " ! d3d11upload ! video/x-raw(memory:D3D11Memory),format=NV12"
-            } else {
-                ""
-            };
             format!(
                 "appsrc name=capture_video is-live=true format=time do-timestamp=true max-buffers=1 leaky-type=downstream ! \
                  {queue} ! videorate max-rate={fps} drop-only=true ! videoconvertscale add-borders=true ! \
-                 video/x-raw,format={format},width={width},height={height},pixel-aspect-ratio=1/1{upload}"
+                 video/x-raw,format={format},width={width},height={height},pixel-aspect-ratio=1/1"
             )
         }
         #[cfg(windows)]
         Target::Windows { handle, window } => {
-            if window && !matches!(codec, Codec::H264Gpu) {
-                return Ok(format!(
-                    "d3d11screencapturesrc name=capture_video capture-api=wgc window-handle={handle} show-cursor=true ! \
-                     video/x-raw(memory:D3D11Memory),format=BGRA ! {queue} ! d3d11download ! \
-                     videorate max-rate={fps} drop-only=true ! videoconvertscale add-borders=true ! \
-                     video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1"
-                ));
-            }
             let target = if window {
                 format!("capture-api=wgc window-handle={handle}")
             } else {
                 format!("capture-api=dxgi monitor-handle={handle}")
             };
-            let download = if !matches!(codec, Codec::H264Gpu) {
-                " ! d3d11download ! videoconvert ! video/x-raw,format=I420"
-            } else {
-                ""
-            };
             format!(
                 "d3d11screencapturesrc name=capture_video {target} show-cursor=true ! \
-                video/x-raw(memory:D3D11Memory),framerate={fps}/1 ! {queue} ! d3d11convert ! \
-                video/x-raw(memory:D3D11Memory),format=NV12,width={width},height={height},pixel-aspect-ratio=1/1{download}"
+                 video/x-raw(memory:D3D11Memory),format=BGRA,framerate={fps}/1;video/x-raw(memory:D3D11Memory),format=BGRA ! {queue}"
             )
         }
         #[cfg(target_os = "linux")]
@@ -1808,7 +1605,7 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
 }
 
 #[cfg(target_os = "linux")]
-fn h264_encoder(preset: Preset) -> Option<String> {
+fn va_encoder(preset: Preset) -> Option<String> {
     let (factory, encoder) = ["vah264enc", "vah264lpenc"].into_iter().find_map(|name| {
         Some((
             name,
@@ -1830,34 +1627,30 @@ fn h264_encoder(preset: Preset) -> Option<String> {
     ))
 }
 
-#[cfg(windows)]
-fn h264_encoder(preset: Preset) -> Option<String> {
-    let factory = gst::ElementFactory::find("mfh264enc")?;
-    let caps_features = gst::CapsFeatures::new(["memory:D3D11Memory"]);
-    let accepts_gpu = factory.static_pad_templates().iter().any(|pad| {
-        pad.direction() == gst::PadDirection::Sink
-            && pad
-                .caps()
-                .iter_with_features()
-                .any(|(_, features)| features.is_equal(&caps_features))
-    });
-    if !accepts_gpu {
-        return None;
-    }
+#[cfg(target_os = "linux")]
+fn hardware_encoders(preset: Preset) -> Vec<String> {
+    va_encoder(preset).into_iter().collect()
+}
 
-    let encoder = factory.create().build().ok()?;
-    let mut settings = format!("bitrate={}", preset.kbps);
-    for (property, value) in [
-        ("low-latency", "true".into()),
-        ("bframes", "0".into()),
-        ("gop-size", preset.fps.to_string()),
-        ("rate-control", "cbr".into()),
-    ] {
-        if encoder.has_property(property) {
-            settings.push_str(&format!(" {property}={value}"));
+#[cfg(windows)]
+fn hardware_encoders(preset: Preset) -> Vec<String> {
+    ["amfh264enc", "mfh264enc"].into_iter().filter_map(|factory| {
+        let encoder = gst::ElementFactory::make(factory).build().ok()?;
+        let mut settings = format!("bitrate={}", preset.kbps);
+        for (property, value) in [
+            ("usage", "ultra-low-latency".into()),
+            ("low-latency", "true".into()),
+            ("bframes", "0".into()),
+            ("b-frames", "0".into()),
+            ("gop-size", preset.fps.to_string()),
+            ("rate-control", "cbr".into()),
+        ] {
+            if encoder.has_property(property) {
+                settings.push_str(&format!(" {property}={value}"));
+            }
         }
-    }
-    Some(format!(
-        "mfh264enc name=video_encoder {settings} ! h264parse config-interval=-1 ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
-    ))
+        Some(format!(
+            "{factory} name=video_encoder {settings} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+        ))
+    }).collect()
 }

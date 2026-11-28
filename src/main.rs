@@ -13,7 +13,6 @@ mod preview;
 mod quality;
 mod report;
 mod room;
-mod shared_video;
 mod signal;
 mod viewer;
 
@@ -40,7 +39,7 @@ use capture::{Capture, CaptureSource};
 use diagnostics::Diagnostics;
 use media::{Broadcast, BroadcastOptions, PRESETS};
 use preferences::{OpusSettings, Preferences, VideoEncoder};
-use quality::{Quality, VideoProfile, ViewQuality};
+use quality::{Quality, VideoProfile};
 use signal::{Kind, Signal};
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
@@ -76,7 +75,7 @@ struct Starting {
     _cancel: watch::Sender<()>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Start {
     display: usize,
     preset: String,
@@ -160,8 +159,6 @@ struct Remove {
 #[derive(Deserialize)]
 struct StreamSelection {
     stream: Option<Uuid>,
-    #[serde(default)]
-    quality: ViewQuality,
 }
 
 #[derive(Serialize)]
@@ -498,19 +495,21 @@ async fn start_broadcast(host: Arc<Host>, start: Start) -> Result<Uuid> {
                 SourceChange::Audio { .. } => (CapturePlan::Reopen(source), options, sound),
                 SourceChange::Video { .. } => (select()?, options, old_audio),
                 SourceChange::Quality { .. } => {
-                    let preset = start
-                        .custom
-                        .context("Informe o perfil de qualidade.")?
-                        .preset();
-                    let quality = Quality::Custom {
-                        preset,
-                        adaptive: start.adaptive,
-                        upload_kbps: start.upload_kbps,
+                    let quality = if let Some(profile) = start.custom {
+                        let preset = profile.preset();
+                        let quality = Quality::Custom {
+                            preset,
+                            adaptive: start.adaptive,
+                            upload_kbps: start.upload_kbps,
+                        };
+                        if broadcast.update_bitrate(preset, quality)? {
+                            session.error = None;
+                            return Ok(None);
+                        }
+                        quality
+                    } else {
+                        Quality::select(&start.preset, start.upload_kbps)?
                     };
-                    if broadcast.update_bitrate(preset, quality)? {
-                        session.error = None;
-                        return Ok(None);
-                    }
                     options.quality = quality;
                     (CapturePlan::Reopen(source), options, old_audio)
                 }
@@ -692,20 +691,15 @@ async fn invite(
     State(host): State<Arc<Host>>,
     selection: Option<Json<StreamSelection>>,
 ) -> ApiResult<Invitation> {
-    let selection = selection.map(|value| value.0).unwrap_or(StreamSelection {
-        stream: None,
-        quality: ViewQuality::Original,
-    });
-    invite_stream(host, selection.stream, selection.quality).await
+    let selection = selection
+        .map(|value| value.0)
+        .unwrap_or(StreamSelection { stream: None });
+    invite_stream(host, selection.stream).await
 }
 
-async fn invite_stream(
-    host: Arc<Host>,
-    stream: Option<Uuid>,
-    quality: ViewQuality,
-) -> ApiResult<Invitation> {
+async fn invite_stream(host: Arc<Host>, stream: Option<Uuid>) -> ApiResult<Invitation> {
     operation(host, move |session, host| {
-        let (id, code) = session.active(stream)?.invite(quality).inspect_err(|_| {
+        let (id, code) = session.active(stream)?.invite().inspect_err(|_| {
             host.log.warn(
                 "webrtc",
                 "Falha ao gerar um convite. Verifique o estado da captura e a rede.",

@@ -193,7 +193,7 @@ async fn vp8_receiver_decodes_video_over_webrtc() -> Result<()> {
         display,
         media::{Broadcast, BroadcastOptions, PRESETS},
         preferences::VideoEncoder,
-        quality::{Quality, ViewQuality},
+        quality::Quality,
     };
 
     gst::init()?;
@@ -221,7 +221,7 @@ async fn vp8_receiver_decodes_video_over_webrtc() -> Result<()> {
         },
         log.clone(),
     )?;
-    let (_, offer) = broadcast.invite(ViewQuality::Original)?;
+    let (_, offer) = broadcast.invite()?;
     let (mut viewer, answer) = Viewer::connect(
         Signal::decode(&offer, Kind::Offer)?,
         "Espectador".into(),
