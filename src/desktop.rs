@@ -16,7 +16,6 @@ mod watch;
 mod window;
 
 use std::{
-    fs,
     future::Future,
     path::{Path, PathBuf},
     process::Command,
@@ -1458,7 +1457,7 @@ fn load_source_icon(ctx: &egui::Context, source: &audio::App) -> Option<egui::Te
             },
             ..Default::default()
         };
-        let data = fs::read(path).ok()?;
+        let data = std::fs::read(path).ok()?;
         let tree = usvg::Tree::from_data(&data, &options).ok()?;
         let scale = 64.0 / tree.size().width().max(tree.size().height());
         let width = (tree.size().width() * scale).round().clamp(1.0, 64.0) as u32;
