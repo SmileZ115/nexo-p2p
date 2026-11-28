@@ -80,7 +80,12 @@ pub(super) fn nick(
     let mut job = LayoutJob::default();
     let span = nick.chars().count().saturating_sub(1).max(1) as f32;
     if matches!(profile.effect, NickEffect::Default | NickEffect::Neon) {
-        job.append(nick, 0.0, TextFormat::simple(font_id, base));
+        let face = if profile.effect == NickEffect::Neon {
+            mix(base, Color32::WHITE, 0.68)
+        } else {
+            base
+        };
+        job.append(nick, 0.0, TextFormat::simple(font_id, face));
     } else {
         for (i, ch) in nick.chars().enumerate() {
             let position = i as f32 / span;
@@ -105,6 +110,20 @@ pub(super) fn nick(
         }
     }
     let glow_job = (profile.effect == NickEffect::Neon).then(|| job.clone());
+    let tag = profile.tag.label();
+    if !tag.is_empty() {
+        job.append(
+            &format!(" {tag} "),
+            5.0,
+            TextFormat {
+                font_id: FontId::proportional(size * 0.78),
+                color: colors.accent,
+                background: colors.surface,
+                extra_letter_spacing: 0.4,
+                ..Default::default()
+            },
+        );
+    }
     job.append(
         suffix,
         0.0,
@@ -123,12 +142,12 @@ pub(super) fn nick(
                 .sense(sense),
         );
         let [r, g, b, _] = base.to_array();
-        let color = Color32::from_rgba_unmultiplied(r, g, b, 40);
+        let color = Color32::from_rgba_unmultiplied(r, g, b, 29);
         let outline = (0..8)
             .map(|i| {
                 let angle = TAU * i as f32 / 8.0;
                 Shape::galley_with_override_text_color(
-                    response.rect.min + Vec2::angled(angle) * 1.5,
+                    response.rect.min + Vec2::angled(angle) * 1.0,
                     glow_galley.clone(),
                     color,
                 )

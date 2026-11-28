@@ -1,6 +1,6 @@
 [package]
 name = "janjinha"
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
@@ -9,7 +9,7 @@ publish = false
 anyhow = "1"
 axum = "0.8"
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false }
@@ -26,6 +26,7 @@ serde_json = "1"
 subtle = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 ureq = { version = "3.2", default-features = false, features = ["rustls", "platform-verifier"] }
+unicode-segmentation = "1.13"
 uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 

@@ -1,0 +1,409 @@
+use eframe::egui::{self, Color32, Rect, RichText, Sense, Stroke, Vec2};
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::{
+    preferences::Preferences,
+    profile::{AvatarFrame, BIO_LIMIT, Nameplate, NickEffect, NickFont, Profile, ProfileTag},
+};
+
+use super::{avatar, profile_ui, style::palette};
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Tab {
+    #[default]
+    Identity,
+    Nick,
+    Decorations,
+    Visibility,
+}
+
+#[derive(Default)]
+pub(super) struct Editor {
+    tab: Tab,
+    hex: String,
+    avatar: avatar::ImageCache,
+}
+
+impl Editor {
+    pub fn new(color: Option<[u8; 3]>) -> Self {
+        Self {
+            hex: color.map_or_else(String::new, format_hex),
+            ..Default::default()
+        }
+    }
+
+    pub fn valid_hex(&self) -> bool {
+        self.hex.trim().is_empty() || parse_hex(&self.hex).is_some()
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        prefs: &mut Preferences,
+        loading: bool,
+    ) -> Option<avatar::ImageKind> {
+        ui.horizontal_wrapped(|ui| {
+            for (tab, label) in [
+                (Tab::Identity, "Identidade"),
+                (Tab::Nick, "Nick e cores"),
+                (Tab::Decorations, "Molduras e placas"),
+                (Tab::Visibility, "Visibilidade"),
+            ] {
+                ui.selectable_value(&mut self.tab, tab, label);
+            }
+        });
+        ui.add_space(8.0);
+        let mut image = None;
+        match self.tab {
+            Tab::Identity => {
+                ui.label("Nick");
+                ui.add(egui::TextEdit::singleline(&mut prefs.nick).char_limit(24));
+                ui.label("Tag");
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("profile-tag-emote")
+                        .selected_text(if prefs.profile.tag.emote.is_empty() {
+                            "Emote"
+                        } else {
+                            &prefs.profile.tag.emote
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut prefs.profile.tag.emote,
+                                String::new(),
+                                "Sem emote",
+                            );
+                            for &emote in ProfileTag::EMOTES {
+                                ui.selectable_value(
+                                    &mut prefs.profile.tag.emote,
+                                    emote.to_owned(),
+                                    emote,
+                                );
+                            }
+                        });
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut prefs.profile.tag.text)
+                                .desired_width(110.0)
+                                .char_limit(48)
+                                .hint_text("Até 5 caracteres"),
+                        )
+                        .changed()
+                    {
+                        prefs.profile.tag.text =
+                            prefs.profile.tag.text.graphemes(true).take(5).collect();
+                    }
+                });
+                ui.label("Bio");
+                ui.add(
+                    egui::TextEdit::multiline(&mut prefs.profile.bio)
+                        .char_limit(BIO_LIMIT)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.separator();
+                for (kind, bytes) in [
+                    (avatar::ImageKind::Avatar, &mut prefs.avatar),
+                    (avatar::ImageKind::Banner, &mut prefs.banner),
+                ] {
+                    if avatar::controls(ui, bytes, loading, kind) {
+                        image = Some(kind);
+                    }
+                }
+            }
+            Tab::Nick => {
+                ui.label(RichText::new("Fonte").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for &font in NickFont::ALL {
+                        let preview = Profile {
+                            font,
+                            color: prefs.profile.color,
+                            ..Default::default()
+                        };
+                        if tile(
+                            ui,
+                            Vec2::new(105.0, 64.0),
+                            prefs.profile.font == font,
+                            |ui| {
+                                profile_ui::nick(ui, &preview, "Gg", "", 23.0, Sense::hover());
+                                ui.weak(font.label());
+                            },
+                        ) {
+                            prefs.profile.font = font;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Efeito").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for &effect in NickEffect::ALL {
+                        let preview = Profile {
+                            font: prefs.profile.font,
+                            color: prefs.profile.color,
+                            effect,
+                            ..Default::default()
+                        };
+                        let label = if effect == NickEffect::Default {
+                            "Sólido"
+                        } else {
+                            effect.label()
+                        };
+                        if tile(
+                            ui,
+                            Vec2::new(105.0, 44.0),
+                            prefs.profile.effect == effect,
+                            |ui| {
+                                ui.add_space(8.0);
+                                profile_ui::nick(ui, &preview, label, "", 14.0, Sense::hover());
+                            },
+                        ) {
+                            prefs.profile.effect = effect;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                self.colors(ui, &mut prefs.profile.color);
+                ui.add_space(8.0);
+                profile_ui::nick(
+                    ui,
+                    &prefs.profile,
+                    sample_nick(&prefs.nick),
+                    "",
+                    23.0,
+                    Sense::hover(),
+                );
+            }
+            Tab::Decorations => {
+                ui.label(RichText::new("Moldura de avatar").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for &frame in AvatarFrame::ALL {
+                        if tile(
+                            ui,
+                            Vec2::new(105.0, 74.0),
+                            prefs.profile.avatar_frame == frame,
+                            |ui| {
+                                avatar::show(
+                                    ui,
+                                    prefs.avatar.as_deref(),
+                                    &mut self.avatar,
+                                    42.0,
+                                    frame,
+                                    Sense::hover(),
+                                );
+                                ui.weak(frame.label());
+                            },
+                        ) {
+                            prefs.profile.avatar_frame = frame;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Placa de identificação").strong());
+                for &plate in Nameplate::ALL {
+                    let size = Vec2::new(ui.available_width(), 43.0);
+                    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                    profile_ui::nameplate(ui, rect, plate, response.hovered());
+                    if prefs.profile.nameplate == plate {
+                        ui.painter().rect_stroke(
+                            rect,
+                            7.0,
+                            Stroke::new(1.0_f32, palette(ui.ctx()).accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(rect.shrink2(Vec2::new(10.0, 3.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            avatar::show(
+                                ui,
+                                prefs.avatar.as_deref(),
+                                &mut self.avatar,
+                                29.0,
+                                prefs.profile.avatar_frame,
+                                Sense::hover(),
+                            );
+                            profile_ui::nick(
+                                ui,
+                                &prefs.profile,
+                                sample_nick(&prefs.nick),
+                                "",
+                                15.0,
+                                Sense::hover(),
+                            );
+                        },
+                    );
+                    if response.on_hover_text(plate.label()).clicked() {
+                        prefs.profile.nameplate = plate;
+                    }
+                }
+            }
+            Tab::Visibility => {
+                let mut show_badges = !prefs.profile.hide_badges;
+                ui.checkbox(&mut show_badges, "Mostrar badges no mini perfil");
+                prefs.profile.hide_badges = !show_badges;
+                let mut show_date = !prefs.hide_member_since;
+                ui.checkbox(
+                    &mut show_date,
+                    "Mostrar desde quando sou membro do Janjinha",
+                );
+                prefs.hide_member_since = !show_date;
+                if let Some(date) = prefs.first_profile_date.filter(|_| show_date) {
+                    ui.weak(format!(
+                        "Membro do Janjinha desde {}",
+                        date.format("%d/%m/%Y")
+                    ));
+                }
+                ui.separator();
+                ui.collapsing("Badge de criador", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(
+                            prefs.creator_code.get_or_insert_with(String::new),
+                        )
+                        .password(true)
+                        .hint_text("Código privado de ativação")
+                        .char_limit(64),
+                    );
+                });
+            }
+        }
+        image
+    }
+
+    fn colors(&mut self, ui: &mut egui::Ui, current: &mut Option<[u8; 3]>) {
+        const COLORS: [([u8; 3], &str); 10] = [
+            ([143, 92, 255], "Violeta"),
+            ([58, 233, 141], "Verde"),
+            ([51, 173, 248], "Azul"),
+            ([226, 71, 235], "Magenta"),
+            ([248, 68, 128], "Rosa"),
+            ([255, 101, 91], "Coral"),
+            ([255, 201, 86], "Dourado"),
+            ([88, 225, 219], "Turquesa"),
+            ([250, 245, 255], "Branco"),
+            ([177, 186, 211], "Cinza"),
+        ];
+        ui.label(RichText::new("Cor do nick").strong());
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(current.is_none(), "Tema").clicked() {
+                *current = None;
+                self.hex.clear();
+            }
+            for (color, label) in COLORS {
+                let (rect, response) = ui.allocate_exact_size(Vec2::splat(27.0), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    5.0,
+                    Color32::from_rgb(color[0], color[1], color[2]),
+                );
+                if *current == Some(color) || response.hovered() {
+                    ui.painter().rect_stroke(
+                        rect.expand(1.0),
+                        6.0,
+                        Stroke::new(1.5_f32, palette(ui.ctx()).accent),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if response.on_hover_text(label).clicked() {
+                    *current = Some(color);
+                    self.hex = format_hex(color);
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let default = palette(ui.ctx()).text.to_array();
+            let mut color = current.unwrap_or([default[0], default[1], default[2]]);
+            if ui.color_edit_button_srgb(&mut color).changed() {
+                *current = Some(color);
+                self.hex = format_hex(color);
+            }
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.hex)
+                        .desired_width(100.0)
+                        .char_limit(7)
+                        .hint_text("#RRGGBB"),
+                )
+                .changed()
+            {
+                if self.valid_hex() {
+                    *current = parse_hex(&self.hex);
+                }
+            }
+            if !self.valid_hex() {
+                ui.colored_label(ui.visuals().error_fg_color, "HEX inválido");
+            }
+        });
+    }
+}
+
+fn tile(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    selected: bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let p = palette(ui.ctx());
+    ui.painter().rect_filled(
+        rect,
+        8.0,
+        if response.hovered() {
+            p.surface
+        } else {
+            p.mantle
+        },
+    );
+    ui.painter().rect_stroke(
+        rect,
+        8.0,
+        Stroke::new(1.0_f32, if selected { p.accent } else { p.border }),
+        egui::StrokeKind::Inside,
+    );
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(Rect::from_min_max(
+                rect.min + Vec2::new(4.0, 6.0),
+                rect.max - Vec2::new(4.0, 2.0),
+            ))
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+        contents,
+    );
+    response.clicked()
+}
+
+fn sample_nick(nick: &str) -> &str {
+    if nick.trim().is_empty() {
+        "Seu nick"
+    } else {
+        nick
+    }
+}
+
+fn format_hex([r, g, b]: [u8; 3]) -> String {
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+fn parse_hex(value: &str) -> Option<[u8; 3]> {
+    let value = value.trim();
+    let digits = value.strip_prefix('#').unwrap_or(value);
+    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rgb = u32::from_str_radix(digits, 16).ok()?;
+    Some([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_accepts_mixed_case_and_rejects_partial_input() {
+        assert_eq!(parse_hex("#A0b1C2"), Some([160, 177, 194]));
+        assert_eq!(parse_hex("12FF00"), Some([18, 255, 0]));
+        assert_eq!(parse_hex("#FFF"), None);
+        assert_eq!(parse_hex("#zz0000"), None);
+        assert_eq!(parse_hex("#é1234"), None);
+    }
+}

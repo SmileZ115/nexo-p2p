@@ -456,6 +456,11 @@ impl Room {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn is_lan(&self) -> bool {
+        self.invite.lan
+    }
+
     pub fn invite_link(&self) -> Result<String> {
         self.current_invite().link()
     }

@@ -1,6 +1,7 @@
 mod activity;
 mod avatar;
 mod cues;
+mod profile_editor;
 mod profile_ui;
 mod rooms;
 mod style;
@@ -26,7 +27,6 @@ use uuid::Uuid;
 use crate::{
     Capture, Host, SourceChange, Start, Status, audio, camera, cancel_capture, display, media,
     preferences::{OpusMode, Preferences, Theme, VideoEncoder},
-    profile::{AvatarFrame, BIO_LIMIT, Nameplate, NickEffect, NickFont},
     quality::{self, Performance},
     signal, start_broadcast, stop_stream,
 };
@@ -116,6 +116,7 @@ struct Settings {
     id: Uuid,
     preferences: Preferences,
     tab: SettingsTab,
+    profile_editor: profile_editor::Editor,
     log_input: String,
     error: Option<String>,
 }
@@ -1086,6 +1087,7 @@ impl Desktop {
                 {
                     if let Some(nick) = nick {
                         self.preferences.nick = nick;
+                        self.preferences.record_profile_date();
                         if let Err(error) = self.preferences.save() {
                             self.host.log.warn(
                                 "perfil",
@@ -1191,6 +1193,7 @@ impl Desktop {
                 id: Uuid::new_v4(),
                 preferences: self.preferences.clone(),
                 tab,
+                profile_editor: profile_editor::Editor::new(self.preferences.profile.color),
                 log_input: self
                     .preferences
                     .log_directory
@@ -1306,57 +1309,16 @@ impl Desktop {
                         if self.preparing_report { ui.spinner(); }
                     }
                     SettingsTab::Profile => {
-                        ui.label(RichText::new("Nick").strong());
-                        ui.add(egui::TextEdit::singleline(&mut settings.preferences.nick)
-                            .char_limit(24).desired_width(280.0));
-                        let profile = &mut settings.preferences.profile;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Fonte do nick");
-                            egui::ComboBox::from_id_salt("nick-font").selected_text(profile.font.label()).show_ui(ui, |ui| {
-                                for &font in NickFont::ALL { ui.selectable_value(&mut profile.font, font, font.label()); }
+                        egui::ScrollArea::vertical()
+                            .id_salt("profile-editor-scroll")
+                            .max_height((ctx.screen_rect().height() - 190.0).max(245.0))
+                            .show(ui, |ui| {
+                                choose_image = settings.profile_editor.show(
+                                    ui,
+                                    &mut settings.preferences,
+                                    self.avatar_loading,
+                                );
                             });
-                            ui.label("Efeito");
-                            egui::ComboBox::from_id_salt("nick-effect").selected_text(profile.effect.label()).show_ui(ui, |ui| {
-                                for &effect in NickEffect::ALL { ui.selectable_value(&mut profile.effect, effect, effect.label()); }
-                            });
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Moldura");
-                            egui::ComboBox::from_id_salt("avatar-frame").selected_text(profile.avatar_frame.label()).show_ui(ui, |ui| {
-                                for &frame in AvatarFrame::ALL { ui.selectable_value(&mut profile.avatar_frame, frame, frame.label()); }
-                            });
-                            ui.label("Placa de identificação");
-                            egui::ComboBox::from_id_salt("nameplate").selected_text(profile.nameplate.label()).show_ui(ui, |ui| {
-                                for &nameplate in Nameplate::ALL { ui.selectable_value(&mut profile.nameplate, nameplate, nameplate.label()); }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Cor do nick");
-                            let default = palette(ctx).text.to_array();
-                            if let Some(color) = &mut settings.preferences.profile.color {
-                                ui.color_edit_button_srgb(color);
-                                if ui.small_button("Usar tema").clicked() { settings.preferences.profile.color = None; }
-                            } else if ui.small_button("Escolher cor").clicked() {
-                                settings.preferences.profile.color = Some([default[0], default[1], default[2]]);
-                            }
-                            profile_ui::nick(ui, &settings.preferences.profile, &settings.preferences.nick, "", 16.0, egui::Sense::hover());
-                        });
-                        ui.label("Bio");
-                        ui.add(egui::TextEdit::multiline(&mut settings.preferences.profile.bio)
-                            .char_limit(BIO_LIMIT).desired_width(f32::INFINITY).desired_rows(3));
-                        ui.separator();
-                        ui.weak("Sua foto, seu banner e sua bio aparecem para quem estiver na sala.");
-                        if avatar::controls(ui, &mut settings.preferences.avatar, self.avatar_loading, avatar::ImageKind::Avatar) {
-                            choose_image = Some(avatar::ImageKind::Avatar);
-                        }
-                        if avatar::controls(ui, &mut settings.preferences.banner, self.avatar_loading, avatar::ImageKind::Banner) {
-                            choose_image = Some(avatar::ImageKind::Banner);
-                        }
-                        ui.collapsing("Badge de criador", |ui| {
-                            let code = settings.preferences.creator_code.get_or_insert_with(String::new);
-                            ui.add(egui::TextEdit::singleline(code).password(true)
-                                .hint_text("Código privado de ativação").char_limit(64).desired_width(280.0));
-                        });
                     }
                     SettingsTab::Audio => {
                         ui.label(RichText::new("Opus · 48 kHz").strong());
@@ -1399,6 +1361,10 @@ impl Desktop {
                         return;
                     };
                     settings.preferences.nick = nick;
+                    if !settings.profile_editor.valid_hex() {
+                        settings.error = Some("Informe uma cor HEX no formato #RRGGBB.".into());
+                        return;
+                    }
                     settings.preferences.profile.normalize();
                     if let Some(code) = &mut settings.preferences.creator_code {
                         *code = code.trim().to_owned();

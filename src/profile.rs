@@ -1,5 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub const BIO_LIMIT: usize = 160;
 pub const AVATAR_BYTES: usize = 2048;
@@ -78,10 +79,18 @@ pub struct Profile {
     pub effect: NickEffect,
     pub avatar_frame: AvatarFrame,
     pub nameplate: Nameplate,
+    pub tag: ProfileTag,
+    pub hide_badges: bool,
+    pub member_since: Option<chrono::NaiveDate>,
 }
 
 impl Profile {
     pub fn normalize(&mut self) {
+        self.tag.normalize();
+        self.member_since = self.member_since.filter(|date| {
+            use chrono::Datelike;
+            (2024..=9999).contains(&date.year())
+        });
         self.bio = self
             .bio
             .trim()
@@ -89,6 +98,43 @@ impl Profile {
             .filter(|&ch| !ch.is_control() || ch == '\n')
             .take(BIO_LIMIT)
             .collect();
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct ProfileTag {
+    pub text: String,
+    pub emote: String,
+}
+
+impl ProfileTag {
+    pub const EMOTES: &'static [&'static str] =
+        &["★", "♥", "⚡", "☾", "♫", "♛", "☀", "✿", "☁", "♦", "✦", "⚔"];
+
+    fn normalize(&mut self) {
+        let filtered: String = self
+            .text
+            .trim()
+            .chars()
+            .filter(|ch| {
+                !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+            .take(48)
+            .collect();
+        self.text = filtered
+            .graphemes(true)
+            .take(5)
+            .collect::<String>()
+            .trim()
+            .to_owned();
+        if !Self::EMOTES.contains(&self.emote.as_str()) {
+            self.emote.clear();
+        }
+    }
+
+    pub fn label(&self) -> String {
+        format!("{} {}", self.emote, self.text).trim().to_owned()
     }
 }
 
@@ -187,6 +233,23 @@ pub fn decode_image(data: &str, limit: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tags_keep_five_graphemes_and_only_known_emotes() {
+        let mut profile = Profile {
+            tag: ProfileTag {
+                text: "a\u{0301}👩‍💻B12X".into(),
+                emote: "★".into(),
+            },
+            ..Default::default()
+        };
+        profile.normalize();
+        assert_eq!(profile.tag.text, "a\u{0301}👩‍💻B12");
+        assert_eq!(profile.tag.label(), "★ a\u{0301}👩‍💻B12");
+        profile.tag.emote = "unknown".into();
+        profile.normalize();
+        assert!(profile.tag.emote.is_empty());
+    }
 
     #[test]
     fn badges_upgrade_at_completed_hour_thresholds() {

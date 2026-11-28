@@ -98,6 +98,8 @@ pub struct Preferences {
     pub avatar: Option<Vec<u8>>,
     pub banner: Option<Vec<u8>>,
     pub profile: crate::profile::Profile,
+    pub first_profile_date: Option<chrono::NaiveDate>,
+    pub hide_member_since: bool,
     pub creator_code: Option<String>,
     pub turn: Option<String>,
     pub hardware: bool,
@@ -117,6 +119,8 @@ impl Default for Preferences {
             avatar: None,
             banner: None,
             profile: Default::default(),
+            first_profile_date: None,
+            hide_member_since: false,
             creator_code: None,
             turn: None,
             hardware: true,
@@ -136,9 +140,18 @@ impl Preferences {
         let mut settings: Self = read_config("config.json");
         settings.nick = signal::nickname(&settings.nick).unwrap_or_default();
         settings.profile.normalize();
+        if !settings.nick.is_empty() && settings.first_profile_date.is_none() {
+            settings.record_profile_date();
+            let _ = settings.save();
+        }
         settings.opus.kbps = settings.opus.kbps.clamp(24, 256);
         settings.log_directory = settings.log_directory.filter(|path| path.is_absolute());
         settings
+    }
+
+    pub fn record_profile_date(&mut self) {
+        self.first_profile_date
+            .get_or_insert_with(|| chrono::Local::now().date_naive());
     }
 
     pub fn save(&self) -> io::Result<()> {

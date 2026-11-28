@@ -107,12 +107,16 @@ impl PublishedProfile {
         let creator = preferences
             .creator_code
             .as_ref()
+            .filter(|_| !preferences.profile.hide_badges)
             .map(|code| (room.id, code.as_str()));
         if self.creator.as_ref().map(|(id, code)| (*id, code.as_str())) != creator {
             self.profile.creator_proof = creator.and_then(|(_, code)| room.creator_proof(code));
             self.creator = creator.map(|(id, code)| (id, code.to_owned()));
         }
         self.profile.style.clone_from(&preferences.profile);
+        self.profile.style.member_since = preferences
+            .first_profile_date
+            .filter(|_| !preferences.hide_member_since);
         if self.avatar != preferences.avatar || self.banner != preferences.banner {
             self.avatar.clone_from(&preferences.avatar);
             self.banner.clone_from(&preferences.banner);
@@ -313,7 +317,11 @@ impl Rooms {
         let auto_watch = preferences.auto_watch;
         let room_sounds = preferences.room_sounds;
         self.profile.update(preferences, room);
-        self.profile.profile.badges = badges;
+        self.profile.profile.badges = if preferences.profile.hide_badges {
+            BadgeLevels::default()
+        } else {
+            badges
+        };
         room.publish(
             status
                 .broadcasts
@@ -1172,9 +1180,10 @@ impl Rooms {
                     ui.vertical(|ui| {
                         profile_ui::nick(ui, style, &member.nick, "", 20.0, egui::Sense::hover());
                         let creator = room.is_project_creator(member);
-                        if creator
-                            || member.owner
-                            || member.profile.badges != BadgeLevels::default()
+                        if !style.hide_badges
+                            && (creator
+                                || member.owner
+                                || member.profile.badges != BadgeLevels::default())
                         {
                             ui.horizontal(|ui| {
                                 profile_ui::badges(ui, member.profile.badges, member.owner, creator)
@@ -1184,7 +1193,24 @@ impl Rooms {
                 });
                 if !member.profile.style.bio.is_empty() {
                     ui.separator();
-                    ui.add(egui::Label::new(&member.profile.style.bio).wrap());
+                    ui.add(
+                        egui::Label::new(&member.profile.style.bio)
+                            .wrap()
+                            .selectable(false),
+                    );
+                }
+                if let Some(date) = member.profile.style.member_since {
+                    ui.separator();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Membro do Janjinha desde {}",
+                                date.format("%d/%m/%Y")
+                            ))
+                            .weak(),
+                        )
+                        .selectable(false),
+                    );
                 }
             });
         if !open {
