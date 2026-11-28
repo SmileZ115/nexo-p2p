@@ -5,7 +5,7 @@ use eframe::egui::{
     epaint::CubicBezierShape,
 };
 
-use crate::profile::{AvatarFrame, BadgeLevels, Nameplate};
+use crate::profile::{AGE_LABELS, AvatarFrame, BadgeLevels, Faction, Nameplate};
 
 use super::{profile_motion, profile_ui::mix, style::palette};
 pub(super) use profile_motion::face_outline;
@@ -389,7 +389,7 @@ pub(super) fn avatar_frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
     let point = |fraction: f32, radius: f32| center + Vec2::angled(fraction * TAU) * radius;
     let phase = if frame == AvatarFrame::Prism {
         ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(85));
+            .request_repaint_after(std::time::Duration::from_millis(24));
         ui.input(|input| input.time as f32 * 0.13)
     } else {
         0.0
@@ -478,10 +478,23 @@ enum Crest {
     Audience,
     Host,
     Creator,
+    Ambassador,
+    Pioneer,
+    Age,
+    Faction(Faction),
 }
 
-pub(super) fn badges(ui: &mut egui::Ui, badges: BadgeLevels, owner: bool, creator: bool) {
-    if creator {
+pub(super) struct SpecialBadges {
+    pub owner: bool,
+    pub creator: bool,
+    pub ambassador: bool,
+    pub pioneer: bool,
+    pub age: Option<u8>,
+    pub faction: Option<Faction>,
+}
+
+pub(super) fn badges(ui: &mut egui::Ui, badges: BadgeLevels, special: SpecialBadges) {
+    if special.creator {
         badge(
             ui,
             Crest::Creator,
@@ -491,13 +504,63 @@ pub(super) fn badges(ui: &mut egui::Ui, badges: BadgeLevels, owner: bool, creato
             None,
         );
     }
-    if owner {
+    if special.owner {
         badge(
             ui,
             Crest::Host,
             "Dono da sala",
             "Anfitrião desta sala".into(),
             rgb(255, 190, 104),
+            None,
+        );
+    }
+    for (shown, mark, title, detail, color) in [
+        (
+            special.ambassador,
+            Crest::Ambassador,
+            "Embaixador",
+            "Ajuda a comunidade a crescer",
+            rgb(127, 221, 255),
+        ),
+        (
+            special.pioneer,
+            Crest::Pioneer,
+            "Pioneiro",
+            "Acompanhou o desenvolvimento desde o início",
+            rgb(255, 182, 107),
+        ),
+    ] {
+        if shown {
+            badge(ui, mark, title, detail.into(), color, None);
+        }
+    }
+    if let Some(age) = special.age
+        && let Some(label) = age
+            .checked_sub(1)
+            .and_then(|index| AGE_LABELS.get(usize::from(index)))
+    {
+        badge(
+            ui,
+            Crest::Age,
+            "Tempo de Janjinha",
+            (*label).into(),
+            rgb(172, 172, 255),
+            Some(age),
+        );
+    }
+    if let Some(faction) = special.faction {
+        let color = match faction {
+            Faction::Aurora => rgb(242, 147, 255),
+            Faction::Forge => rgb(255, 133, 102),
+            Faction::Tide => rgb(115, 219, 255),
+            Faction::Grove => rgb(144, 235, 153),
+        };
+        badge(
+            ui,
+            Crest::Faction(faction),
+            faction.label(),
+            faction.detail().into(),
+            color,
             None,
         );
     }
@@ -706,6 +769,98 @@ fn crest(p: &Painter, rect: Rect, mark: Crest, color: Color32, level: Option<u8>
             shine(p, at(30.0, 12.5), 2.7 * k, rgb(255, 222, 155));
             shine(p, at(10.5, 23.0), 2.15 * k, rgb(165, 230, 255));
         }
+        Crest::Ambassador => {
+            p.circle_stroke(at(20.0, 18.8), 8.7 * k, Stroke::new(1.45 * k, bright));
+            line(p, [at(12.0, 19.0), at(28.0, 19.0)], k, color);
+            for side in [15.4, 24.6] {
+                curve(
+                    p,
+                    [
+                        at(20.0, 10.0),
+                        at(side, 15.0),
+                        at(side, 23.0),
+                        at(20.0, 27.5),
+                    ],
+                    k,
+                    color,
+                );
+            }
+            shine(p, at(29.3, 11.0), 3.3 * k, bright);
+        }
+        Crest::Pioneer => {
+            poly(
+                p,
+                &[
+                    at(7.0, 26.0),
+                    at(18.0, 11.0),
+                    at(24.0, 20.0),
+                    at(28.0, 16.0),
+                    at(34.0, 26.0),
+                ],
+                color,
+            );
+            poly(
+                p,
+                &[
+                    at(14.0, 16.6),
+                    at(18.0, 11.0),
+                    at(22.1, 17.4),
+                    at(18.1, 16.2),
+                ],
+                bright,
+            );
+            diamond(p, at(28.7, 10.0), 3.8 * k, bright);
+        }
+        Crest::Age => {
+            p.circle_filled(at(20.0, 18.0), 9.2 * k, bright);
+            p.circle_filled(at(20.0, 18.0), 7.3 * k, ink);
+            line(p, [at(20.0, 12.5), at(20.0, 18.0)], 1.5 * k, bright);
+            line(p, [at(20.0, 18.0), at(24.5, 20.0)], 1.5 * k, color);
+        }
+        Crest::Faction(faction) => match faction {
+            Faction::Aurora => {
+                shine(p, at(19.7, 18.3), 9.0 * k, bright);
+                diamond(p, at(11.0, 24.0), 2.4 * k, color);
+                diamond(p, at(28.6, 12.0), 2.4 * k, color);
+            }
+            Faction::Forge => {
+                poly(
+                    p,
+                    &[
+                        at(9.0, 14.0),
+                        at(29.0, 14.0),
+                        at(26.5, 19.0),
+                        at(21.5, 20.0),
+                        at(26.0, 25.0),
+                        at(13.0, 25.0),
+                        at(17.6, 20.0),
+                    ],
+                    color,
+                );
+                line(p, [at(10.4, 14.0), at(29.0, 14.0)], 1.65 * k, bright);
+            }
+            Faction::Tide => {
+                for y in [16.4, 22.0] {
+                    curve(
+                        p,
+                        [
+                            at(9.0, y),
+                            at(16.0, y - 10.0),
+                            at(21.0, y + 8.0),
+                            at(31.0, y - 2.0),
+                        ],
+                        2.1 * k,
+                        if y < 18.0 { bright } else { color },
+                    );
+                }
+            }
+            Faction::Grove => {
+                p.circle_filled(at(15.5, 17.2), 5.6 * k, color);
+                p.circle_filled(at(24.0, 14.5), 6.4 * k, bright);
+                line(p, [at(17.0, 26.0), at(24.0, 14.0)], 1.5 * k, ink);
+                line(p, [at(20.0, 21.0), at(14.8, 16.8)], 1.1 * k, ink);
+            }
+        },
     }
     if let Some(level) = level {
         for index in 0..level {

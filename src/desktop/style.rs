@@ -94,7 +94,7 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
     };
     visuals.panel_fill = p.background;
     visuals.window_fill = p.background;
-    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.window_corner_radius = egui::CornerRadius::same(14);
     visuals.window_stroke = Stroke::new(1.0_f32, p.border);
     visuals.extreme_bg_color = p.crust;
     visuals.faint_bg_color = p.mantle;
@@ -105,20 +105,25 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
     visuals.selection.bg_fill = p.border;
     visuals.selection.stroke.color = p.accent;
     for widgets in [
-        &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.hovered,
         &mut visuals.widgets.active,
         &mut visuals.widgets.open,
     ] {
+        widgets.corner_radius = egui::CornerRadius::same(8);
+        widgets.expansion = 0.0;
         widgets.fg_stroke.color = p.text;
         widgets.bg_fill = p.surface;
         widgets.weak_bg_fill = p.surface;
-        widgets.bg_stroke.color = p.border;
+        widgets.bg_stroke = Stroke::new(1.0_f32, p.border);
     }
     visuals.widgets.hovered.weak_bg_fill = p.border;
     visuals.widgets.active.weak_bg_fill = p.border;
     visuals.widgets.active.fg_stroke.color = p.accent;
+    visuals.widgets.hovered.bg_stroke.color = p.accent;
+    visuals.widgets.active.bg_stroke.color = p.accent;
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.noninteractive.fg_stroke.color = p.text;
     let mut style = (*ctx.style()).clone();
     style.visuals = visuals;
     style
@@ -136,7 +141,9 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
         .get_mut(&egui::TextStyle::Heading)
         .unwrap()
         .size = 23.0;
-    style.spacing.item_spacing.y = 6.0;
+    style.spacing.item_spacing = Vec2::new(8.0, 7.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.interact_size.y = 25.0;
     style.spacing.window_margin = egui::Margin::same(12);
     ctx.set_style(style);
 }

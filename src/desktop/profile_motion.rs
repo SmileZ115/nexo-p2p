@@ -11,7 +11,7 @@ use super::{
 
 fn clock(ui: &egui::Ui, rect: Rect) -> f32 {
     if ui.is_rect_visible(rect) {
-        ui.ctx().request_repaint_after(Duration::from_millis(60));
+        ui.ctx().request_repaint_after(Duration::from_millis(21));
     }
     ui.input(|input| input.time as f32)
 }
@@ -22,15 +22,38 @@ pub(super) fn face_outline(rect: Rect, frame: AvatarFrame) -> Vec<Pos2> {
             let angle = step as f32 * TAU / 48.0;
             let (s, c) = angle.sin_cos();
             let offset = match frame {
-                AvatarFrame::Heart => Vec2::new(
-                    s.powi(3) * 0.48,
-                    -(13.0 * c
-                        - 5.0 * (2.0 * angle).cos()
-                        - 2.0 * (3.0 * angle).cos()
-                        - (4.0 * angle).cos()
-                        + 2.0)
-                        / 33.0,
-                ),
+                AvatarFrame::Heart => {
+                    let curves = [
+                        [
+                            Vec2::new(0.0, -0.28),
+                            Vec2::new(0.28, -0.61),
+                            Vec2::new(0.63, -0.40),
+                            Vec2::new(0.48, -0.04),
+                        ],
+                        [
+                            Vec2::new(0.48, -0.04),
+                            Vec2::new(0.40, 0.17),
+                            Vec2::new(0.09, 0.41),
+                            Vec2::new(0.0, 0.42),
+                        ],
+                        [
+                            Vec2::new(0.0, 0.42),
+                            Vec2::new(-0.09, 0.41),
+                            Vec2::new(-0.40, 0.17),
+                            Vec2::new(-0.48, -0.04),
+                        ],
+                        [
+                            Vec2::new(-0.48, -0.04),
+                            Vec2::new(-0.63, -0.40),
+                            Vec2::new(-0.28, -0.61),
+                            Vec2::new(0.0, -0.28),
+                        ],
+                    ];
+                    let [a, b, c, d] = curves[step / 12];
+                    let t = (step % 12) as f32 / 12.0;
+                    let u = 1.0 - t;
+                    a * u.powi(3) + b * (3.0 * t * u * u) + c * (3.0 * t * t * u) + d * t.powi(3)
+                }
                 AvatarFrame::Square => {
                     Vec2::new(c.signum() * c.abs().sqrt(), s.signum() * s.abs().sqrt()) * 0.49
                 }
@@ -91,38 +114,21 @@ pub(super) fn frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
 
     match frame {
         AvatarFrame::Heart => {
-            let pulse = (1.0 + (time * 2.35).sin()) * 0.5;
-            let shutter = ((time * TAU / 6.7).cos() * 0.5 + 0.5).powi(8);
-            if shutter > 0.04 {
-                let from = center + Vec2::new(-0.73, -0.35) * r;
-                let to = center + Vec2::new(0.73, -0.35) * r;
-                let lid = center + Vec2::Y * (shutter * 0.72 - 0.43) * r;
-                curve(
-                    p,
-                    [from, lid - Vec2::X * r * 0.38, lid + Vec2::X * r * 0.38, to],
-                    3.0 * unit,
-                    accent.gamma_multiply(shutter * 0.85),
-                );
-                curve(
-                    p,
-                    [from, lid - Vec2::X * r * 0.38, lid + Vec2::X * r * 0.38, to],
-                    1.0 * unit,
-                    bright.gamma_multiply(shutter * 0.9),
-                );
-            }
-            for direction in [-1.0, 1.0] {
-                let lobe = center + Vec2::new(direction * r * (0.25 + pulse * 0.12), -r * 0.70);
-                heart(
-                    p,
-                    lobe,
-                    (5.4 + pulse * 1.8) * unit,
-                    mix(bright, accent, pulse * 0.25),
-                );
+            let shimmer = 0.64 + 0.22 * (time * 1.4).sin();
+            let inset = face_outline(rect.shrink(4.9), frame);
+            p.add(Shape::closed_line(
+                inset,
+                Stroke::new(0.8 * unit, rgb(255, 214, 183).gamma_multiply(shimmer)),
+            ));
+            for side in [-1.0, 1.0] {
+                let jewel = center + Vec2::new(0.48 * side, -0.64) * r;
+                p.circle_filled(jewel, 2.2 * unit, rgb(193, 59, 122));
+                p.circle_filled(jewel, 1.45 * unit, rgb(255, 194, 215));
                 shine(
                     p,
-                    lobe + Vec2::new(direction * 3.0, -3.0) * unit,
+                    jewel + Vec2::new(1.4 * side, -1.3) * unit,
                     2.0 * unit,
-                    Color32::WHITE.gamma_multiply(0.52 + 0.26 * pulse),
+                    Color32::WHITE.gamma_multiply(shimmer),
                 );
             }
         }
@@ -160,12 +166,7 @@ pub(super) fn frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
                 p.circle_filled(at, 3.8 * unit, tint.gamma_multiply(0.32 * pulse));
                 p.circle_filled(at, 1.6 * unit, tint.gamma_multiply(pulse));
             }
-            shine(
-                p,
-                center - Vec2::Y * (r - 2.0),
-                3.9 * unit,
-                rgb(255, 227, 132),
-            );
+            santa_hat(p, center + Vec2::new(0.40, -0.76) * r, r * 0.88, time);
         }
         AvatarFrame::Flower => {
             for (i, phase) in [0.34_f32, 0.43, 0.84, 0.92].into_iter().enumerate() {
@@ -193,22 +194,7 @@ pub(super) fn frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
             }
         }
         AvatarFrame::Fire => {
-            for i in 0..4 {
-                let phase = i as f32 / 19.0 + 0.17;
-                let at = center + Vec2::angled(phase * TAU) * (r - 3.1);
-                let sway = (time * 4.0 + i as f32 * 1.3).sin() * unit;
-                poly(
-                    p,
-                    &[
-                        at + Vec2::new(-3.5, 1.8) * unit,
-                        at + Vec2::new(-1.0, -4.4) * unit,
-                        at + Vec2::new(sway, -7.2 * unit),
-                        at + Vec2::new(3.3, 0.9) * unit,
-                    ],
-                    mix(accent, bright, 0.58),
-                );
-                diamond(p, at + Vec2::Y * -1.0 * unit, 2.6 * unit, bright);
-            }
+            flame_rim(p, center, r, time);
         }
         AvatarFrame::Spin => {
             for j in 0..3 {
@@ -226,17 +212,117 @@ pub(super) fn frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
         _ => {}
     }
 
+    if frame == AvatarFrame::Fire {
+        return;
+    }
     for index in 0..3 {
         let life = (time * 0.38 + index as f32 / 3.0).fract();
         let side = if index % 2 == 0 { 1.0 } else { -1.0 };
         let point = center + Vec2::new(side * (0.67 + life * 0.14), 0.66 - life * 1.46) * r;
-        let opacity = (life * 4.0).min(1.0) * (1.0 - life).powi(2) * 0.88;
+        let opacity = (std::f32::consts::PI * life).sin().powi(2) * 0.73;
         let tint = bright.gamma_multiply(opacity);
         if frame == AvatarFrame::Heart {
             heart(p, point, 3.3 * unit, tint);
         } else {
             shine(p, point, 2.3 * unit, tint);
         }
+    }
+}
+
+fn santa_hat(p: &Painter, center: Pos2, size: f32, time: f32) {
+    let angle = -0.30 + (time * 2.1).sin() * 0.035;
+    let axis = Vec2::angled(angle);
+    let up = Vec2::new(-axis.y, axis.x);
+    let at = |x: f32, y: f32| center + (axis * x + up * y) * size;
+    let shell = [
+        at(-0.52, 0.17),
+        at(-0.39, -0.23),
+        at(-0.16, -0.58),
+        at(0.17, -0.65),
+        at(0.56, -0.29),
+        at(0.44, 0.18),
+    ];
+    poly(p, &shell, rgb(185, 32, 61));
+    poly(
+        p,
+        &[shell[1], shell[2], shell[3], at(0.29, 0.05), shell[0]],
+        rgb(232, 59, 81),
+    );
+    curve(
+        p,
+        [shell[0], at(-0.49, -0.28), at(-0.14, -0.72), shell[3]],
+        0.055 * size,
+        rgb(255, 135, 152),
+    );
+    line(
+        p,
+        [at(-0.44, 0.16), at(0.43, 0.16)],
+        size * 0.25,
+        rgb(209, 215, 233),
+    );
+    for tuft in 0..7 {
+        let x = -0.43 + tuft as f32 * 0.142;
+        p.circle_filled(at(x, 0.12), size * 0.125, rgb(255, 248, 232));
+    }
+    p.circle_filled(at(0.56, -0.29), size * 0.164, rgb(219, 223, 238));
+    p.circle_filled(at(0.54, -0.33), size * 0.128, rgb(255, 250, 239));
+}
+
+fn flame_rim(p: &Painter, center: Pos2, r: f32, time: f32) {
+    use egui::epaint::Mesh;
+
+    let hot = rgb(255, 240, 178);
+    let amber = rgb(255, 147, 48);
+    let coal = rgb(224, 61, 28);
+    for scale in [0.42_f32, 0.82, 1.0] {
+        let mut mesh = Mesh::default();
+        for column in 0..=36 {
+            let x = column as f32 / 36.0;
+            let radial = Vec2::angled((0.018 + x * 0.464) * TAU);
+            let taper = (std::f32::consts::PI * x).sin().max(0.0).powf(0.65);
+            let noise = (x * 32.0 + time * 3.6).sin() * 0.46
+                + (x * 55.0 - time * 4.4).sin() * 0.30
+                + (x * 12.0 - time * 2.1).sin() * 0.24;
+            let height = r * (0.15 + taper * (0.22 + noise * 0.18)) * scale;
+            let base = center + radial * (r * 0.94);
+            let bend = Vec2::new(height * (0.19 * (x * 9.0 + time * 3.0).sin()), -height);
+            let heat = taper * (0.79 + 0.21 * noise);
+            for (fraction, tint) in [
+                (0.0, coal.gamma_multiply(0.20 * heat)),
+                (0.15, mix(amber, hot, 1.0 - scale).gamma_multiply(heat)),
+                (0.42, amber.gamma_multiply(heat * 0.83)),
+                (0.74, coal.gamma_multiply(heat * 0.50)),
+                (1.0, egui::Color32::TRANSPARENT),
+            ] {
+                mesh.colored_vertex(base + bend * fraction, tint);
+            }
+            if column > 0 {
+                let row = (column - 1) * 5;
+                for i in row..row + 4 {
+                    mesh.add_triangle(i, i + 5, i + 1);
+                    mesh.add_triangle(i + 1, i + 5, i + 6);
+                }
+            }
+        }
+        p.add(Shape::mesh(mesh));
+    }
+    for seed in 0..7 {
+        let life = (time * (0.36 + seed as f32 * 0.017) + seed as f32 * 0.157).fract();
+        let angle = (0.12 + seed as f32 * 0.045) * TAU;
+        let at = center
+            + Vec2::angled(angle) * r * 0.92
+            + Vec2::new((life * 7.0 + seed as f32).sin() * 0.12, -life * 0.76) * r;
+        let fade = (std::f32::consts::PI * life).sin().powi(2);
+        p.circle_filled(
+            at,
+            r * (0.056 - life * 0.020),
+            amber.gamma_multiply(fade * 0.24),
+        );
+        p.circle_filled(
+            at,
+            r * (0.029 - life * 0.012),
+            hot.gamma_multiply(fade * 0.80),
+        );
     }
 }
 

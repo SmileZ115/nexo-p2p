@@ -564,6 +564,30 @@ impl Room {
         })
     }
 
+    pub fn recognition(
+        &self,
+        identity: &iroh::SecretKey,
+        grants: crate::profile::recognition::Grants,
+    ) -> Option<crate::profile::recognition::Recognition> {
+        crate::profile::recognition::Recognition::for_room(
+            identity,
+            grants,
+            self.invite.host.id,
+            self.invite.access,
+            self.id,
+        )
+    }
+
+    pub fn recognized_badges(&self, member: &Member) -> [bool; 2] {
+        member
+            .profile
+            .recognition
+            .as_ref()
+            .map_or([false; 2], |proof| {
+                proof.verify(self.invite.host.id, self.invite.access, member.id)
+            })
+    }
+
     pub fn request_profile(&self, member: Uuid) -> bool {
         self.tx.try_send(Command::ViewProfile { member }).is_ok()
     }
@@ -1068,11 +1092,12 @@ mod tests {
 
     #[test]
     fn hd_profile_images_stay_within_existing_room_message_limit() -> Result<()> {
-        use crate::profile::{ASSET_BYTES, FULL_AVATAR_BYTES};
+        use crate::profile::{FULL_AVATAR_BYTES, PROFILE_IMAGE_BYTES};
         let images = ProfileImages::new(
             Some(&vec![1; FULL_AVATAR_BYTES]),
-            Some(&vec![1; ASSET_BYTES]),
+            Some(&vec![1; PROFILE_IMAGE_BYTES - FULL_AVATAR_BYTES]),
         );
+        assert!(images.avatar.is_some() && images.banner.is_some());
         let message = RoomEvent::ProfileImages {
             member: Uuid::new_v4(),
             version: Uuid::new_v4(),

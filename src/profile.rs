@@ -2,10 +2,15 @@ use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
+#[path = "profile/recognition.rs"]
+pub mod recognition;
+
 pub const BIO_LIMIT: usize = 160;
 pub const AVATAR_BYTES: usize = 2048;
 pub const ASSET_BYTES: usize = 88 * 1024;
-pub const FULL_AVATAR_BYTES: usize = 44 * 1024;
+pub const FULL_AVATAR_BYTES: usize = 100 * 1024;
+// Keep the encoded pair within the existing 192 KiB room frame.
+pub const PROFILE_IMAGE_BYTES: usize = 132 * 1024;
 pub const STATUS_LIMIT: usize = 64;
 pub const PRONOUNS_LIMIT: usize = 32;
 
@@ -43,6 +48,62 @@ profile_choices!(NickEffect { Prismatic => "Prismático", Neon => "Neon", Gradie
 profile_choices!(AvatarFrame { Copper => "Cobre", Crystal => "Cristal", Prism => "Prisma", Heart => "Coração", Square => "Quadrado", Holiday => "Natal", Flower => "Flores", Clouds => "Nuvens", Fire => "Fogo", Spin => "Órbita de luz" });
 profile_choices!(Nameplate { Aurora => "Aurora", Ember => "Brasa", Orbit => "Órbita", Paws => "Toque de patas", Nebula => "Nebulosa", Digital => "Chuva digital", Ravens => "Corvos rubros", Brazil => "Brasil" });
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Faction {
+    Aurora,
+    Forge,
+    Tide,
+    Grove,
+}
+
+impl Faction {
+    pub const ALL: [Self; 4] = [Self::Aurora, Self::Forge, Self::Tide, Self::Grove];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Aurora => "Aurora",
+            Self::Forge => "Forja",
+            Self::Tide => "Maré",
+            Self::Grove => "Bosque",
+        }
+    }
+
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Aurora => "Criatividade e novas ideias",
+            Self::Forge => "Foco e coragem",
+            Self::Tide => "Curiosidade e adaptação",
+            Self::Grove => "Acolhimento e cooperação",
+        }
+    }
+
+    pub fn from_answers(answers: &[Self]) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .filter_map(|faction| {
+                let first = answers.iter().position(|&answer| answer == faction)?;
+                let count = answers.iter().filter(|&&answer| answer == faction).count();
+                Some((faction, count, std::cmp::Reverse(first)))
+            })
+            .max_by_key(|&(_, count, first)| (count, first))
+            .map(|(faction, _, _)| faction)
+    }
+}
+
+pub const AGE_LABELS: [&str; 5] = ["Perfil recente", "1 mês", "6 meses", "1 ano", "2 anos"];
+
+pub fn account_age(created: chrono::NaiveDate, today: chrono::NaiveDate) -> u8 {
+    [0, 1, 6, 12, 24]
+        .iter()
+        .take_while(|&&months| {
+            created
+                .checked_add_months(chrono::Months::new(months))
+                .is_some_and(|date| date <= today)
+        })
+        .count() as u8
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct BadgeLevels {
@@ -79,6 +140,10 @@ pub struct HiddenBadges {
     pub watch: bool,
     pub owner: bool,
     pub creator: bool,
+    pub ambassador: bool,
+    pub pioneer: bool,
+    pub age: bool,
+    pub faction: bool,
 }
 
 impl HiddenBadges {
@@ -87,6 +152,10 @@ impl HiddenBadges {
         watch: true,
         owner: true,
         creator: true,
+        ambassador: true,
+        pioneer: true,
+        age: true,
+        faction: true,
     };
 
     pub fn apply(self, levels: BadgeLevels) -> BadgeLevels {
@@ -105,6 +174,8 @@ pub struct Profile {
     pub pronouns: String,
     pub prism_colors: Option<[[u8; 3]; 3]>,
     pub card_colors: Option<[[u8; 3]; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub faction: Option<Faction>,
     pub hidden_badges: HiddenBadges,
     #[serde(rename = "typeface", alias = "font")]
     pub font: NickFont,
@@ -196,6 +267,10 @@ pub struct RoomProfile {
     pub animated_avatar: bool,
     pub badges: BadgeLevels,
     pub creator_proof: Option<iroh::Signature>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recognition: Option<recognition::Recognition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age: Option<u8>,
 }
 
 impl RoomProfile {
@@ -206,6 +281,9 @@ impl RoomProfile {
     pub fn normalize(&mut self) {
         self.style.normalize();
         self.badges.normalize();
+        self.age = self
+            .age
+            .filter(|age| (1..=AGE_LABELS.len() as u8).contains(age));
         if self.avatar_bytes().is_none() {
             self.avatar = None;
         }
@@ -227,23 +305,33 @@ impl ProfileImages {
     pub fn new(avatar: Option<&[u8]>, banner: Option<&[u8]>) -> Self {
         let encode =
             |bytes: &[u8], limit| (bytes.len() <= limit).then(|| STANDARD_NO_PAD.encode(bytes));
+        let avatar = avatar.filter(|bytes| bytes.len() <= FULL_AVATAR_BYTES);
+        let banner_limit = ASSET_BYTES.min(PROFILE_IMAGE_BYTES - avatar.map_or(0, <[u8]>::len));
         Self {
             avatar: avatar.and_then(|bytes| encode(bytes, FULL_AVATAR_BYTES)),
-            banner: banner.and_then(|bytes| encode(bytes, ASSET_BYTES)),
+            banner: banner.and_then(|bytes| encode(bytes, banner_limit)),
         }
     }
 
     pub fn normalize(&mut self) {
-        for (slot, limit) in [
-            (&mut self.avatar, FULL_AVATAR_BYTES),
-            (&mut self.banner, ASSET_BYTES),
-        ] {
-            if slot
-                .as_deref()
-                .is_some_and(|image| decode_image(image, limit).is_none())
-            {
-                *slot = None;
-            }
+        if self
+            .avatar
+            .as_deref()
+            .is_some_and(|image| decode_image(image, FULL_AVATAR_BYTES).is_none())
+        {
+            self.avatar = None;
+        }
+        let used = self
+            .avatar
+            .as_deref()
+            .map_or(0, |encoded| encoded.len() * 3 / 4);
+        let banner_limit = ASSET_BYTES.min(PROFILE_IMAGE_BYTES - used);
+        if self
+            .banner
+            .as_deref()
+            .is_some_and(|image| decode_image(image, banner_limit).is_none())
+        {
+            self.banner = None;
         }
     }
 
@@ -285,6 +373,24 @@ pub fn decode_image(data: &str, limit: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn age_uses_calendar_milestones_and_factions_use_the_first_answer_to_break_ties() {
+        let date = |year, month, day| chrono::NaiveDate::from_ymd_opt(year, month, day).unwrap();
+        let created = date(2026, 1, 31);
+        assert_eq!(account_age(created, date(2026, 1, 29)), 0);
+        assert_eq!(account_age(created, date(2026, 2, 28)), 2);
+        assert_eq!(account_age(created, date(2028, 1, 31)), 5);
+        use Faction::*;
+        assert_eq!(
+            Faction::from_answers(&[Tide, Grove, Forge, Grove, Tide]),
+            Some(Tide)
+        );
+        assert_eq!(
+            Faction::from_answers(&[Tide, Grove, Forge, Grove, Grove]),
+            Some(Grove)
+        );
+    }
 
     #[test]
     fn tags_keep_five_graphemes_and_only_known_emotes() {

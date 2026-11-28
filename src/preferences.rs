@@ -101,6 +101,10 @@ pub struct Preferences {
     pub first_profile_date: Option<chrono::NaiveDate>,
     pub hide_member_since: bool,
     pub creator_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge_identity: Option<iroh::SecretKey>,
+    #[serde(skip_serializing_if = "crate::profile::recognition::Grants::is_empty")]
+    pub badge_grants: crate::profile::recognition::Grants,
     pub turn: Option<String>,
     pub hardware: bool,
     pub opus: OpusSettings,
@@ -122,6 +126,8 @@ impl Default for Preferences {
             first_profile_date: None,
             hide_member_since: false,
             creator_code: None,
+            badge_identity: None,
+            badge_grants: Default::default(),
             turn: None,
             hardware: true,
             opus: OpusSettings::default(),
@@ -140,7 +146,9 @@ impl Preferences {
         let mut settings: Self = read_config("config.json");
         settings.nick = signal::nickname(&settings.nick).unwrap_or_default();
         settings.profile.normalize();
-        if !settings.nick.is_empty() && settings.first_profile_date.is_none() {
+        if !settings.nick.is_empty()
+            && (settings.first_profile_date.is_none() || settings.badge_identity.is_none())
+        {
             settings.record_profile_date();
             let _ = settings.save();
         }
@@ -150,6 +158,8 @@ impl Preferences {
     }
 
     pub fn record_profile_date(&mut self) {
+        self.badge_identity
+            .get_or_insert_with(iroh::SecretKey::generate);
         self.first_profile_date
             .get_or_insert_with(|| chrono::Local::now().date_naive());
     }

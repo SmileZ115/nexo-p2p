@@ -103,6 +103,7 @@ struct PublishedProfile {
     profile: RoomProfile,
     images: ProfileImages,
     creator: Option<(Uuid, String)>,
+    badge_identity: Option<(Uuid, iroh::PublicKey, crate::profile::recognition::Grants)>,
 }
 
 impl PublishedProfile {
@@ -120,10 +121,35 @@ impl PublishedProfile {
         self.profile.style.member_since = preferences
             .first_profile_date
             .filter(|_| !preferences.hide_member_since);
+        let hidden = preferences.profile.hidden_badges;
+        let mut grants = preferences.badge_grants.clone();
+        if hidden.ambassador {
+            grants.ambassador = None;
+        }
+        if hidden.pioneer {
+            grants.pioneer = None;
+        }
+        let identity = preferences
+            .badge_identity
+            .as_ref()
+            .filter(|_| !grants.is_empty());
+        let badge_identity = identity.map(|key| (room.id, key.public(), grants.clone()));
+        if self.badge_identity != badge_identity {
+            self.profile.recognition = identity.and_then(|key| room.recognition(key, grants));
+            self.badge_identity = badge_identity;
+        }
+        self.profile.age = preferences
+            .first_profile_date
+            .filter(|_| !hidden.age)
+            .map(|date| crate::profile::account_age(date, chrono::Local::now().date_naive()))
+            .filter(|&age| age > 0);
+        if hidden.faction {
+            self.profile.style.faction = None;
+        }
         if self.avatar != preferences.avatar || self.banner != preferences.banner {
             self.avatar.clone_from(&preferences.avatar);
             self.banner.clone_from(&preferences.banner);
-            self.images = ProfileImages::new(self.avatar.as_deref(), self.banner.as_deref());
+            self.images = avatar::room_images(self.avatar.as_deref(), self.banner.as_deref());
             self.profile.animated_avatar = self.avatar.as_deref().is_some_and(|data| {
                 matches!(image::guess_format(data), Ok(image::ImageFormat::Gif))
             });
@@ -141,10 +167,17 @@ impl PublishedProfile {
 struct ProfileCard {
     member: Option<Uuid>,
     requested: Option<(Uuid, Instant)>,
-    assets: Option<(Uuid, ProfileImages)>,
+    assets: Option<CardImages>,
     enlarged: bool,
+    preview: ImageCache,
     avatar: ImageCache,
     banner: ImageCache,
+}
+
+struct CardImages {
+    version: Uuid,
+    avatar: Option<Vec<u8>>,
+    banner: Option<Vec<u8>>,
 }
 
 struct AnimatedAvatar {
@@ -395,7 +428,17 @@ impl Rooms {
                             .requested
                             .is_some_and(|(expected, _)| expected == version)
                     {
-                        self.profile_card.assets = Some((version, images));
+                        self.profile_card.assets = Some(CardImages {
+                            version,
+                            avatar: images
+                                .avatar
+                                .as_deref()
+                                .and_then(|data| decode_image(data, FULL_AVATAR_BYTES)),
+                            banner: images
+                                .banner
+                                .as_deref()
+                                .and_then(|data| decode_image(data, ASSET_BYTES)),
+                        });
                     }
                 }
                 RoomEvent::Peer { from, message } => {
@@ -1041,13 +1084,20 @@ impl Rooms {
                     self.participants_open = !self.participants_open;
                 }
                 if self.participants_open {
+                    let anchor = trigger.rect.right_bottom() + Vec2::new(0.0, 5.0);
+                    let available = (ui.ctx().screen_rect().bottom() - anchor.y - 66.0).max(65.0);
+                    let list_height = (room.members.len() as f32 * 58.0 + 6.0)
+                        .clamp(232.0, 530.0)
+                        .min(available);
                     egui::Area::new(egui::Id::new("room-participants"))
                         .order(egui::Order::Foreground)
                         .pivot(egui::Align2::RIGHT_TOP)
-                        .fixed_pos(trigger.rect.right_bottom() + Vec2::new(0.0, 4.0))
+                        .fixed_pos(anchor)
+                        .default_height(list_height + 52.0)
                         .show(ui.ctx(), |ui| {
                             egui::Frame::popup(ui.style()).show(ui, |ui| {
                                 ui.set_width(308.0);
+                                ui.set_min_height(list_height + 36.0);
                                 ui.style_mut().interaction.selectable_labels = false;
                                 ui.add(
                                     egui::Label::new(
@@ -1071,7 +1121,9 @@ impl Rooms {
                                     })
                                 });
                                 egui::ScrollArea::vertical()
-                                    .max_height(430.0)
+                                    .max_height(list_height)
+                                    .min_scrolled_height(list_height)
+                                    .auto_shrink([false, false])
                                     .show(ui, |ui| {
                                         let mut members: Vec<_> = room.members.iter().collect();
                                         members.sort_by_cached_key(|member| {
@@ -1079,7 +1131,7 @@ impl Rooms {
                                         });
                                         for member in members {
                                             let (rect, row) = ui.allocate_exact_size(
-                                                Vec2::new(ui.available_width(), 46.0),
+                                                Vec2::new(ui.available_width(), 51.0),
                                                 egui::Sense::click(),
                                             );
                                             if !ui.is_rect_visible(rect) {
@@ -1213,13 +1265,15 @@ impl Rooms {
             return;
         };
         let card = &mut self.profile_card;
-        let images = if id == room.id {
-            Some(&self.profile.images)
-        } else if let Some(version) = member.profile.images {
+        let version = member.profile.images;
+        let local = id == room.id;
+        let images = if local {
+            None
+        } else if let Some(version) = version {
             if card
                 .assets
                 .as_ref()
-                .is_none_or(|(current, _)| *current != version)
+                .is_none_or(|assets| assets.version != version)
                 && card.requested.is_none_or(|(current, time)| {
                     current != version || time.elapsed() >= Duration::from_secs(3)
                 })
@@ -1229,34 +1283,29 @@ impl Rooms {
             }
             card.assets
                 .as_ref()
-                .filter(|(current, _)| *current == version)
-                .map(|(_, images)| images)
+                .filter(|assets| assets.version == version)
         } else {
             None
         };
-        let photo = images
-            .and_then(|images| decode_image(images.avatar.as_ref()?, FULL_AVATAR_BYTES))
-            .or_else(|| member.profile.avatar_bytes());
-        let banner = images.and_then(|images| decode_image(images.banner.as_ref()?, ASSET_BYTES));
+        let (full_photo, banner) = if local {
+            (
+                self.profile.avatar.as_deref(),
+                self.profile.banner.as_deref(),
+            )
+        } else {
+            (
+                images.and_then(|assets| assets.avatar.as_deref()),
+                images.and_then(|assets| assets.banner.as_deref()),
+            )
+        };
+        let thumbnail = full_photo
+            .is_none()
+            .then(|| member.profile.avatar_bytes())
+            .flatten();
+        let photo = full_photo.or(thumbnail.as_deref());
         let style = &member.profile.style;
         let colors = palette(ctx);
-        let [body, hero] = style
-            .card_colors
-            .map(|[first, second]| {
-                [
-                    profile_ui::mix(
-                        colors.background,
-                        egui::Color32::from_rgb(first[0], first[1], first[2]),
-                        0.38,
-                    ),
-                    profile_ui::mix(
-                        colors.surface,
-                        egui::Color32::from_rgb(second[0], second[1], second[2]),
-                        0.72,
-                    ),
-                ]
-            })
-            .unwrap_or([colors.background, colors.surface]);
+        let [body, hero] = profile_ui::card_tints(style, &colors);
         let mut open = true;
         let width = 302.0_f32.min((ctx.screen_rect().width() - 322.0).max(220.0));
         egui::Window::new("Perfil")
@@ -1272,7 +1321,7 @@ impl Rooms {
                     ui.allocate_exact_size(Vec2::new(width, 142.0), egui::Sense::hover());
                 let backdrop = egui::Rect::from_min_size(header.min, Vec2::new(width, 107.0));
                 ui.painter().rect_filled(backdrop, 8.0, hero);
-                if let Some(texture) = card.banner.texture(ui, banner.as_deref()) {
+                if let Some(texture) = card.banner.texture(ui, banner) {
                     ui.painter().image(
                         texture,
                         backdrop,
@@ -1288,7 +1337,7 @@ impl Rooms {
                 let mut picture = ui.new_child(egui::UiBuilder::new().max_rect(avatar));
                 let photo = avatar::show(
                     &mut picture,
-                    photo.as_deref(),
+                    photo,
                     &mut card.avatar,
                     74.0,
                     style.avatar_frame,
@@ -1313,15 +1362,19 @@ impl Rooms {
                     );
                 }
                 let hidden = style.hidden_badges;
-                let earned = hidden.apply(member.profile.badges);
-                let owner = member.owner && !hidden.owner;
-                let creator = !hidden.creator && room.is_project_creator(member);
-                if owner || creator || earned != BadgeLevels::default() {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        profile_ui::badges(ui, earned, owner, creator);
-                    });
-                }
+                let [ambassador, pioneer] = room.recognized_badges(member);
+                let special = profile_ui::SpecialBadges {
+                    owner: member.owner && !hidden.owner,
+                    creator: !hidden.creator && room.is_project_creator(member),
+                    ambassador: ambassador && !hidden.ambassador,
+                    pioneer: pioneer && !hidden.pioneer,
+                    age: member.profile.age.filter(|_| !hidden.age),
+                    faction: style.faction.filter(|_| !hidden.faction),
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    profile_ui::badges(ui, hidden.apply(member.profile.badges), special);
+                });
                 if !style.bio.is_empty() {
                     ui.separator();
                     ui.add(egui::Label::new(&style.bio).wrap().selectable(false));
@@ -1342,10 +1395,18 @@ impl Rooms {
                         .screen_rect()
                         .height()
                         .min(ctx.screen_rect().width())
-                        .min(360.0)
+                        .min(608.0)
                         - 60.0;
-                    if let Some(texture) = card.avatar.texture(ui, photo.as_deref()) {
-                        ui.image((texture, Vec2::splat(side.max(90.0))));
+                    if let Some(texture) = card.preview.texture(ui, full_photo) {
+                        let native = card.preview.current_size().map_or(side, |[width, height]| {
+                            width.min(height) as f32 / ctx.pixels_per_point()
+                        });
+                        ui.image((texture, Vec2::splat(side.min(native).max(1.0))));
+                    } else if !local && images.is_none() && version.is_some() {
+                        ui.spinner();
+                        ui.label("Carregando a foto original…");
+                    } else {
+                        ui.label("Este perfil só disponibilizou uma miniatura.");
                     }
                     ui.button("Fechar").clicked()
                 });

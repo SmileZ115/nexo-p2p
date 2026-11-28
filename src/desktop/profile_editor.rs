@@ -4,12 +4,61 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     preferences::Preferences,
     profile::{
-        AvatarFrame, BIO_LIMIT, HiddenBadges, Nameplate, NickEffect, NickFont, PRONOUNS_LIMIT,
-        Profile, STATUS_LIMIT,
+        AvatarFrame, BIO_LIMIT, Faction, HiddenBadges, Nameplate, NickEffect, NickFont,
+        PRONOUNS_LIMIT, Profile, STATUS_LIMIT,
+        recognition::{Grants, Role},
     },
 };
 
 use super::{avatar, profile_ui, style::palette};
+
+const QUIZ: [(&str, [&str; 4]); 5] = [
+    (
+        "O que você faz quando a sala está quieta?",
+        [
+            "Invento uma atividade para o grupo",
+            "Proponho um desafio com um objetivo claro",
+            "Procuro algo diferente para explorar",
+            "Chamo quem ainda não falou para participar",
+        ],
+    ),
+    (
+        "Que papel você prefere em um projeto?",
+        [
+            "Imaginar o conceito e dar forma às ideias",
+            "Assumir as partes difíceis e terminar o que comecei",
+            "Testar caminhos que ninguém tentou ainda",
+            "Conectar as pessoas e ajudar quem precisar",
+        ],
+    ),
+    (
+        "O plano deu errado. O que você faz primeiro?",
+        [
+            "Improviso uma solução criativa",
+            "Divido o problema em etapas e parto para a ação",
+            "Investigo o que aconteceu e mudo de estratégia",
+            "Escuto o grupo para resolvermos juntos",
+        ],
+    ),
+    (
+        "Qual elogio mais combina com você?",
+        [
+            "Você sempre traz uma ideia original",
+            "Você continua mesmo quando fica difícil",
+            "Você percebe oportunidades que passam batidas",
+            "Com você, todo mundo se sente parte do grupo",
+        ],
+    ),
+    (
+        "O que tornaria uma noite em grupo memorável?",
+        [
+            "Criarmos algo engraçado para lembrar depois",
+            "Superarmos um desafio que parecia impossível",
+            "Descobrirmos um jogo que ninguém conhecia",
+            "Reunirmos gente querida para conversar sem pressa",
+        ],
+    ),
+];
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Tab {
@@ -17,7 +66,8 @@ enum Tab {
     Identity,
     Nick,
     Decorations,
-    Visibility,
+    MiniProfile,
+    Badges,
 }
 
 #[derive(Default)]
@@ -25,6 +75,11 @@ pub(super) struct Editor {
     tab: Tab,
     hex: String,
     avatar: avatar::ImageCache,
+    answers: Vec<Faction>,
+    quiz_open: bool,
+    badge_code: String,
+    recipient: String,
+    badge_notice: Option<(bool, String)>,
 }
 
 impl Editor {
@@ -45,16 +100,42 @@ impl Editor {
         prefs: &mut Preferences,
         loading: bool,
     ) -> Option<avatar::ImageKind> {
-        ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
-                (Tab::Identity, "Identidade"),
-                (Tab::Nick, "Nick e cores"),
-                (Tab::Decorations, "Molduras e placas"),
-                (Tab::Visibility, "Visibilidade"),
-            ] {
-                ui.selectable_value(&mut self.tab, tab, label);
-            }
-        });
+        let colors = palette(ui.ctx());
+        egui::Frame::new()
+            .fill(colors.mantle)
+            .corner_radius(11_u8)
+            .inner_margin(5)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
+                    for (tab, label) in [
+                        (Tab::Identity, "Identidade"),
+                        (Tab::Nick, "Nick e cores"),
+                        (Tab::Decorations, "Molduras e placas"),
+                        (Tab::MiniProfile, "Mini perfil"),
+                        (Tab::Badges, "Badges"),
+                    ] {
+                        let selected = self.tab == tab;
+                        let mut button =
+                            egui::Button::new(RichText::new(label).color(if selected {
+                                colors.accent
+                            } else {
+                                colors.subtext
+                            }))
+                            .corner_radius(8_u8);
+                        if selected {
+                            button = button
+                                .fill(colors.surface)
+                                .stroke(Stroke::new(1.0_f32, colors.border));
+                        } else {
+                            button = button.frame(false);
+                        }
+                        if ui.add(button).clicked() {
+                            self.tab = tab;
+                        }
+                    }
+                });
+            });
         ui.add_space(8.0);
         let mut image = None;
         match self.tab {
@@ -97,6 +178,24 @@ impl Editor {
                         );
                     });
                 });
+                ui.horizontal_wrapped(|ui| {
+                    for pronouns in [
+                        "ele/dele",
+                        "ela/dela",
+                        "he/him",
+                        "she/her",
+                        "elu/delu",
+                        "they/them",
+                    ] {
+                        if ui
+                            .selectable_label(prefs.profile.pronouns == pronouns, pronouns)
+                            .clicked()
+                        {
+                            prefs.profile.pronouns = pronouns.into();
+                        }
+                    }
+                });
+                ui.add_space(4.0);
                 ui.label("Tag");
                 ui.horizontal(|ui| {
                     super::emotes::picker(ui, &mut prefs.profile.tag.emote);
@@ -283,7 +382,8 @@ impl Editor {
                         }
                     }
                 });
-                ui.add_space(8.0);
+            }
+            Tab::MiniProfile => {
                 ui.label(RichText::new("Fundo do mini perfil").strong());
                 ui.horizontal_wrapped(|ui| {
                     if let Some(colors) = &mut prefs.profile.card_colors {
@@ -298,8 +398,39 @@ impl Editor {
                         prefs.profile.card_colors = Some([[84, 61, 135], [63, 122, 164]]);
                     }
                 });
+                ui.add_space(12.0);
+                let colors = palette(ui.ctx());
+                let [body, hero] = profile_ui::card_tints(&prefs.profile, &colors);
+                egui::Frame::new()
+                    .fill(body)
+                    .corner_radius(12.0)
+                    .inner_margin(12.0)
+                    .stroke(Stroke::new(1.0_f32, colors.border))
+                    .show(ui, |ui| {
+                        let width = ui.available_width().min(288.0);
+                        let (banner, _) =
+                            ui.allocate_exact_size(Vec2::new(width, 59.0), Sense::hover());
+                        ui.painter().rect_filled(banner, 9.0, hero);
+                        profile_ui::nick(
+                            ui,
+                            &prefs.profile,
+                            sample_nick(&prefs.nick),
+                            "",
+                            20.0,
+                            Sense::hover(),
+                        );
+                        if !prefs.profile.pronouns.is_empty() {
+                            ui.weak(&prefs.profile.pronouns);
+                        }
+                        if !prefs.profile.status.is_empty() {
+                            ui.label(&prefs.profile.status);
+                        }
+                        if !prefs.profile.bio.is_empty() {
+                            ui.label(&prefs.profile.bio);
+                        }
+                    });
             }
-            Tab::Visibility => {
+            Tab::Badges => {
                 ui.label(RichText::new("Badges no mini perfil").strong());
                 let badges = &mut prefs.profile.hidden_badges;
                 for (hidden, name) in [
@@ -307,6 +438,10 @@ impl Editor {
                     (&mut badges.watch, "Audiência"),
                     (&mut badges.owner, "Dono da sala"),
                     (&mut badges.creator, "Criador do Janjinha"),
+                    (&mut badges.ambassador, "Embaixador"),
+                    (&mut badges.pioneer, "Pioneiro"),
+                    (&mut badges.age, "Tempo de Janjinha"),
+                    (&mut badges.faction, "Facção"),
                 ] {
                     let mut shown = !*hidden;
                     ui.checkbox(&mut shown, name);
@@ -327,6 +462,9 @@ impl Editor {
                     ));
                 }
                 ui.separator();
+                self.faction_quiz(ui, &mut prefs.profile);
+                ui.separator();
+                self.recognition(ui, prefs);
                 ui.collapsing("Badge de criador", |ui| {
                     ui.add(
                         egui::TextEdit::singleline(
@@ -340,6 +478,143 @@ impl Editor {
             }
         }
         image
+    }
+
+    fn faction_quiz(&mut self, ui: &mut egui::Ui, profile: &mut Profile) {
+        ui.label(RichText::new("Descubra sua facção").strong());
+        if !self.quiz_open {
+            if let Some(faction) = profile.faction {
+                ui.label(RichText::new(faction.label()).color(palette(ui.ctx()).accent));
+                ui.weak(faction.detail());
+            }
+            if ui
+                .button(if profile.faction.is_some() {
+                    "Refazer questionário"
+                } else {
+                    "Responder questionário"
+                })
+                .clicked()
+            {
+                self.answers.clear();
+                self.quiz_open = true;
+            }
+            return;
+        }
+        let step = self.answers.len();
+        let (question, choices) = QUIZ[step];
+        ui.label(format!("{}/{} · {question}", step + 1, QUIZ.len()));
+        for offset in 0..4 {
+            let index = (step + offset) % 4;
+            if ui.button(choices[index]).clicked() {
+                self.answers.push(Faction::ALL[index]);
+                if self.answers.len() == QUIZ.len() {
+                    profile.faction = Faction::from_answers(&self.answers);
+                    profile.hidden_badges.faction = false;
+                    profile.hide_badges = false;
+                    self.quiz_open = false;
+                }
+                return;
+            }
+        }
+        ui.horizontal(|ui| {
+            if !self.answers.is_empty() && ui.button("Voltar uma pergunta").clicked() {
+                self.answers.pop();
+            }
+            if ui.button("Cancelar questionário").clicked() {
+                self.quiz_open = false;
+            }
+        });
+    }
+
+    fn recognition(&mut self, ui: &mut egui::Ui, prefs: &mut Preferences) {
+        ui.collapsing("Embaixador e Pioneiro", |ui| {
+            ui.weak("Envie o seu ID ao criador do Janjinha para receber um código de badge.");
+            let id = prefs.badge_identity.as_ref().map(iroh::SecretKey::public);
+            if let Some(id) = id {
+                if ui.button("Copiar meu ID de badge").clicked() {
+                    ui.ctx().copy_text(id.to_string());
+                    self.badge_notice = Some((true, "ID copiado.".into()));
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.badge_code)
+                            .hint_text("Código recebido")
+                            .char_limit(96),
+                    );
+                    if ui.button("Ativar badge").clicked() {
+                        self.badge_notice =
+                            Some(match prefs.badge_grants.redeem(id, &self.badge_code) {
+                                Some(role) => {
+                                    self.badge_code.clear();
+                                    match role {
+                                        Role::Ambassador => {
+                                            prefs.profile.hidden_badges.ambassador = false
+                                        }
+                                        Role::Pioneer => {
+                                            prefs.profile.hidden_badges.pioneer = false
+                                        }
+                                    }
+                                    prefs.profile.hide_badges = false;
+                                    (
+                                        true,
+                                        format!(
+                                            "{} ativado. Use Salvar para aplicar.",
+                                            role.label()
+                                        ),
+                                    )
+                                }
+                                None => (
+                                    false,
+                                    "O código é inválido ou foi emitido para outro perfil.".into(),
+                                ),
+                            });
+                    }
+                });
+                for role in Role::ALL {
+                    if prefs.badge_grants.signature(role).is_some() {
+                        ui.weak(format!("{} · ativado", role.label()));
+                    }
+                }
+            }
+            if let Some(secret) = prefs
+                .creator_code
+                .as_deref()
+                .filter(|code| crate::profile::creator_secret(code).is_some())
+            {
+                ui.separator();
+                ui.label(RichText::new("Emitir código de badge").strong());
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.recipient)
+                        .hint_text("ID do perfil de quem vai receber")
+                        .char_limit(100),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for role in Role::ALL {
+                        if ui.button(role.label()).clicked() {
+                            let code = self
+                                .recipient
+                                .trim()
+                                .parse::<iroh::PublicKey>()
+                                .ok()
+                                .and_then(|id| Grants::issue(secret, id, role));
+                            self.badge_notice = Some(if let Some(code) = code {
+                                ui.ctx().copy_text(code);
+                                (true, "Código copiado. Envie-o ao perfil indicado.".into())
+                            } else {
+                                (false, "Confira o ID do perfil.".into())
+                            });
+                        }
+                    }
+                });
+            }
+            if let Some((ok, text)) = &self.badge_notice {
+                if *ok {
+                    ui.label(text);
+                } else {
+                    ui.colored_label(ui.visuals().error_fg_color, text);
+                }
+            }
+        });
     }
 
     fn colors(&mut self, ui: &mut egui::Ui, current: &mut Option<[u8; 3]>) {

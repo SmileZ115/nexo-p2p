@@ -10,7 +10,7 @@ use eframe::egui::{
 
 use crate::profile::{NickEffect, NickFont, Profile};
 
-pub(super) use super::profile_decor::{avatar_frame, badges, nameplate};
+pub(super) use super::profile_decor::{SpecialBadges, avatar_frame, badges, nameplate};
 use super::{emotes, style::palette};
 
 pub(super) fn install_fonts(ctx: &egui::Context) {
@@ -103,25 +103,12 @@ pub(super) fn nick(
         NickFont::Handwritten => size * 1.20,
         _ => size,
     };
-    let scale = if effect == NickEffect::Gummy {
-        1.0 + 0.10 * (time * 3.0).sin()
-    } else {
-        1.0
-    };
-    let font = FontId::new(font_size * scale, family(profile.font));
-    let stable_font = FontId::new(
-        font_size
-            * if effect == NickEffect::Gummy {
-                1.1
-            } else {
-                1.0
-            },
-        family(profile.font),
-    );
+    let font = FontId::new(font_size, family(profile.font));
     let tiny = FontId::proportional(size * 0.75);
     let available = ui.available_width().max(0.0);
+    let ctx = ui.ctx().clone();
     let plain = |value: &str, font: FontId, tint| {
-        ui.fonts(|fonts| fonts.layout_no_wrap(value.to_owned(), font, tint))
+        ctx.fonts(|fonts| fonts.layout_no_wrap(value.to_owned(), font, tint))
     };
     let has_icon = !profile.tag.emote.is_empty();
     let has_tag = has_icon || !profile.tag.text.is_empty();
@@ -150,8 +137,8 @@ pub(super) fn nick(
         (0.0, 0.0)
     };
     let nick_budget = (available - tag_space - title_space).max(0.0);
-    let show_nick = fit_nick(ui, nick, &stable_font, nick_budget);
-    let reserved = plain(show_nick.as_ref(), stable_font, base)
+    let show_nick = fit_nick(ui, nick, &font, nick_budget);
+    let reserved = plain(show_nick.as_ref(), font.clone(), base)
         .size()
         .x
         .min(nick_budget);
@@ -163,7 +150,7 @@ pub(super) fn nick(
         for (i, ch) in show_nick.chars().enumerate() {
             let pos = i as f32 / count;
             let color = if effect == NickEffect::Prismatic {
-                prism(profile.prism_colors, time * 0.28 + pos * 0.78)
+                prism(profile.prism_colors, time * 0.40 + pos * 0.78)
             } else {
                 mix(
                     profile
@@ -181,11 +168,15 @@ pub(super) fn nick(
         }
     } else {
         let face = if effect == NickEffect::Neon {
-            mix(base, Color32::WHITE, 0.68 - dip * 0.27)
+            mix(base, Color32::WHITE, 0.23 - dip * 0.065)
         } else {
             base
         };
-        job.append(show_nick.as_ref(), 0.0, TextFormat::simple(font, face));
+        job.append(
+            show_nick.as_ref(),
+            0.0,
+            TextFormat::simple(font.clone(), face),
+        );
     }
     job.wrap.max_width = nick_budget;
     job.wrap.max_rows = 1;
@@ -206,18 +197,40 @@ pub(super) fn nick(
         .with_clip_rect(rect.expand2(Vec2::new(0.0, 2.0)));
     let mid = rect.center().y;
     let origin = Pos2::new(rect.left(), mid - galley.size().y * 0.5);
-    if effect == NickEffect::Neon {
-        let [r, g, b, _] = base.to_array();
-        let glow = Color32::from_rgba_unmultiplied(r, g, b, (29.0 - dip * 15.0) as u8);
-        for step in 0..8 {
-            p.add(Shape::galley_with_override_text_color(
-                origin + Vec2::angled(TAU * step as f32 / 8.0),
-                galley.clone(),
-                glow,
-            ));
+    if effect == NickEffect::Gummy {
+        let mut x = origin.x;
+        for (index, grapheme) in show_nick.graphemes(true).enumerate() {
+            let wave = (time * 4.3 - index as f32 * 0.63).sin();
+            let pulse = wave * 0.075;
+            let mut glyph_font = font.clone();
+            glyph_font.size = ((font_size * (1.0 + pulse)) * 4.0).round() / 4.0;
+            let width = plain(grapheme, font.clone(), base).size().x;
+            let glyph = plain(grapheme, glyph_font, base);
+            p.galley(
+                Pos2::new(
+                    x + (width - glyph.size().x) * 0.5,
+                    mid - glyph.size().y * 0.5 - wave * 1.35,
+                ),
+                glyph,
+                base,
+            );
+            x += width;
         }
+    } else {
+        if effect == NickEffect::Neon {
+            let [r, g, b, _] = base.to_array();
+            let glow = Color32::from_rgba_unmultiplied(r, g, b, (13.0 - dip * 5.0) as u8);
+            for step in 0..4 {
+                let offset = Vec2::angled(TAU * step as f32 / 4.0) * 0.92;
+                p.add(Shape::galley_with_override_text_color(
+                    origin + offset,
+                    galley.clone(),
+                    glow,
+                ));
+            }
+        }
+        p.galley(origin, galley, base);
     }
-    p.galley(origin, galley, base);
     if show_tag {
         let tag = Rect::from_center_size(
             Pos2::new(rect.left() + reserved + 5.0 + tag_width * 0.5, mid),
@@ -306,7 +319,7 @@ fn fit_nick<'a>(ui: &egui::Ui, nick: &'a str, font: &FontId, available: f32) -> 
 }
 
 fn animated_time(ui: &egui::Ui) -> f32 {
-    ui.ctx().request_repaint_after(Duration::from_millis(40));
+    ui.ctx().request_repaint_after(Duration::from_millis(24));
     ui.input(|input| input.time) as f32
 }
 
@@ -321,4 +334,23 @@ pub(super) fn mix(first: Color32, last: Color32, t: f32) -> Color32 {
         blend(first.g(), last.g()),
         blend(first.b(), last.b()),
     )
+}
+
+pub(super) fn card_tints(profile: &Profile, colors: &super::style::Palette) -> [Color32; 2] {
+    profile
+        .card_colors
+        .map_or([colors.background, colors.surface], |[body, hero]| {
+            [
+                mix(
+                    colors.background,
+                    Color32::from_rgb(body[0], body[1], body[2]),
+                    0.57,
+                ),
+                mix(
+                    colors.surface,
+                    Color32::from_rgb(hero[0], hero[1], hero[2]),
+                    0.76,
+                ),
+            ]
+        })
 }

@@ -5,7 +5,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::profile::{ASSET_BYTES, AVATAR_BYTES, AvatarFrame, FULL_AVATAR_BYTES};
+use crate::profile::{
+    ASSET_BYTES, AVATAR_BYTES, AvatarFrame, FULL_AVATAR_BYTES, PROFILE_IMAGE_BYTES,
+};
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use image::{
@@ -32,7 +34,7 @@ impl ImageKind {
 
     fn dimensions(self) -> (u32, u32) {
         match self {
-            Self::Avatar => (384, 384),
+            Self::Avatar => (768, 768),
             Self::Banner => (960, 320),
         }
     }
@@ -69,7 +71,10 @@ pub(super) async fn choose(kind: ImageKind) -> Result<Option<Vec<u8>>> {
                 .map(|frame| {
                     let frame = frame?;
                     let resized = match kind {
-                        ImageKind::Avatar => crop(frame.buffer(), 192, 192),
+                        ImageKind::Avatar => {
+                            let side = frame.buffer().width().min(frame.buffer().height()).min(320);
+                            crop(frame.buffer(), side, side)
+                        }
                         ImageKind::Banner => crop(frame.buffer(), 768, 256),
                     };
                     Ok(Frame::from_parts(resized, 0, 0, frame.delay()))
@@ -83,7 +88,13 @@ pub(super) async fn choose(kind: ImageKind) -> Result<Option<Vec<u8>>> {
             .decode()
             .context("Não foi possível abrir a imagem de perfil.")?
             .into_rgba8();
-        let cropped = crop(&photo, width, height);
+        let cropped = match kind {
+            ImageKind::Avatar => {
+                let side = photo.width().min(photo.height()).min(width);
+                crop(&photo, side, side)
+            }
+            ImageKind::Banner => crop(&photo, width, height),
+        };
         if cropped.pixels().all(|pixel| pixel.0[3] == 255) {
             bounded_jpeg(cropped, kind.limit()).map(Some)
         } else {
@@ -110,7 +121,7 @@ fn crop(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
 fn bounded_jpeg(mut image: RgbaImage, limit: usize) -> Result<Vec<u8>> {
     loop {
         let rgb = image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
-        for quality in [91, 81, 69, 57] {
+        for quality in [94, 88, 81, 72, 62] {
             let mut bytes = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
                 .encode_image(&rgb)?;
@@ -166,6 +177,36 @@ fn encode_gif(frames: &[Frame], limit: usize) -> Result<Vec<u8>> {
         width = width * 3 / 4;
         height = height * 3 / 4;
     }
+}
+
+pub(super) fn room_images(
+    avatar: Option<&[u8]>,
+    banner: Option<&[u8]>,
+) -> crate::profile::ProfileImages {
+    let banner_limit = PROFILE_IMAGE_BYTES
+        .saturating_sub(avatar.map_or(0, <[u8]>::len))
+        .min(ASSET_BYTES);
+    let mut compact = None;
+    let banner = banner.and_then(|data| {
+        if data.len() <= banner_limit {
+            return Some(data);
+        }
+        compact = (|| {
+            let animated = matches!(image::guess_format(data), Ok(ImageFormat::Gif));
+            let mut frames = decode(data, if animated { MAX_FRAMES } else { 1 }).ok()?;
+            if animated {
+                return encode_gif(&frames, banner_limit).ok();
+            }
+            let image = frames.pop()?.into_buffer();
+            if image.pixels().all(|pixel| pixel.0[3] == 255) {
+                bounded_jpeg(image, banner_limit).ok()
+            } else {
+                bounded_png(image, banner_limit).ok()
+            }
+        })();
+        None
+    });
+    crate::profile::ProfileImages::new(avatar, banner.or(compact.as_deref()))
 }
 
 pub(super) fn thumbnail(data: &[u8]) -> Option<Vec<u8>> {
@@ -233,6 +274,10 @@ pub(super) struct ImageCache {
 }
 
 impl ImageCache {
+    pub fn current_size(&self) -> Option<[usize; 2]> {
+        Some(self.frames.get(self.shown)?.1.size)
+    }
+
     pub fn texture(&mut self, ui: &egui::Ui, data: Option<&[u8]>) -> Option<egui::TextureId> {
         self.texture_at(ui, data, false)
     }
