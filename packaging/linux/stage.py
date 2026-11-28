@@ -97,6 +97,8 @@ def main():
         shutil.copy2(PROJECT / document, app / "usr/share/janjinha")
     notices = app / "usr/share/janjinha/Licencas"
     notices.mkdir()
+    for license_file in (PROJECT / "assets/fonts").glob("*-OFL.txt"):
+        shutil.copy2(license_file, notices / license_file.name)
     for copyright_file in (root / "usr/share/doc").glob("*/copyright"):
         shutil.copy2(copyright_file, notices / f"{copyright_file.parent.name}.txt")
     if pipewire:

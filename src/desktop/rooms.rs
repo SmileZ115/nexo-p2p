@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     Answer, Host, Invitation, Remove, Status, answer, invite_stream,
     preferences::{Preferences, read_config, write_config},
-    profile::{ASSET_BYTES, Profile, ProfileImages, RoomProfile, decode_image},
+    profile::{ASSET_BYTES, BadgeLevels, Profile, ProfileImages, RoomProfile, decode_image},
     remove,
     room::{LiveStream, PeerMessage, RecentRoom, Room, RoomEvent, StreamKey},
     stop,
@@ -24,8 +24,8 @@ use super::{
     avatar::{self, ImageCache},
     code_edit,
     cues::{Cue, Cues},
-    primary_button,
-    style::{Icon, icon, palette, popup},
+    primary_button, profile_ui,
+    style::{Icon, icon, palette},
     watch::{WatchEvent, WatchGrid},
 };
 
@@ -99,10 +99,19 @@ struct PublishedProfile {
     banner: Option<Vec<u8>>,
     profile: RoomProfile,
     images: ProfileImages,
+    creator: Option<(Uuid, String)>,
 }
 
 impl PublishedProfile {
-    fn update(&mut self, preferences: &Preferences) {
+    fn update(&mut self, preferences: &Preferences, room: &Room) {
+        let creator = preferences
+            .creator_code
+            .as_ref()
+            .map(|code| (room.id, code.as_str()));
+        if self.creator.as_ref().map(|(id, code)| (*id, code.as_str())) != creator {
+            self.profile.creator_proof = creator.and_then(|(_, code)| room.creator_proof(code));
+            self.creator = creator.map(|(id, code)| (id, code.to_owned()));
+        }
         self.profile.style.clone_from(&preferences.profile);
         if self.avatar != preferences.avatar || self.banner != preferences.banner {
             self.avatar.clone_from(&preferences.avatar);
@@ -136,6 +145,7 @@ pub struct Rooms {
     room: Option<Room>,
     profile: PublishedProfile,
     profile_card: ProfileCard,
+    participants_open: bool,
     avatars: HashMap<Uuid, ImageCache>,
     recent: Vec<RecentRoom>,
     cues: Cues,
@@ -167,6 +177,7 @@ impl Rooms {
             room: None,
             profile: PublishedProfile::default(),
             profile_card: ProfileCard::default(),
+            participants_open: false,
             avatars: HashMap::new(),
             recent,
             cues,
@@ -250,6 +261,7 @@ impl Rooms {
 
     pub fn close_room(&mut self, ctx: &egui::Context, watch: &mut WatchGrid) {
         let room = self.room.take();
+        self.participants_open = false;
         self.profile_card = ProfileCard::default();
         self.avatars.clear();
         if let Some(room) = room.as_ref().filter(|room| room.creator) {
@@ -287,6 +299,7 @@ impl Rooms {
         status: &Status,
         watch: &mut WatchGrid,
         preferences: &Preferences,
+        badges: BadgeLevels,
     ) {
         self.prune_transmissions(status);
         while let Ok((generation, task)) = self.rx.try_recv() {
@@ -299,7 +312,8 @@ impl Rooms {
         let nick = preferences.nick.as_str();
         let auto_watch = preferences.auto_watch;
         let room_sounds = preferences.room_sounds;
-        self.profile.update(preferences);
+        self.profile.update(preferences, room);
+        self.profile.profile.badges = badges;
         room.publish(
             status
                 .broadcasts
@@ -985,63 +999,100 @@ impl Rooms {
         };
         let mut leave = false;
         ui.horizontal(|ui| {
-            leave = ui.button("‹  Sair da sala").clicked();
+            leave = icon(ui, Icon::Back, "Sair da sala", false).clicked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let trigger = icon(ui, Icon::Participants, "Participantes da sala", false);
-                popup(ui, &trigger, false, |ui| {
-                    ui.set_width(250.0);
-                    ui.heading(format!("Participantes ({})", room.members.len()));
-                    ui.separator();
-                    self.avatars
-                        .retain(|id, _| room.members.iter().any(|member| member.id == *id));
-                    egui::ScrollArea::vertical()
-                        .max_height(360.0)
-                        .show(ui, |ui| {
-                            let mut members: Vec<_> = room.members.iter().collect();
-                            members.sort_by_cached_key(|member| {
-                                (member.id != room.id, member.nick.to_lowercase())
-                            });
-                            for member in members {
-                                ui.push_id(member.id, |ui| {
-                                    let photo = member.profile.avatar_bytes();
-                                    let row = ui
-                                        .horizontal(|ui| {
-                                            let photo = avatar::show(
-                                                ui,
-                                                &member.nick,
-                                                photo.as_deref(),
-                                                self.avatars.entry(member.id).or_default(),
-                                                30.0,
+                let trigger = icon(
+                    ui,
+                    Icon::Participants,
+                    "Participantes da sala",
+                    self.participants_open,
+                );
+                if trigger.clicked() {
+                    self.participants_open = !self.participants_open;
+                }
+                if self.participants_open {
+                    egui::Area::new(egui::Id::new("room-participants"))
+                        .order(egui::Order::Foreground)
+                        .pivot(egui::Align2::RIGHT_TOP)
+                        .fixed_pos(trigger.rect.right_bottom() + Vec2::new(0.0, 4.0))
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.set_width(248.0);
+                                ui.style_mut().interaction.selectable_labels = false;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Participantes ({})",
+                                            room.members.len()
+                                        ))
+                                        .heading(),
+                                    )
+                                    .selectable(false),
+                                );
+                                ui.separator();
+                                self.avatars.retain(|id, _| {
+                                    room.members.iter().any(|member| member.id == *id)
+                                });
+                                egui::ScrollArea::vertical()
+                                    .max_height(360.0)
+                                    .show(ui, |ui| {
+                                        let mut members: Vec<_> = room.members.iter().collect();
+                                        members.sort_by_cached_key(|member| {
+                                            (member.id != room.id, member.nick.to_lowercase())
+                                        });
+                                        for member in members {
+                                            let photo = member.profile.avatar_bytes();
+                                            let (rect, row) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 39.0),
                                                 egui::Sense::click(),
                                             );
-                                            let name = ui.add(
-                                                egui::Label::new(
-                                                    member
-                                                        .profile
-                                                        .style
-                                                        .nick_text(&member.nick)
-                                                        .strong(),
-                                                )
-                                                .truncate()
-                                                .sense(egui::Sense::click()),
+                                            let style = &member.profile.style;
+                                            profile_ui::nameplate(
+                                                ui,
+                                                rect,
+                                                style.nameplate,
+                                                row.hovered(),
                                             );
-                                            if member.id == room.id {
-                                                ui.weak("Você");
+                                            ui.scope_builder(
+                                                egui::UiBuilder::new()
+                                                    .max_rect(rect.shrink2(Vec2::new(7.0, 2.0)))
+                                                    .layout(egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    )),
+                                                |ui| {
+                                                    avatar::show(
+                                                        ui,
+                                                        photo.as_deref(),
+                                                        self.avatars.entry(member.id).or_default(),
+                                                        31.0,
+                                                        style.avatar_frame,
+                                                        egui::Sense::hover(),
+                                                    );
+                                                    profile_ui::nick(
+                                                        ui,
+                                                        style,
+                                                        &member.nick,
+                                                        if member.id == room.id {
+                                                            "  · Você"
+                                                        } else {
+                                                            ""
+                                                        },
+                                                        14.0,
+                                                        egui::Sense::hover(),
+                                                    );
+                                                },
+                                            );
+                                            if row.clicked() {
+                                                self.profile_card = ProfileCard {
+                                                    member: Some(member.id),
+                                                    ..Default::default()
+                                                };
                                             }
-                                            photo.union(name)
-                                        })
-                                        .inner;
-                                    if row.clicked() {
-                                        self.profile_card = ProfileCard {
-                                            member: Some(member.id),
-                                            ..Default::default()
-                                        };
-                                        ui.memory_mut(|memory| memory.close_popup());
-                                    }
-                                });
-                            }
+                                        }
+                                    });
+                            });
                         });
-                });
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(
@@ -1049,7 +1100,8 @@ impl Rooms {
                                 .strong()
                                 .color(palette(ui.ctx()).accent),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     );
                 });
             });
@@ -1097,7 +1149,7 @@ impl Rooms {
         let mut open = true;
         egui::Window::new("Perfil")
             .id(egui::Id::new("room-member-profile"))
-            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 78.0))
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-276.0, 78.0))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -1108,25 +1160,27 @@ impl Rooms {
                     ui.add_space(7.0);
                 }
                 ui.horizontal(|ui| {
+                    let style = &member.profile.style;
                     avatar::show(
                         ui,
-                        &member.nick,
                         photo.as_deref(),
                         &mut card.avatar,
-                        56.0,
+                        60.0,
+                        style.avatar_frame,
                         egui::Sense::hover(),
                     );
-                    ui.add(
-                        egui::Label::new(
-                            member
-                                .profile
-                                .style
-                                .nick_text(&member.nick)
-                                .size(18.0)
-                                .strong(),
-                        )
-                        .wrap(),
-                    );
+                    ui.vertical(|ui| {
+                        profile_ui::nick(ui, style, &member.nick, "", 20.0, egui::Sense::hover());
+                        let creator = room.is_project_creator(member);
+                        if creator
+                            || member.owner
+                            || member.profile.badges != BadgeLevels::default()
+                        {
+                            ui.horizontal(|ui| {
+                                profile_ui::badges(ui, member.profile.badges, member.owner, creator)
+                            });
+                        }
+                    });
                 });
                 if !member.profile.style.bio.is_empty() {
                     ui.separator();

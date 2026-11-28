@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::profile::{ASSET_BYTES, AVATAR_BYTES};
+use crate::profile::{ASSET_BYTES, AVATAR_BYTES, AvatarFrame};
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use image::{
@@ -273,34 +273,41 @@ impl ImageCache {
 
 pub(super) fn show(
     ui: &mut egui::Ui,
-    nick: &str,
     photo: Option<&[u8]>,
     cache: &mut ImageCache,
     size: f32,
+    frame: AvatarFrame,
     sense: egui::Sense,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), sense);
+    let image = if frame == AvatarFrame::Default {
+        rect
+    } else {
+        rect.shrink(3.0)
+    };
     if let Some(texture) = cache.texture(ui, photo) {
         ui.painter().image(
             texture,
-            rect,
+            image,
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
     } else {
-        let colors = super::style::palette(ui.ctx());
+        let center = image.center();
+        let radius = image.width() * 0.5;
+        let gray = egui::Color32::from_rgb(165, 167, 183);
         ui.painter()
-            .circle_filled(rect.center(), size / 2.0, colors.surface);
-        if let Some(initial) = nick.chars().next() {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                initial.to_uppercase().to_string(),
-                egui::FontId::proportional(size / 2.0),
-                colors.text,
-            );
-        }
+            .circle_filled(center, radius, egui::Color32::from_rgb(83, 86, 104));
+        ui.painter()
+            .circle_filled(center - egui::vec2(0.0, radius * 0.26), radius * 0.27, gray);
+        let shoulders = egui::Rect::from_center_size(
+            center + egui::vec2(0.0, radius * 0.40),
+            egui::vec2(radius * 1.21, radius * 0.67),
+        );
+        ui.painter()
+            .rect_filled(shoulders, (radius * 0.31).max(1.0), gray);
     }
+    super::profile_ui::avatar_frame(ui, rect, frame);
     response
 }
 

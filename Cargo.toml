@@ -1,6 +1,6 @@
 [package]
 name = "janjinha"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
@@ -34,9 +34,11 @@ ashpd = { version = "0.12", default-features = false, features = ["tokio"] }
 libc = "0.2"
 libpulse-binding = { version = "2.30", default-features = false, features = ["pa_v8"] }
 resvg = { version = "0.45", default-features = false }
-x11rb = { version = "0.13", features = ["randr"] }
+raw-window-handle = "0.6"
+x11rb = { version = "0.13", features = ["randr", "shape"] }
 
 [target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = [
   "Wdk_System_SystemServices",
   "Win32_Foundation",

@@ -57,6 +57,8 @@ pub struct LiveStream {
 pub struct Member {
     pub id: Uuid,
     pub nick: String,
+    #[serde(default)]
+    pub owner: bool,
     #[serde(default, skip_serializing_if = "RoomProfile::is_default")]
     pub profile: RoomProfile,
     pub streams: Vec<LiveStream>,
@@ -296,6 +298,7 @@ impl Room {
         let local = Member {
             id,
             nick: nick.clone(),
+            owner: true,
             profile: RoomProfile::default(),
             streams: Vec::new(),
         };
@@ -510,6 +513,24 @@ impl Room {
             self.announced_nick = nick.to_owned();
             self.announced_profile.clone_from(profile);
         }
+    }
+
+    fn creator_message(&self, member: Uuid) -> Vec<u8> {
+        let mut message = b"Janjinha / Criador / 1".to_vec();
+        message.extend_from_slice(self.invite.host.id.as_bytes());
+        message.extend_from_slice(self.invite.access.as_bytes());
+        message.extend_from_slice(member.as_bytes());
+        message
+    }
+
+    pub fn creator_proof(&self, code: &str) -> Option<iroh::Signature> {
+        Some(crate::profile::creator_secret(code)?.sign(&self.creator_message(self.id)))
+    }
+
+    pub fn is_project_creator(&self, member: &Member) -> bool {
+        member.profile.creator_proof.as_ref().is_some_and(|proof| {
+            crate::profile::verify_creator(&self.creator_message(member.id), proof)
+        })
     }
 
     pub fn request_profile(&self, member: Uuid) -> bool {
@@ -733,7 +754,7 @@ async fn serve(
                 match event {
                     Some(Remote::Join { id, nick, outbox }) => {
                         if outbox.try_send(RoomEvent::Welcome { id, title: title.clone() }).is_ok() {
-                            people.insert(id, Participant { images: ProfileImages::default(), member: Member { id, nick, profile: RoomProfile::default(), streams: Vec::new() }, outbox });
+                            people.insert(id, Participant { images: ProfileImages::default(), member: Member { id, nick, owner: false, profile: RoomProfile::default(), streams: Vec::new() }, outbox });
                             log.info("sala", "Um participante entrou.");
                             true
                         } else { false }

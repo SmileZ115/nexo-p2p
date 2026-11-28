@@ -8,8 +8,8 @@ Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.16.0-linux-x86_64.AppImage
-./Janjinha-0.16.0-linux-x86_64.AppImage
+chmod +x Janjinha-0.17.0-linux-x86_64.AppImage
+./Janjinha-0.17.0-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
@@ -25,7 +25,9 @@ O instalador para Windows não tem assinatura Authenticode. O SmartScreen pode m
 
 **Criar sala** lista as salas que você criou e permite reabri-las com o mesmo convite ou criar uma nova. **Entrar em uma sala** lista as salas que você visitou. Os convidados podem voltar enquanto a sala estiver aberta. Se o endereço de uma sala local mudar, copie o convite atualizado.
 
-Clique no seu avatar ou nick no canto inferior esquerdo para editar o perfil. A fonte e a cor do nick, a bio e as imagens ficam salvas no computador. Fotos e banners aceitam GIF animado, PNG, JPEG e WebP. O Janjinha redimensiona as imagens e preserva até os primeiros 48 quadros de um GIF.
+Clique no seu avatar ou nick no canto inferior esquerdo para editar o perfil. A fonte, a cor e o efeito do nick, a bio, as imagens, a moldura e a placa ficam salvos no computador. A lista de participantes mostra a placa e o nome personalizados. Fotos e banners aceitam GIF animado, PNG, JPEG e WebP. O Janjinha redimensiona as imagens e preserva até os primeiros 48 quadros de um GIF.
+
+As badges de transmissão e audiência sobem de nível ao completar 1, 10, 50 e 100 horas. O tempo começa a ser contado com esta versão e é salvo no computador. A sala apresenta a badge de anfitrião no mini perfil do dono. A badge **Criador do Janjinha** exige um código privado de ativação em **Configurações → Perfil**.
 
 No topo da sala, **Sair da sala** volta ao menu principal e o botão de participantes à direita abre a lista com os avatares. Clique em um participante para ver o mini perfil com nick, bio, foto e banner. Use **Limpar histórico** para excluir as entradas da lista aberta ou o botão ao lado de uma sala para excluir só aquela entrada. Apagar uma sala criada exclui também a chave local dessa sala. Quando o endereço salvo de uma sala pela internet parar de funcionar, o Janjinha consulta a localização publicada pelo criador no Iroh.
 
@@ -128,12 +130,12 @@ Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os 
 
 ```sh
 python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-plugin /caminho/do/libgstpipewire.so
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.16.0-linux-x86_64.AppImage
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.17.0-linux-x86_64.AppImage
 ```
 
 Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O estágio usa `objdump` para incluir as dependências DLL e os plugins usados. Em seguida, gere o instalador com NSIS.
 
 ```sh
 python3 packaging/windows/stage.py target/release/janjinha.exe /caminho/do/gstreamer Janjinha
-python3 packaging/windows/installer.py Janjinha Janjinha-0.16.0-Windows-x64-Setup.exe
+python3 packaging/windows/installer.py Janjinha Janjinha-0.17.0-Windows-x64-Setup.exe
 ```

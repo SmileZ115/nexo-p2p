@@ -418,6 +418,14 @@ impl Viewer {
         self.playout.latency
     }
 
+    pub fn receiving_video(&self) -> bool {
+        self.rtc
+            .property::<WebRTCPeerConnectionState>("connection-state")
+            == WebRTCPeerConnectionState::Connected
+            && self.video_waiting_since.is_none()
+            && self.video_size() != (0, 0)
+    }
+
     pub fn state(&self) -> &'static str {
         use WebRTCPeerConnectionState::*;
         match self

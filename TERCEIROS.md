@@ -7,3 +7,5 @@ O AppImage inclui GStreamer 1.22, OpenH264 e os demais pacotes do runtime do Deb
 As versões das dependências Rust estão em `Cargo.lock`. egui, eframe e Iroh estão sob licença MIT ou Apache-2.0. [egui](https://github.com/emilk/egui/tree/0.31.1) · [Iroh](https://github.com/n0-computer/iroh/tree/v1.5.0)
 
 A interface usa a paleta Catppuccin Mocha. [Catppuccin](https://github.com/catppuccin/catppuccin)
+
+As opções de nick incluem Press Start 2P, Caveat Brush, Lilita One e Rubik Glitch sob a SIL Open Font License. Os avisos e os termos de cada fonte acompanham os pacotes e estão em `assets/fonts` no código-fonte.

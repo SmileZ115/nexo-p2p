@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    broadcast_stats, card, primary_button,
+    broadcast_stats, card, primary_button, profile_ui,
     rooms::Live,
     style::{Icon, bandwidth, control_icon, icon, palette, stats_header},
 };
@@ -338,7 +338,14 @@ impl WatchGrid {
         self.camera_available = available;
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn receiving_video(&self) -> bool {
+        self.streams.iter().any(|stream| match &stream.connection {
+            State::Watching { viewer } => viewer.receiving_video(),
+            _ => false,
+        })
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<egui::Response> {
         let mut action = None;
         if let Some(id) = self.focused {
             if let Some(stream) = self.streams.iter_mut().find(|stream| stream.id == id) {
@@ -358,14 +365,23 @@ impl WatchGrid {
                 }
             }
         } else if self.streams.is_empty() {
-            ui.with_layout(
-                Layout::centered_and_justified(egui::Direction::TopDown),
-                |ui| {
-                    ui.label(
-                        RichText::new("Nenhuma transmissão ao vivo.")
-                            .color(palette(ui.ctx()).subtext),
+            return Some(
+                ui.vertical_centered(|ui| {
+                    ui.add_space(((ui.available_height() - 105.0) * 0.5).max(0.0));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Nenhuma transmissão ao vivo.")
+                                .color(palette(ui.ctx()).subtext),
+                        )
+                        .selectable(false),
                     );
-                },
+                    ui.add(
+                        egui::Label::new(RichText::new("Seja o primeiro").weak()).selectable(false),
+                    );
+                    ui.add_space(8.0);
+                    ui.add_sized([162.0, 30.0], primary_button(ui, "Iniciar transmissão"))
+                })
+                .inner,
             );
         } else {
             action = self.collapsed_cards(ui);
@@ -381,6 +397,7 @@ impl WatchGrid {
         if let Some(action) = action {
             self.apply(ui.ctx(), action);
         }
+        None
     }
 
     pub fn show_pip(&mut self, ctx: &egui::Context) {
@@ -446,8 +463,11 @@ impl WatchGrid {
                                 .inner_margin(egui::Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.add_sized(Vec2::new(162.0, 26.0), stream.name_label(ui))
-                                            .on_hover_text(&stream.name);
+                                        ui.allocate_ui(Vec2::new(162.0, 26.0), |ui| {
+                                            stream.name_label(ui)
+                                        })
+                                        .inner
+                                        .on_hover_text(&stream.name);
                                         if stream.remote.is_some()
                                             && icon(ui, Icon::Play, "Assistir à transmissão", false)
                                                 .clicked()
@@ -683,6 +703,15 @@ impl WatchGrid {
             egui::ViewportId::ROOT,
             egui::ViewportCommand::Fullscreen(active),
         );
+        #[cfg(windows)]
+        ctx.send_viewport_cmd_to(
+            egui::ViewportId::ROOT,
+            egui::ViewportCommand::WindowLevel(if active {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            }),
+        );
     }
 
     pub(super) fn queue_local_action(&mut self, action: LocalAction) {
@@ -817,29 +846,16 @@ impl Stream {
         }
     }
 
-    fn name_label(&self, ui: &egui::Ui) -> egui::Label {
-        let mut text = egui::text::LayoutJob::default();
+    fn name_label(&self, ui: &mut egui::Ui) -> egui::Response {
         let (nick, title) = self.name.split_at(self.nick_len);
-        self.profile.nick_text(nick).strong().append_to(
-            &mut text,
-            ui.style(),
-            egui::FontSelection::Default,
-            Align::Center,
-        );
-        RichText::new(title).append_to(
-            &mut text,
-            ui.style(),
-            egui::FontSelection::Default,
-            Align::Center,
-        );
-        egui::Label::new(text).truncate()
+        profile_ui::nick(ui, &self.profile, nick, title, 14.0, egui::Sense::hover())
     }
 
     fn heading(&self, ui: &mut egui::Ui) {
         if matches!(self.connection, State::Local(_)) {
             ui.colored_label(palette(ui.ctx()).accent, "Prévia");
         }
-        ui.add(self.name_label(ui)).on_hover_text(&self.name);
+        self.name_label(ui).on_hover_text(&self.name);
     }
 
     fn video(&mut self, ui: &mut egui::Ui, size: Vec2, floating: bool) -> egui::Response {

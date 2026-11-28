@@ -5,20 +5,79 @@ pub const BIO_LIMIT: usize = 160;
 pub const AVATAR_BYTES: usize = 2048;
 pub const ASSET_BYTES: usize = 48 * 1024;
 
+macro_rules! profile_choices {
+    ($name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum $name {
+            $($variant,)+
+            #[default]
+            #[serde(other)]
+            Default,
+        }
+
+        impl $name {
+            pub const ALL: &'static [Self] = &[Self::Default, $(Self::$variant,)+];
+            pub fn label(self) -> &'static str {
+                match self {
+                    Self::Default => "Padrão",
+                    $(Self::$variant => $label,)+
+                }
+            }
+        }
+    };
+}
+
+profile_choices!(NickFont {
+    Monospace => "Monoespaçada",
+    Pixel => "Pixel",
+    Handwritten => "Pincel",
+    Chunky => "Grossa",
+    Glitch => "Glitch",
+});
+profile_choices!(NickEffect { Prismatic => "Prismático", Neon => "Neon", Gradient => "Gradiente" });
+profile_choices!(AvatarFrame { Copper => "Cobre", Crystal => "Cristal", Prism => "Prisma" });
+profile_choices!(Nameplate { Aurora => "Aurora", Ember => "Brasa", Orbit => "Órbita" });
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NickFont {
-    #[default]
-    Proportional,
-    Monospace,
+#[serde(default)]
+pub struct BadgeLevels {
+    pub broadcast: u8,
+    pub watch: u8,
+}
+
+impl BadgeLevels {
+    pub const HOURS: [u64; 4] = [1, 10, 50, 100];
+
+    pub fn from_seconds(broadcast: u64, watch: u64) -> Self {
+        let level = |seconds| {
+            Self::HOURS
+                .iter()
+                .take_while(|&&hours| seconds / 3600 >= hours)
+                .count() as u8
+        };
+        Self {
+            broadcast: level(broadcast),
+            watch: level(watch),
+        }
+    }
+
+    fn normalize(&mut self) {
+        self.broadcast = self.broadcast.min(Self::HOURS.len() as u8);
+        self.watch = self.watch.min(Self::HOURS.len() as u8);
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Profile {
     pub bio: String,
+    #[serde(rename = "typeface", alias = "font")]
     pub font: NickFont,
     pub color: Option<[u8; 3]>,
+    pub effect: NickEffect,
+    pub avatar_frame: AvatarFrame,
+    pub nameplate: Nameplate,
 }
 
 impl Profile {
@@ -31,18 +90,6 @@ impl Profile {
             .take(BIO_LIMIT)
             .collect();
     }
-
-    pub fn nick_text(&self, nick: &str) -> eframe::egui::RichText {
-        use eframe::egui::{Color32, FontFamily, RichText};
-        let text = RichText::new(nick).family(match self.font {
-            NickFont::Proportional => FontFamily::Proportional,
-            NickFont::Monospace => FontFamily::Monospace,
-        });
-        match self.color {
-            Some([r, g, b]) => text.color(Color32::from_rgb(r, g, b)),
-            None => text,
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -52,6 +99,8 @@ pub struct RoomProfile {
     pub style: Profile,
     pub avatar: Option<String>,
     pub images: Option<uuid::Uuid>,
+    pub badges: BadgeLevels,
+    pub creator_proof: Option<iroh::Signature>,
 }
 
 impl RoomProfile {
@@ -61,6 +110,7 @@ impl RoomProfile {
 
     pub fn normalize(&mut self) {
         self.style.normalize();
+        self.badges.normalize();
         if self.avatar_bytes().is_none() {
             self.avatar = None;
         }
@@ -104,6 +154,26 @@ impl ProfileImages {
     }
 }
 
+const CREATOR_KEY: &[u8; 32] = include_bytes!("../assets/janjinha-owner.pub");
+
+pub fn creator_secret(code: &str) -> Option<iroh::SecretKey> {
+    let code = code.trim().as_bytes();
+    if code.len() != 64 {
+        return None;
+    }
+    let mut seed = [0; 32];
+    for (pair, byte) in code.chunks_exact(2).zip(&mut seed) {
+        let hex = |value: u8| char::from(value).to_digit(16).map(|digit| digit as u8);
+        *byte = hex(pair[0])? * 16 + hex(pair[1])?;
+    }
+    let key = iroh::SecretKey::from_bytes(&seed);
+    (key.public().as_bytes() == CREATOR_KEY).then_some(key)
+}
+
+pub fn verify_creator(message: &[u8], proof: &iroh::Signature) -> bool {
+    iroh::PublicKey::from_bytes(CREATOR_KEY).is_ok_and(|key| key.verify(message, proof).is_ok())
+}
+
 pub fn decode_image(data: &str, limit: usize) -> Option<Vec<u8>> {
     if data.len() > (limit * 4).div_ceil(3) {
         return None;
@@ -112,4 +182,46 @@ pub fn decode_image(data: &str, limit: usize) -> Option<Vec<u8>> {
         .decode(data)
         .ok()
         .filter(|bytes| bytes.len() <= limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badges_upgrade_at_completed_hour_thresholds() {
+        assert_eq!(
+            BadgeLevels::from_seconds(3599, 3600),
+            BadgeLevels {
+                broadcast: 0,
+                watch: 1
+            }
+        );
+        assert_eq!(
+            BadgeLevels::from_seconds(36000, 360000),
+            BadgeLevels {
+                broadcast: 2,
+                watch: 4
+            }
+        );
+        assert_eq!(BadgeLevels::from_seconds(u64::MAX, 0).broadcast, 4);
+    }
+
+    #[test]
+    fn visual_profiles_read_old_font_and_emit_a_backward_compatible_field() {
+        let profile: RoomProfile =
+            serde_json::from_str(r#"{"font":"monospace","bio":"Olá"}"#).unwrap();
+        assert_eq!(profile.style.font, NickFont::Monospace);
+        let data = serde_json::to_value(&profile).unwrap();
+        assert_eq!(data.get("typeface").unwrap(), "monospace");
+        assert!(data.get("font").is_none());
+    }
+
+    #[test]
+    fn an_unrelated_key_cannot_claim_creator() {
+        let key = iroh::SecretKey::generate();
+        let message = b"creator-test";
+        assert!(!verify_creator(message, &key.sign(message)));
+        assert!(creator_secret("incorrect").is_none());
+    }
 }

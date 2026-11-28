@@ -1,8 +1,11 @@
+mod activity;
 mod avatar;
 mod cues;
+mod profile_ui;
 mod rooms;
 mod style;
 mod watch;
+mod window;
 
 use std::{
     fs,
@@ -23,7 +26,7 @@ use uuid::Uuid;
 use crate::{
     Capture, Host, SourceChange, Start, Status, audio, camera, cancel_capture, display, media,
     preferences::{OpusMode, Preferences, Theme, VideoEncoder},
-    profile::{BIO_LIMIT, NickFont},
+    profile::{AvatarFrame, BIO_LIMIT, Nameplate, NickEffect, NickFont},
     quality::{self, Performance},
     signal, start_broadcast, stop_stream,
 };
@@ -71,6 +74,9 @@ struct Desktop {
     avatar_loading: bool,
     avatar_error: Option<String>,
     avatar_texture: avatar::ImageCache,
+    activity: activity::Activity,
+    #[cfg(any(windows, target_os = "linux"))]
+    window_corners: window::NativeCorners,
     sound: AudioChoice,
     sources: Vec<audio::App>,
     source_icons: Vec<Option<egui::TextureHandle>>,
@@ -120,7 +126,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
         .with_inner_size([1190.0, 750.0])
         .with_min_inner_size([620.0, 490.0])
         .with_decorations(false)
-        .with_transparent(true);
+        .with_transparent(!cfg!(windows));
     if let Ok(icon) =
         eframe::icon_data::from_png_bytes(include_bytes!("../packaging/linux/janjinha.png"))
     {
@@ -151,6 +157,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 );
             }
             style::install(&cc.egui_ctx, preferences.theme);
+            profile_ui::install_fonts(&cc.egui_ctx);
             let (tx, rx) = mpsc::channel();
             let watch = watch::WatchGrid::new(runtime.clone(), host.log.clone());
             let rooms = rooms::Rooms::new(host.clone(), runtime.clone());
@@ -184,6 +191,9 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 avatar_loading: false,
                 avatar_error: None,
                 avatar_texture: avatar::ImageCache::default(),
+                activity: activity::Activity::load(),
+                #[cfg(any(windows, target_os = "linux"))]
+                window_corners: window::NativeCorners::default(),
                 sound: AudioChoice::System,
                 preferences,
                 sources: Vec::new(),
@@ -214,14 +224,15 @@ impl Desktop {
     fn title_bar(&self, ctx: &egui::Context) {
         let p = palette(ctx);
         egui::TopBottomPanel::top("janjinha-title-bar")
+            .show_separator_line(false)
             .exact_height(36.0)
             .frame(
                 egui::Frame::new()
                     .fill(p.mantle)
                     .stroke(egui::Stroke::new(1.0_f32, p.border))
                     .corner_radius(egui::CornerRadius {
-                        nw: 10,
-                        ne: 10,
+                        nw: window::corners(ctx),
+                        ne: window::corners(ctx),
                         sw: 0,
                         se: 0,
                     })
@@ -1032,7 +1043,11 @@ impl Desktop {
 
     fn identity(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette(ctx).background))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette(ctx).background)
+                    .corner_radius(bottom_corners(ctx)),
+            )
             .show(ctx, |_| {});
         egui::Window::new("Seu nick")
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1096,7 +1111,7 @@ impl Desktop {
             });
         if self.rooms.active() {
             egui::TopBottomPanel::bottom("room-profile")
-                .frame(frame)
+                .frame(frame.corner_radius(bottom_corners(ctx)))
                 .show(ctx, |ui| self.profile_bar(ui));
         }
     }
@@ -1104,26 +1119,25 @@ impl Desktop {
     fn profile_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
+            let profile = &self.preferences.profile;
             let photo = avatar::show(
                 ui,
-                &self.preferences.nick,
                 self.preferences.avatar.as_deref(),
                 &mut self.avatar_texture,
-                30.0,
+                36.0,
+                profile.avatar_frame,
                 egui::Sense::click(),
             )
             .on_hover_text("Editar perfil");
-            let name = ui
-                .add(
-                    egui::Button::new(
-                        self.preferences
-                            .profile
-                            .nick_text(&self.preferences.nick)
-                            .strong(),
-                    )
-                    .frame(false),
-                )
-                .on_hover_text("Editar perfil");
+            let name = profile_ui::nick(
+                ui,
+                profile,
+                &self.preferences.nick,
+                "",
+                16.0,
+                egui::Sense::click(),
+            )
+            .on_hover_text("Editar perfil");
             if photo.clicked() || name.clicked() {
                 self.transmit_open = false;
                 self.open_settings(SettingsTab::Profile);
@@ -1295,10 +1309,26 @@ impl Desktop {
                         ui.label(RichText::new("Nick").strong());
                         ui.add(egui::TextEdit::singleline(&mut settings.preferences.nick)
                             .char_limit(24).desired_width(280.0));
-                        ui.label("Fonte do nick");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut settings.preferences.profile.font, NickFont::Proportional, "Proporcional");
-                            ui.selectable_value(&mut settings.preferences.profile.font, NickFont::Monospace, "Monoespaçada");
+                        let profile = &mut settings.preferences.profile;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Fonte do nick");
+                            egui::ComboBox::from_id_salt("nick-font").selected_text(profile.font.label()).show_ui(ui, |ui| {
+                                for &font in NickFont::ALL { ui.selectable_value(&mut profile.font, font, font.label()); }
+                            });
+                            ui.label("Efeito");
+                            egui::ComboBox::from_id_salt("nick-effect").selected_text(profile.effect.label()).show_ui(ui, |ui| {
+                                for &effect in NickEffect::ALL { ui.selectable_value(&mut profile.effect, effect, effect.label()); }
+                            });
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Moldura");
+                            egui::ComboBox::from_id_salt("avatar-frame").selected_text(profile.avatar_frame.label()).show_ui(ui, |ui| {
+                                for &frame in AvatarFrame::ALL { ui.selectable_value(&mut profile.avatar_frame, frame, frame.label()); }
+                            });
+                            ui.label("Placa de identificação");
+                            egui::ComboBox::from_id_salt("nameplate").selected_text(profile.nameplate.label()).show_ui(ui, |ui| {
+                                for &nameplate in Nameplate::ALL { ui.selectable_value(&mut profile.nameplate, nameplate, nameplate.label()); }
+                            });
                         });
                         ui.horizontal(|ui| {
                             ui.label("Cor do nick");
@@ -1309,7 +1339,7 @@ impl Desktop {
                             } else if ui.small_button("Escolher cor").clicked() {
                                 settings.preferences.profile.color = Some([default[0], default[1], default[2]]);
                             }
-                            ui.label(settings.preferences.profile.nick_text(&settings.preferences.nick).strong());
+                            profile_ui::nick(ui, &settings.preferences.profile, &settings.preferences.nick, "", 16.0, egui::Sense::hover());
                         });
                         ui.label("Bio");
                         ui.add(egui::TextEdit::multiline(&mut settings.preferences.profile.bio)
@@ -1322,6 +1352,11 @@ impl Desktop {
                         if avatar::controls(ui, &mut settings.preferences.banner, self.avatar_loading, avatar::ImageKind::Banner) {
                             choose_image = Some(avatar::ImageKind::Banner);
                         }
+                        ui.collapsing("Badge de criador", |ui| {
+                            let code = settings.preferences.creator_code.get_or_insert_with(String::new);
+                            ui.add(egui::TextEdit::singleline(code).password(true)
+                                .hint_text("Código privado de ativação").char_limit(64).desired_width(280.0));
+                        });
                     }
                     SettingsTab::Audio => {
                         ui.label(RichText::new("Opus · 48 kHz").strong());
@@ -1365,6 +1400,15 @@ impl Desktop {
                     };
                     settings.preferences.nick = nick;
                     settings.preferences.profile.normalize();
+                    if let Some(code) = &mut settings.preferences.creator_code {
+                        *code = code.trim().to_owned();
+                        if code.is_empty() {
+                            settings.preferences.creator_code = None;
+                        } else if crate::profile::creator_secret(code).is_none() {
+                            settings.error = Some("Código de ativação do criador inválido.".into());
+                            return;
+                        }
+                    }
                     if let Some(turn) = &mut settings.preferences.turn {
                         *turn = turn.trim().to_owned();
                         if turn.is_empty() {
@@ -1535,7 +1579,25 @@ impl Desktop {
 }
 
 impl eframe::App for Desktop {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, if cfg!(windows) { 1.0 } else { 0.0 }]
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.activity.save(&self.host.log);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(any(windows, target_os = "linux"))]
+        self.window_corners.update(
+            _frame,
+            ctx,
+            if self.watch.fullscreen() {
+                0
+            } else {
+                window::corners(ctx)
+            },
+        );
         self.events(ctx);
         if !self.watch.fullscreen() {
             self.title_bar(ctx);
@@ -1549,8 +1611,18 @@ impl eframe::App for Desktop {
         }
         self.poll(ctx);
         self.watch.update(ctx);
-        self.rooms
-            .sync(ctx, &self.status, &mut self.watch, &self.preferences);
+        let badges = self.activity.tick(
+            self.rooms.active() && !self.status.broadcasts.is_empty(),
+            self.watch.receiving_video(),
+            &self.host.log,
+        );
+        self.rooms.sync(
+            ctx,
+            &self.status,
+            &mut self.watch,
+            &self.preferences,
+            badges,
+        );
         if !self.rooms.active() {
             self.transmit_open = false;
         }
@@ -1577,11 +1649,18 @@ impl eframe::App for Desktop {
             .frame(
                 egui::Frame::new()
                     .fill(palette(ctx).background)
+                    .corner_radius(if self.rooms.active() {
+                        egui::CornerRadius::ZERO
+                    } else {
+                        bottom_corners(ctx)
+                    })
                     .inner_margin(margin),
             )
             .show(ctx, |ui| {
                 if self.rooms.active() {
-                    self.watch.show(ui);
+                    if let Some(button) = self.watch.show(ui) {
+                        self.capture_menu(ui, &button);
+                    }
                 } else {
                     self.rooms.menu(ui, &self.preferences.nick);
                 }
@@ -1597,6 +1676,16 @@ impl eframe::App for Desktop {
         self.settings_window(ctx);
         self.report_window(ctx);
         ctx.request_repaint_after(Duration::from_millis(300));
+    }
+}
+
+fn bottom_corners(ctx: &egui::Context) -> egui::CornerRadius {
+    let radius = window::corners(ctx);
+    egui::CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: radius,
+        se: radius,
     }
 }
 

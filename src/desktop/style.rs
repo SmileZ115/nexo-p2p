@@ -147,6 +147,7 @@ pub enum Icon {
     StopBroadcast,
     Settings,
     Participants,
+    Back,
     Pip,
     Focus,
     Grid,
@@ -295,6 +296,10 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             let fold = (6.2, 9.5);
             path(&[tip, (9.0, 15.0), fold, (0.9, 6.9), tip]);
             path(&[fold, tip]);
+        }
+        Icon::Back => {
+            path(&[(7.3, 3.5), (2.8, 8.0), (7.3, 12.5)]);
+            path(&[(2.8, 8.0), (13.4, 8.0)]);
         }
         Icon::Participants => {
             painter.circle_stroke(pos(6.0, 5.5), 2.35, stroke);
