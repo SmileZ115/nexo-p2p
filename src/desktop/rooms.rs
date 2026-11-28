@@ -1601,3 +1601,91 @@ impl Rooms {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Options, diagnostics::Diagnostics, make_host, room::Member};
+
+    #[tokio::test]
+    async fn participants_panel_shows_both_rows_over_the_stream_grid() -> Result<()> {
+        let log = Diagnostics::default();
+        let host = make_host(
+            Options {
+                lan: true,
+                test_pattern: true,
+                no_browser: false,
+                room_invite: None,
+            },
+            String::new(),
+            log.clone(),
+        );
+        let mut rooms = Rooms::new(host, Handle::current());
+        let mut room = Room::create("Sala de teste".into(), "Lia Teste".into(), true, log).await?;
+        room.members = [
+            (room.id, "Lia Teste", true),
+            (Uuid::new_v4(), "Caio Teste", false),
+        ]
+        .into_iter()
+        .map(|(id, nick, owner)| Member {
+            id,
+            nick: nick.into(),
+            owner,
+            profile: RoomProfile::default(),
+            streams: vec![],
+        })
+        .collect();
+        rooms.room = Some(room);
+        rooms.participants_open = true;
+
+        let ctx = egui::Context::default();
+        super::super::style::install(&ctx, crate::preferences::Theme::default());
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(1177.0, 710.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::TopBottomPanel::top("room-header").show(ctx, |ui| {
+                        rooms.header(ui);
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.painter()
+                            .rect_filled(ui.max_rect(), 10.0, egui::Color32::BLACK);
+                    });
+                },
+            );
+        }
+        let panel = ctx
+            .memory(|memory| memory.area_rect(egui::Id::new("room-participants")))
+            .expect("Painel de participantes ausente");
+        assert!(panel.height() >= 250.0, "{panel:?}");
+        for name in ["Lia Teste", "Caio Teste"] {
+            let row =
+                output
+                    .shapes
+                    .iter()
+                    .find_map(
+                        |egui::epaint::ClippedShape { clip_rect, shape }| match shape {
+                            egui::Shape::Text(text) if text.galley.text() == name => {
+                                Some((clip_rect, text))
+                            }
+                            _ => None,
+                        },
+                    );
+            let (clip_rect, text) = row.unwrap_or_else(|| panic!("Linha de {name} ausente"));
+            assert!(
+                clip_rect.contains_rect(text.visual_bounding_rect()),
+                "{name}: {clip_rect:?}, {text:?}"
+            );
+            assert!(panel.contains_rect(text.visual_bounding_rect()));
+        }
+        rooms.room.take().unwrap().close().await;
+        Ok(())
+    }
+}
