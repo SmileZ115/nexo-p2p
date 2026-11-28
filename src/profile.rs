@@ -4,7 +4,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub const BIO_LIMIT: usize = 160;
 pub const AVATAR_BYTES: usize = 2048;
-pub const ASSET_BYTES: usize = 48 * 1024;
+pub const ASSET_BYTES: usize = 88 * 1024;
+pub const FULL_AVATAR_BYTES: usize = 44 * 1024;
+pub const STATUS_LIMIT: usize = 64;
+pub const PRONOUNS_LIMIT: usize = 32;
 
 macro_rules! profile_choices {
     ($name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
@@ -34,11 +37,11 @@ profile_choices!(NickFont {
     Pixel => "Pixel",
     Handwritten => "Pincel",
     Chunky => "Grossa",
-    Glitch => "Glitch",
+    Glitch => "Glitch", Comic => "Quadrinhos", Bubbly => "Balão", Gothic => "Gótica", Arcade => "Arcade",
 });
-profile_choices!(NickEffect { Prismatic => "Prismático", Neon => "Neon", Gradient => "Gradiente" });
-profile_choices!(AvatarFrame { Copper => "Cobre", Crystal => "Cristal", Prism => "Prisma" });
-profile_choices!(Nameplate { Aurora => "Aurora", Ember => "Brasa", Orbit => "Órbita" });
+profile_choices!(NickEffect { Prismatic => "Prismático", Neon => "Neon", Gradient => "Gradiente", Gummy => "Gummy" });
+profile_choices!(AvatarFrame { Copper => "Cobre", Crystal => "Cristal", Prism => "Prisma", Heart => "Coração", Square => "Quadrado", Holiday => "Natal", Flower => "Flores", Clouds => "Nuvens", Fire => "Fogo", Spin => "Órbita de luz" });
+profile_choices!(Nameplate { Aurora => "Aurora", Ember => "Brasa", Orbit => "Órbita", Paws => "Toque de patas", Nebula => "Nebulosa", Digital => "Chuva digital", Ravens => "Corvos rubros", Brazil => "Brasil" });
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
@@ -69,10 +72,40 @@ impl BadgeLevels {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct HiddenBadges {
+    pub broadcast: bool,
+    pub watch: bool,
+    pub owner: bool,
+    pub creator: bool,
+}
+
+impl HiddenBadges {
+    pub const ALL: Self = Self {
+        broadcast: true,
+        watch: true,
+        owner: true,
+        creator: true,
+    };
+
+    pub fn apply(self, levels: BadgeLevels) -> BadgeLevels {
+        BadgeLevels {
+            broadcast: if self.broadcast { 0 } else { levels.broadcast },
+            watch: if self.watch { 0 } else { levels.watch },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Profile {
     pub bio: String,
+    pub status: String,
+    pub pronouns: String,
+    pub prism_colors: Option<[[u8; 3]; 3]>,
+    pub card_colors: Option<[[u8; 3]; 2]>,
+    pub hidden_badges: HiddenBadges,
     #[serde(rename = "typeface", alias = "font")]
     pub font: NickFont,
     pub color: Option<[u8; 3]>,
@@ -87,6 +120,12 @@ pub struct Profile {
 impl Profile {
     pub fn normalize(&mut self) {
         self.tag.normalize();
+        self.status = one_line(&self.status, STATUS_LIMIT);
+        self.pronouns = one_line(&self.pronouns, PRONOUNS_LIMIT);
+        if self.hide_badges {
+            self.hidden_badges = HiddenBadges::ALL;
+        }
+        self.hide_badges = self.hidden_badges == HiddenBadges::ALL;
         self.member_since = self.member_since.filter(|date| {
             use chrono::Datelike;
             (2024..=9999).contains(&date.year())
@@ -99,6 +138,19 @@ impl Profile {
             .take(BIO_LIMIT)
             .collect();
     }
+}
+
+fn one_line(value: &str, limit: usize) -> String {
+    value
+        .trim()
+        .chars()
+        .filter(|ch| {
+            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(limit)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -141,6 +193,7 @@ pub struct RoomProfile {
     pub style: Profile,
     pub avatar: Option<String>,
     pub images: Option<uuid::Uuid>,
+    pub animated_avatar: bool,
     pub badges: BadgeLevels,
     pub creator_proof: Option<iroh::Signature>,
 }
@@ -173,18 +226,21 @@ pub struct ProfileImages {
 impl ProfileImages {
     pub fn new(avatar: Option<&[u8]>, banner: Option<&[u8]>) -> Self {
         let encode =
-            |bytes: &[u8]| (bytes.len() <= ASSET_BYTES).then(|| STANDARD_NO_PAD.encode(bytes));
+            |bytes: &[u8], limit| (bytes.len() <= limit).then(|| STANDARD_NO_PAD.encode(bytes));
         Self {
-            avatar: avatar.and_then(encode),
-            banner: banner.and_then(encode),
+            avatar: avatar.and_then(|bytes| encode(bytes, FULL_AVATAR_BYTES)),
+            banner: banner.and_then(|bytes| encode(bytes, ASSET_BYTES)),
         }
     }
 
     pub fn normalize(&mut self) {
-        for slot in [&mut self.avatar, &mut self.banner] {
+        for (slot, limit) in [
+            (&mut self.avatar, FULL_AVATAR_BYTES),
+            (&mut self.banner, ASSET_BYTES),
+        ] {
             if slot
                 .as_deref()
-                .is_some_and(|image| decode_image(image, ASSET_BYTES).is_none())
+                .is_some_and(|image| decode_image(image, limit).is_none())
             {
                 *slot = None;
             }

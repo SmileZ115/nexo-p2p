@@ -3,6 +3,7 @@ package io.github.smilez115.janjinha;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.PictureInPictureParams;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -20,10 +21,15 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ResultReceiver;
 import android.util.DisplayMetrics;
+import android.util.Rational;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -65,6 +71,16 @@ public final class MainActivity extends Activity implements Media.Events {
     private LinearLayout controls;
     private LinearLayout catalogue;
     private LinearLayout player;
+    private FrameLayout videoSurface;
+
+    private LinearLayout playerControls;
+    private Button fullScreenButton;
+    private boolean fullScreen;
+    private boolean inPip;
+    private boolean leaving;
+    private final Runnable hidePlayerControls = () -> {
+        if (fullScreen && playerControls != null) playerControls.setVisibility(View.GONE);
+    };
     private TextView status;
     private Button share;
     private EditText nick;
@@ -119,7 +135,8 @@ public final class MainActivity extends Activity implements Media.Events {
         root.setBackgroundColor(BACKGROUND);
         root.setPadding(dp(16), dp(16), dp(16), dp(16));
         root.setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(dp(16) + insets.getSystemWindowInsetLeft(),
+            if (fullScreen || inPip) view.setPadding(0, 0, 0, 0);
+            else view.setPadding(dp(16) + insets.getSystemWindowInsetLeft(),
                     dp(16) + insets.getSystemWindowInsetTop(),
                     dp(16) + insets.getSystemWindowInsetRight(),
                     dp(16) + insets.getSystemWindowInsetBottom());
@@ -182,7 +199,7 @@ public final class MainActivity extends Activity implements Media.Events {
         base();
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.addView(button("‹", false, () -> { leave(); showHome(""); }), new LinearLayout.LayoutParams(dp(48), dp(48)));
+        header.addView(button("‹", false, () -> confirmLeave(false)), new LinearLayout.LayoutParams(dp(48), dp(48)));
         TextView title = text(roomTitle, 21);
         title.setTypeface(null, Typeface.BOLD);
         title.setPadding(dp(10), 0, 0, 0);
@@ -325,7 +342,17 @@ public final class MainActivity extends Activity implements Media.Events {
         status.setText("Conectando à transmissão…");
         player.removeAllViews();
         pending.renderer = new SurfaceViewRenderer(this);
-        player.addView(pending.renderer, new LinearLayout.LayoutParams(-1, videoHeight()));
+        videoSurface = new FrameLayout(this);
+        videoSurface.setBackgroundColor(android.graphics.Color.BLACK);
+        videoSurface.addView(pending.renderer, new FrameLayout.LayoutParams(-1, -1));
+        player.addView(videoSurface, new LinearLayout.LayoutParams(-1, videoHeight()));
+        pending.renderer.setOnClickListener(view -> {
+            if (fullScreen && !inPip) {
+                playerControls.setVisibility(playerControls.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+                schedulePlayerControls();
+            }
+        });
+        playerControls = vertical();
         LinearLayout row = new LinearLayout(this);
         TextView title = text(caption, 14);
         title.setMaxLines(1);
@@ -340,7 +367,20 @@ public final class MainActivity extends Activity implements Media.Events {
             }
         }));
         row.addView(button("Sair", false, () -> { stopWatching(true); status.setText(""); }));
-        player.addView(row);
+        playerControls.addView(row);
+        LinearLayout modes = new LinearLayout(this);
+        modes.setGravity(Gravity.END);
+        fullScreenButton = button("Tela cheia", false, () -> {
+            fullScreen = !fullScreen;
+            applyPlayerMode();
+        });
+        modes.addView(fullScreenButton);
+        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            modes.addView(button("PiP", false, this::openPip));
+        }
+        playerControls.addView(modes);
+        player.addView(playerControls);
+        applyPlayerMode();
         drawCatalogue();
         main.postDelayed(() -> {
             if (watching == pending && pending.peer == null) {
@@ -467,7 +507,12 @@ public final class MainActivity extends Activity implements Media.Events {
                     "stream", watching.stream, "request", watching.request);
             if (watching.peer != null) watching.peer.close();
             watching = null;
+            fullScreen = false;
+            applyPlayerMode();
             player.removeAllViews();
+            playerControls = null;
+            videoSurface = null;
+            fullScreenButton = null;
             drawCatalogue();
         }
     }
@@ -588,18 +633,108 @@ public final class MainActivity extends Activity implements Media.Events {
         super.onDestroy();
     }
 
+    private void confirmLeave(boolean close) {
+        if (leaving) return;
+        leaving = true;
+        new AlertDialog.Builder(this)
+                .setMessage(close ? "Tem certeza de que deseja fechar o Janjinha?"
+                        : "Tem certeza de que deseja sair da sala?")
+                .setPositiveButton(close ? "Fechar" : "Sair", (dialog, which) -> {
+                    if (close) finish();
+                    else {
+                        leave();
+                        showHome("");
+                    }
+                })
+                .setNegativeButton("Cancelar", null)
+                .setOnDismissListener(dialog -> leaving = false)
+                .show();
+    }
+
     @Override public void onBackPressed() {
-        if (opening || !roomId.isEmpty()) {
-            leave();
-            showHome("");
-        } else super.onBackPressed();
+        if (fullScreen) {
+            fullScreen = false;
+            applyPlayerMode();
+        } else {
+            confirmLeave(!opening && roomId.isEmpty());
+        }
+    }
+
+    private void openPip() {
+        if (watching == null || watching.renderer == null || inPip) return;
+        PictureInPictureParams.Builder params = new PictureInPictureParams.Builder()
+                .setAspectRatio(new Rational(16, 9));
+        android.graphics.Rect visible = new android.graphics.Rect();
+        if (watching.renderer.getGlobalVisibleRect(visible)) params.setSourceRectHint(visible);
+        try {
+            if (!enterPictureInPictureMode(params.build())) status.setText("PiP indisponível neste momento.");
+        } catch (IllegalStateException | IllegalArgumentException error) {
+            status.setText("O Android não conseguiu abrir o modo PiP.");
+        }
+    }
+
+    @Override public void onPictureInPictureModeChanged(boolean active, Configuration configuration) {
+        super.onPictureInPictureModeChanged(active, configuration);
+        inPip = active;
+        applyPlayerMode();
     }
 
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
-        if (watching != null && watching.renderer != null) {
-            watching.renderer.getLayoutParams().height = videoHeight();
-            watching.renderer.requestLayout();
+        applyPlayerMode();
+    }
+
+    private void applyPlayerMode() {
+        if (root == null || player == null || player.getParent() != root) return;
+        boolean large = fullScreen || inPip;
+        root.setBackgroundColor(large ? android.graphics.Color.BLACK : BACKGROUND);
+        if (large) root.setPadding(0, 0, 0, 0);
+        for (int index = 0; index < root.getChildCount(); index++) {
+            View child = root.getChildAt(index);
+            if (child != player) child.setVisibility(large ? View.GONE : View.VISIBLE);
+        }
+        player.setLayoutParams(new LinearLayout.LayoutParams(-1, large ? 0 : -2, large ? 1 : 0));
+        if (videoSurface != null) {
+            videoSurface.setLayoutParams(new LinearLayout.LayoutParams(-1,
+                    large ? 0 : videoHeight(), large ? 1 : 0));
+        }
+        if (playerControls != null && videoSurface != null) {
+            ViewGroup parent = (ViewGroup) playerControls.getParent();
+            ViewGroup destination = large ? videoSurface : player;
+            if (parent != destination) {
+                if (parent != null) parent.removeView(playerControls);
+                if (large) videoSurface.addView(playerControls,
+                        new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM));
+                else player.addView(playerControls, new LinearLayout.LayoutParams(-1, -2));
+            }
+            playerControls.setBackgroundColor(large ? 0xbb181825 : BACKGROUND);
+            playerControls.setVisibility(inPip ? View.GONE : View.VISIBLE);
+            schedulePlayerControls();
+        }
+        if (fullScreenButton != null) fullScreenButton.setText(fullScreen ? "Sair da tela cheia" : "Tela cheia");
+        if (!inPip) {
+            if (Build.VERSION.SDK_INT >= 30) {
+                WindowInsetsController bars = getWindow().getInsetsController();
+                if (bars != null) {
+                    if (fullScreen) {
+                        bars.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                        bars.hide(WindowInsets.Type.systemBars());
+                    } else bars.show(WindowInsets.Type.systemBars());
+                }
+            } else {
+                getWindow().getDecorView().setSystemUiVisibility(fullScreen
+                        ? View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        : 0);
+            }
+        }
+        root.requestApplyInsets();
+    }
+
+    private void schedulePlayerControls() {
+        main.removeCallbacks(hidePlayerControls);
+        if (fullScreen && !inPip && playerControls != null && playerControls.getVisibility() == View.VISIBLE) {
+            main.postDelayed(hidePlayerControls, 4_000);
         }
     }
 

@@ -30,8 +30,19 @@ pub struct Signal {
     pub title: Option<String>,
 }
 
+pub const NICK_LIMIT: usize = 24;
+
 pub fn nickname(value: &str) -> Option<String> {
-    clean(value, 24)
+    use unicode_segmentation::UnicodeSegmentation;
+    let clean = clean(value, 96)?;
+    Some(
+        clean
+            .graphemes(true)
+            .take(NICK_LIMIT)
+            .collect::<String>()
+            .trim()
+            .to_owned(),
+    )
 }
 
 pub fn stream_title(value: &str) -> Option<String> {

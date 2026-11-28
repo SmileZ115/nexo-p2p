@@ -1,6 +1,6 @@
 use std::{
     collections::BTreeMap,
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     time::Duration,
 };
 
@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::StreamExt;
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode, SecretKey,
+    Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr, Watcher,
     address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver},
     endpoint::{
         BindOpts, Connection, Incoming, QuicTransportConfig, RecvStream, SendStream,
@@ -39,7 +39,7 @@ const MAX_FRAME: usize = 192 * 1024;
 const MAX_MEMBERS: usize = 24;
 pub const MAX_STREAMS_PER_MEMBER: usize = 24;
 const QUEUE: usize = 96;
-const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(23);
 
 pub fn is_invite(input: &str) -> bool {
     input.starts_with(LINK_PREFIX) || input.starts_with(LEGACY_LINK_PREFIX)
@@ -162,6 +162,11 @@ impl Invite {
     fn parse(input: &str) -> Result<Self> {
         let input = input.trim();
         ensure!(input.len() <= MAX_LINK, "O convite é grande demais.");
+        let input = input
+            .strip_prefix('<')
+            .and_then(|value| value.strip_suffix('>'))
+            .unwrap_or(input);
+        let input = input.replace("\\_", "_").replace("\\-", "-");
         let legacy = input.starts_with(LEGACY_LINK_PREFIX);
         let encoded = input
             .strip_prefix(if legacy {
@@ -279,11 +284,12 @@ impl Room {
     ) -> Result<Self> {
         let endpoint = bind(lan, Some(&owner), &log).await?;
         if !lan
-            && timeout(Duration::from_secs(7), endpoint.online())
+            && timeout(Duration::from_secs(10), endpoint.online())
                 .await
                 .is_err()
         {
-            log.warn("sala", "O relay público ainda está indisponível. O convite usa os endereços diretos disponíveis.");
+            log_relay_status(&endpoint, &log);
+            log.warn("sala", "Relay indisponível. A sala continua aberta e o convite pela Internet será liberado quando houver uma rota.");
         }
         ensure!(
             !endpoint.addr().addrs.is_empty(),
@@ -357,10 +363,13 @@ impl Room {
         );
         let connection = timeout(
             JOIN_TIMEOUT,
-            dial(&endpoint, &mut invite.host, recent && !lan, &log),
+            dial(&endpoint, &mut invite.host, !lan, &log),
         )
         .await
-        .context("A sala está indisponível. Confirme se o criador abriu esta sala.")??;
+        .map_err(|_| {
+            if !lan { log_relay_status(&endpoint, &log); }
+            anyhow!("Não houve resposta da sala. Confirme se o anfitrião está online e se o convite ainda é atual.")
+        })??;
         let (mut send, mut recv, id, title) = timeout(Duration::from_secs(4), async {
             let (mut send, mut recv) = connection.open_bi().await?;
             write_frame(
@@ -462,7 +471,12 @@ impl Room {
     }
 
     pub fn invite_link(&self) -> Result<String> {
-        self.current_invite().link()
+        let invite = self.current_invite();
+        ensure!(
+            invite.lan || invite.host.addrs.iter().any(internet_route),
+            "Nenhuma rota pela Internet está disponível. Aguarde o relay conectar e tente copiar o convite novamente."
+        );
+        invite.link()
     }
 
     pub fn bookmark(&self) -> RecentRoom {
@@ -577,6 +591,45 @@ fn address_summary(addr: &EndpointAddr, lan: bool) -> String {
     )
 }
 
+fn internet_route(address: &TransportAddr) -> bool {
+    match address {
+        TransportAddr::Relay(_) => true,
+        TransportAddr::Ip(address) => match address.ip() {
+            IpAddr::V4(ip) => {
+                let [first, second, _, _] = ip.octets();
+                !(ip.is_private()
+                    || ip.is_loopback()
+                    || ip.is_link_local()
+                    || ip.is_broadcast()
+                    || ip.is_documentation()
+                    || ip.is_multicast()
+                    || first == 0
+                    || first >= 240
+                    || (first == 100 && (64..=127).contains(&second)))
+            }
+            IpAddr::V6(ip) => {
+                (ip.segments()[0] & 0xe000) == 0x2000
+                    && !(ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0db8)
+            }
+        },
+        _ => false,
+    }
+}
+
+fn log_relay_status(endpoint: &Endpoint, log: &Diagnostics) {
+    let mut watcher = endpoint.home_relay_status();
+    let status = watcher.get();
+    let connected = status.iter().filter(|item| item.is_connected()).count();
+    let failures = status
+        .iter()
+        .filter(|item| item.last_error().is_some())
+        .count();
+    log.warn("sala", format_args!(
+        "Estado da rota pela Internet · relays escolhidos={} · conectados={connected} · com falha recente={failures}",
+        status.len(),
+    ));
+}
+
 async fn dial(
     endpoint: &Endpoint,
     address: &mut EndpointAddr,
@@ -610,7 +663,7 @@ async fn dial(
             None
         };
         if let Ok(Some(found)) = timeout(Duration::from_secs(3), lookup).await {
-            *address = found;
+            address.addrs.extend(found.addrs);
             log.info(
                 "sala",
                 format_args!("Rota atualizada · {}", address_summary(address, false)),
@@ -978,12 +1031,43 @@ mod tests {
             short.len(),
             legacy.len()
         );
-        for link in [short, legacy] {
+        let escaped = format!("<{}>", short.replace('_', "\\_").replace('-', "\\-"));
+        for link in [short, legacy, escaped] {
             let read = Invite::parse(&link)?;
             assert_eq!(read.host, invite.host);
             assert_eq!(read.access, invite.access);
             assert_eq!(read.lan, invite.lan);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn private_and_cgnat_routes_do_not_support_internet_invites() -> Result<()> {
+        for value in ["192.168.0.1:4545", "100.72.64.1:4545", "[fd00::1]:4545"] {
+            assert!(!internet_route(&TransportAddr::Ip(value.parse()?)));
+        }
+        assert!(internet_route(&TransportAddr::Ip(
+            "200.160.0.1:4545".parse()?
+        )));
+        assert!(internet_route(&TransportAddr::Relay(
+            "https://use1-1.relay.n0.iroh.link./".parse()?
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn hd_profile_images_stay_within_existing_room_message_limit() -> Result<()> {
+        use crate::profile::{ASSET_BYTES, FULL_AVATAR_BYTES};
+        let images = ProfileImages::new(
+            Some(&vec![1; FULL_AVATAR_BYTES]),
+            Some(&vec![1; ASSET_BYTES]),
+        );
+        let message = RoomEvent::ProfileImages {
+            member: Uuid::new_v4(),
+            version: Uuid::new_v4(),
+            images,
+        };
+        assert!(serde_json::to_vec(&message)?.len() <= MAX_FRAME);
         Ok(())
     }
 

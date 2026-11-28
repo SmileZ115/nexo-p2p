@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.smilez115.janjinha"
-    android:versionCode="180"
-    android:versionName="0.18.0">
+    android:versionCode="190"
+    android:versionName="0.19.0">
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -13,12 +13,13 @@
         android:protectionLevel="signature" />
     <uses-permission android:name="io.github.smilez115.janjinha.CONTROL_CAPTURE" />
     <application android:label="Janjinha" android:icon="@drawable/ic_janjinha"
-        android:theme="@style/AppTheme" android:allowBackup="false"
+        android:theme="@style/AppTheme" android:enableOnBackInvokedCallback="false" android:allowBackup="false"
         android:extractNativeLibs="false"
         android:usesCleartextTraffic="false">
         <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustResize"
+            android:supportsPictureInPicture="true" android:resizeableActivity="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

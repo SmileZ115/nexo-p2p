@@ -3,7 +3,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     preferences::Preferences,
-    profile::{AvatarFrame, BIO_LIMIT, Nameplate, NickEffect, NickFont, Profile},
+    profile::{
+        AvatarFrame, BIO_LIMIT, HiddenBadges, Nameplate, NickEffect, NickFont, PRONOUNS_LIMIT,
+        Profile, STATUS_LIMIT,
+    },
 };
 
 use super::{avatar, profile_ui, style::palette};
@@ -56,8 +59,44 @@ impl Editor {
         let mut image = None;
         match self.tab {
             Tab::Identity => {
-                ui.label("Nick");
-                ui.add(egui::TextEdit::singleline(&mut prefs.nick).char_limit(24));
+                ui.horizontal(|ui| {
+                    ui.label("Nick");
+                    ui.weak(format!(
+                        "{}/{}",
+                        prefs.nick.graphemes(true).count(),
+                        crate::signal::NICK_LIMIT
+                    ));
+                });
+                if ui
+                    .add(egui::TextEdit::singleline(&mut prefs.nick).char_limit(96))
+                    .changed()
+                {
+                    prefs.nick = prefs
+                        .nick
+                        .graphemes(true)
+                        .take(crate::signal::NICK_LIMIT)
+                        .collect();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label("Pronomes");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut prefs.profile.pronouns)
+                                .char_limit(PRONOUNS_LIMIT)
+                                .desired_width(135.0)
+                                .hint_text("Opcional"),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.label("Status");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut prefs.profile.status)
+                                .char_limit(STATUS_LIMIT)
+                                .desired_width(225.0)
+                                .hint_text("Opcional"),
+                        );
+                    });
+                });
                 ui.label("Tag");
                 ui.horizontal(|ui| {
                     super::emotes::picker(ui, &mut prefs.profile.tag.emote);
@@ -142,6 +181,10 @@ impl Editor {
                 });
                 ui.add_space(8.0);
                 self.colors(ui, &mut prefs.profile.color);
+                if prefs.profile.effect == NickEffect::Prismatic {
+                    ui.add_space(8.0);
+                    prism_colors(ui, &mut prefs.profile);
+                }
                 ui.add_space(8.0);
                 profile_ui::nick(
                     ui,
@@ -240,11 +283,37 @@ impl Editor {
                         }
                     }
                 });
+                ui.add_space(8.0);
+                ui.label(RichText::new("Fundo do mini perfil").strong());
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(colors) = &mut prefs.profile.card_colors {
+                        ui.label("Cartão");
+                        ui.color_edit_button_srgb(&mut colors[0]);
+                        ui.label("Atrás do banner");
+                        ui.color_edit_button_srgb(&mut colors[1]);
+                        if ui.button("Usar o tema").clicked() {
+                            prefs.profile.card_colors = None;
+                        }
+                    } else if ui.button("Personalizar fundo").clicked() {
+                        prefs.profile.card_colors = Some([[84, 61, 135], [63, 122, 164]]);
+                    }
+                });
             }
             Tab::Visibility => {
-                let mut show_badges = !prefs.profile.hide_badges;
-                ui.checkbox(&mut show_badges, "Mostrar badges no mini perfil");
-                prefs.profile.hide_badges = !show_badges;
+                ui.label(RichText::new("Badges no mini perfil").strong());
+                let badges = &mut prefs.profile.hidden_badges;
+                for (hidden, name) in [
+                    (&mut badges.broadcast, "Transmissão"),
+                    (&mut badges.watch, "Audiência"),
+                    (&mut badges.owner, "Dono da sala"),
+                    (&mut badges.creator, "Criador do Janjinha"),
+                ] {
+                    let mut shown = !*hidden;
+                    ui.checkbox(&mut shown, name);
+                    *hidden = !shown;
+                }
+                prefs.profile.hide_badges = *badges == HiddenBadges::ALL;
+                ui.separator();
                 let mut show_date = !prefs.hide_member_since;
                 ui.checkbox(
                     &mut show_date,
@@ -335,6 +404,48 @@ impl Editor {
             }
             if !self.valid_hex() {
                 ui.colored_label(ui.visuals().error_fg_color, "HEX inválido");
+            }
+        });
+    }
+}
+
+fn prism_colors(ui: &mut egui::Ui, profile: &mut Profile) {
+    const PALETTES: [(&str, [[u8; 3]; 3]); 3] = [
+        (
+            "Pôr do sol",
+            [[254, 224, 123], [251, 114, 100], [221, 102, 197]],
+        ),
+        ("Oceano", [[105, 241, 192], [96, 184, 251], [180, 147, 255]]),
+        (
+            "Frutas",
+            [[250, 154, 213], [237, 111, 134], [254, 214, 139]],
+        ),
+    ];
+    ui.label(RichText::new("Cores do prisma").strong());
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(profile.prism_colors.is_none(), "Arco-íris")
+            .clicked()
+        {
+            profile.prism_colors = None;
+        }
+        for (name, colors) in PALETTES {
+            if ui
+                .selectable_label(profile.prism_colors == Some(colors), name)
+                .clicked()
+            {
+                profile.prism_colors = Some(colors);
+            }
+        }
+        if profile.prism_colors.is_none() && ui.button("Personalizar").clicked() {
+            profile.prism_colors = Some(PALETTES[1].1);
+        }
+    });
+    if let Some(colors) = &mut profile.prism_colors {
+        ui.horizontal(|ui| {
+            for (index, color) in colors.iter_mut().enumerate() {
+                ui.color_edit_button_srgb(color)
+                    .on_hover_text(format!("Cor {}", index + 1));
             }
         });
     }

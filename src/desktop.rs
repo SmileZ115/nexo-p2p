@@ -4,6 +4,7 @@ mod cues;
 mod emotes;
 mod profile_decor;
 mod profile_editor;
+mod profile_motion;
 mod profile_ui;
 mod rooms;
 mod style;
@@ -95,6 +96,14 @@ struct Desktop {
     seen_failure: Option<String>,
     show_failure: bool,
     last_poll: Instant,
+    exit_prompt: Option<ExitPrompt>,
+    closing: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ExitPrompt {
+    App,
+    Room,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -214,6 +223,8 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 seen_failure: None,
                 show_failure: false,
                 last_poll: Instant::now(),
+                exit_prompt: None,
+                closing: false,
             };
             app.test_performance(&cc.egui_ctx);
             app.monitor_cameras(&cc.egui_ctx);
@@ -224,7 +235,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
 }
 
 impl Desktop {
-    fn title_bar(&self, ctx: &egui::Context) {
+    fn title_bar(&mut self, ctx: &egui::Context) {
         let p = palette(ctx);
         egui::TopBottomPanel::top("janjinha-title-bar")
             .show_separator_line(false)
@@ -268,7 +279,7 @@ impl Desktop {
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon(ui, Icon::Close, "Fechar", false).clicked() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.exit_prompt = Some(ExitPrompt::App);
                     }
                     if icon(
                         ui,
@@ -1058,13 +1069,24 @@ impl Desktop {
             .resizable(false)
             .default_width(330.0)
             .show(ctx, |ui| {
-                ui.label("Seus amigos verão este nome na transmissão.");
+                ui.label(format!(
+                    "Seus amigos verão este nome na transmissão. Até {} caracteres.",
+                    signal::NICK_LIMIT
+                ));
                 let input = ui.add(
                     egui::TextEdit::singleline(&mut self.nick_input)
                         .hint_text("Escolha um nick")
-                        .char_limit(24)
+                        .char_limit(96)
                         .desired_width(320.0),
                 );
+                if input.changed() {
+                    use unicode_segmentation::UnicodeSegmentation;
+                    self.nick_input = self
+                        .nick_input
+                        .graphemes(true)
+                        .take(signal::NICK_LIMIT)
+                        .collect();
+                }
                 if self.nick_input.is_empty() {
                     input.request_focus();
                 }
@@ -1111,12 +1133,49 @@ impl Desktop {
         egui::TopBottomPanel::top("room-header")
             .frame(frame)
             .show(ctx, |ui| {
-                self.rooms.header(ui, &mut self.watch);
+                if self.rooms.header(ui) {
+                    self.exit_prompt = Some(ExitPrompt::Room);
+                }
             });
         if self.rooms.active() {
             egui::TopBottomPanel::bottom("room-profile")
                 .frame(frame.corner_radius(bottom_corners(ctx)))
                 .show(ctx, |ui| self.profile_bar(ui));
+        }
+    }
+
+    fn confirm_exit(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.exit_prompt else {
+            return;
+        };
+        let (question, action_label) = match action {
+            ExitPrompt::App => ("Tem certeza de que deseja fechar o Janjinha?", "Fechar"),
+            ExitPrompt::Room => ("Tem certeza de que deseja sair da sala?", "Sair da sala"),
+        };
+        let response = egui::Modal::new(egui::Id::new("confirm-exit")).show(ctx, |ui| {
+            ui.set_min_width(305.0);
+            ui.heading(action_label);
+            ui.label(question);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                (
+                    ui.button("Cancelar").clicked(),
+                    ui.add(primary_button(ui, action_label)).clicked(),
+                )
+            })
+            .inner
+        });
+        if response.inner.1 {
+            self.exit_prompt = None;
+            match action {
+                ExitPrompt::App => {
+                    self.closing = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                ExitPrompt::Room => self.rooms.close_room(ctx, &mut self.watch),
+            }
+        } else if response.inner.0 || response.should_close() {
+            self.exit_prompt = None;
         }
     }
 
@@ -1566,12 +1625,17 @@ impl eframe::App for Desktop {
                 window::corners(ctx)
             },
         );
+        if !self.closing && ctx.input(|input| input.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.exit_prompt = Some(ExitPrompt::App);
+        }
         self.events(ctx);
         if !self.watch.fullscreen() {
             self.title_bar(ctx);
         }
         if self.preferences.nick.is_empty() {
             self.identity(ctx);
+            self.confirm_exit(ctx);
             return;
         }
         if let Some(link) = self.startup_invite.take() {
@@ -1643,6 +1707,7 @@ impl eframe::App for Desktop {
         }
         self.settings_window(ctx);
         self.report_window(ctx);
+        self.confirm_exit(ctx);
         ctx.request_repaint_after(Duration::from_millis(300));
     }
 }

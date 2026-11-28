@@ -7,9 +7,10 @@ use eframe::egui::{
 
 use crate::profile::{AvatarFrame, BadgeLevels, Nameplate};
 
-use super::{profile_ui::mix, style::palette};
+use super::{profile_motion, profile_ui::mix, style::palette};
+pub(super) use profile_motion::face_outline;
 
-fn rgb(red: u8, green: u8, blue: u8) -> Color32 {
+pub(super) fn rgb(red: u8, green: u8, blue: u8) -> Color32 {
     Color32::from_rgb(red, green, blue)
 }
 
@@ -21,15 +22,15 @@ fn dark(color: Color32, amount: f32) -> Color32 {
     mix(color, rgb(13, 13, 28), amount)
 }
 
-fn poly(p: &Painter, points: &[Pos2], color: Color32) {
+pub(super) fn poly(p: &Painter, points: &[Pos2], color: Color32) {
     p.add(Shape::convex_polygon(points.to_vec(), color, Stroke::NONE));
 }
 
-fn line(p: &Painter, points: [Pos2; 2], width: f32, color: Color32) {
+pub(super) fn line(p: &Painter, points: [Pos2; 2], width: f32, color: Color32) {
     p.line_segment(points, Stroke::new(width, color));
 }
 
-fn curve(p: &Painter, points: [Pos2; 4], width: f32, color: Color32) {
+pub(super) fn curve(p: &Painter, points: [Pos2; 4], width: f32, color: Color32) {
     p.add(CubicBezierShape::from_points_stroke(
         points,
         false,
@@ -38,7 +39,7 @@ fn curve(p: &Painter, points: [Pos2; 4], width: f32, color: Color32) {
     ));
 }
 
-fn diamond(p: &Painter, center: Pos2, radius: f32, color: Color32) {
+pub(super) fn diamond(p: &Painter, center: Pos2, radius: f32, color: Color32) {
     poly(
         p,
         &[
@@ -51,7 +52,7 @@ fn diamond(p: &Painter, center: Pos2, radius: f32, color: Color32) {
     );
 }
 
-fn shine(p: &Painter, xy: Pos2, size: f32, color: Color32) {
+pub(super) fn shine(p: &Painter, xy: Pos2, size: f32, color: Color32) {
     line(
         p,
         [xy - Vec2::Y * size, xy + Vec2::Y * size],
@@ -115,6 +116,11 @@ pub(super) fn nameplate(ui: &egui::Ui, rect: Rect, plate: Nameplate, hovered: bo
         Nameplate::Aurora => (rgb(29, 54, 71), rgb(29, 91, 106), rgb(106, 228, 214)),
         Nameplate::Ember => (rgb(68, 36, 56), rgb(116, 51, 47), rgb(255, 164, 100)),
         Nameplate::Orbit => (rgb(49, 37, 81), rgb(83, 55, 131), rgb(197, 169, 255)),
+        Nameplate::Paws => (rgb(63, 40, 72), rgb(113, 60, 105), rgb(253, 170, 222)),
+        Nameplate::Nebula => (rgb(40, 35, 88), rgb(48, 44, 116), rgb(167, 157, 255)),
+        Nameplate::Digital => (rgb(16, 51, 48), rgb(16, 86, 58), rgb(106, 255, 145)),
+        Nameplate::Ravens => (rgb(57, 27, 45), rgb(103, 37, 54), rgb(247, 111, 139)),
+        Nameplate::Brazil => (rgb(21, 53, 50), rgb(22, 101, 61), rgb(250, 212, 93)),
     };
     let p = ui.painter();
     p.rect_filled(rect, 10.0, theme.crust);
@@ -353,6 +359,7 @@ pub(super) fn nameplate(ui: &egui::Ui, rect: Rect, plate: Nameplate, hovered: bo
             art.circle_filled(at(47.0, 28.0), 1.3 * scale, rgb(166, 205, 255));
         }
         Nameplate::Default => {}
+        _ => profile_motion::plate(ui, &art, rect, plate),
     }
 }
 
@@ -370,6 +377,10 @@ pub(super) fn avatar_frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
         AvatarFrame::Copper => (rgb(252, 190, 117), rgb(188, 94, 102)),
         AvatarFrame::Crystal => (rgb(160, 250, 255), rgb(114, 128, 246)),
         AvatarFrame::Prism => (rgb(244, 132, 213), rgb(112, 222, 255)),
+        _ => {
+            profile_motion::frame(ui, rect, frame);
+            return;
+        }
     };
     let center = rect.center();
     let r = rect.width() * 0.5 - 2.1;
@@ -457,7 +468,7 @@ pub(super) fn avatar_frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
                 );
             }
         }
-        AvatarFrame::Default => {}
+        _ => {}
     }
 }
 

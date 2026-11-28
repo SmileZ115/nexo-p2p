@@ -33,6 +33,22 @@ pub(super) fn install_fonts(ctx: &egui::Context) {
             "glitch",
             &include_bytes!("../../assets/fonts/RubikGlitch-Regular.ttf")[..],
         ),
+        (
+            "comic",
+            &include_bytes!("../../assets/fonts/Bangers-Regular.ttf")[..],
+        ),
+        (
+            "bubbly",
+            &include_bytes!("../../assets/fonts/BubblegumSans-Regular.ttf")[..],
+        ),
+        (
+            "gothic",
+            &include_bytes!("../../assets/fonts/PirataOne-Regular.ttf")[..],
+        ),
+        (
+            "arcade",
+            &include_bytes!("../../assets/fonts/Silkscreen-Regular.ttf")[..],
+        ),
     ] {
         fonts
             .font_data
@@ -52,6 +68,10 @@ fn family(font: NickFont) -> FontFamily {
         NickFont::Handwritten => FontFamily::Name("brush".into()),
         NickFont::Chunky => FontFamily::Name("chunky".into()),
         NickFont::Glitch => FontFamily::Name("glitch".into()),
+        NickFont::Comic => FontFamily::Name("comic".into()),
+        NickFont::Bubbly => FontFamily::Name("bubbly".into()),
+        NickFont::Gothic => FontFamily::Name("gothic".into()),
+        NickFont::Arcade => FontFamily::Name("arcade".into()),
     }
 }
 
@@ -67,9 +87,14 @@ pub(super) fn nick(
     let base = profile
         .color
         .map_or(colors.text, |[r, g, b]| Color32::from_rgb(r, g, b));
-    let gradient_end = Color32::from(Hsva::new((Hsva::from(base).h + 0.31) % 1.0, 0.63, 1.0, 1.0));
-    let time = if profile.effect == NickEffect::Prismatic {
-        animated_time(ui)
+    let effect = profile.effect;
+    let time = match effect {
+        NickEffect::Prismatic | NickEffect::Gummy => animated_time(ui),
+        NickEffect::Neon => ui.input(|input| input.time as f32),
+        _ => 0.0,
+    };
+    let dip = if effect == NickEffect::Neon {
+        neon_dip(ui, time)
     } else {
         0.0
     };
@@ -78,141 +103,181 @@ pub(super) fn nick(
         NickFont::Handwritten => size * 1.20,
         _ => size,
     };
-    let font_id = FontId::new(font_size, family(profile.font));
-    let has_icon = !profile.tag.emote.is_empty();
-    let tag_font = FontId::proportional(size * 0.75);
-    let tag_text = (has_icon || !profile.tag.text.is_empty()).then(|| {
-        // Reserve room using ordinary spaces supported by every bundled font.
-        let icon = if has_icon { "     " } else { "" };
-        format!(" {icon}{} ", profile.tag.text)
-    });
-    let visible_nick = tag_text.as_ref().map_or(Cow::Borrowed(nick), |tag| {
-        let width = ui.fonts(|fonts| {
-            fonts
-                .layout_no_wrap(tag.clone(), tag_font.clone(), base)
-                .size()
-                .x
-        });
-        let available =
-            (ui.available_width() - width - tag.chars().count() as f32 * 0.4 - 7.0).max(0.0);
-        fit_nick(ui, nick, &font_id, available)
-    });
-    let nick = visible_nick.as_ref();
-    let mut job = LayoutJob::default();
-    let span = nick.chars().count().saturating_sub(1).max(1) as f32;
-    if matches!(profile.effect, NickEffect::Default | NickEffect::Neon) {
-        let face = if profile.effect == NickEffect::Neon {
-            mix(base, Color32::WHITE, 0.68)
-        } else {
-            base
-        };
-        job.append(nick, 0.0, TextFormat::simple(font_id, face));
+    let scale = if effect == NickEffect::Gummy {
+        1.0 + 0.10 * (time * 3.0).sin()
     } else {
-        for (i, ch) in nick.chars().enumerate() {
-            let position = i as f32 / span;
-            let color = match profile.effect {
-                NickEffect::Prismatic => rainbow(time * 0.17 + position),
-                NickEffect::Gradient => mix(
-                    if profile.color.is_some() {
-                        base
-                    } else {
-                        Color32::from_rgb(255, 150, 200)
-                    },
+        1.0
+    };
+    let font = FontId::new(font_size * scale, family(profile.font));
+    let stable_font = FontId::new(
+        font_size
+            * if effect == NickEffect::Gummy {
+                1.1
+            } else {
+                1.0
+            },
+        family(profile.font),
+    );
+    let tiny = FontId::proportional(size * 0.75);
+    let available = ui.available_width().max(0.0);
+    let plain = |value: &str, font: FontId, tint| {
+        ui.fonts(|fonts| fonts.layout_no_wrap(value.to_owned(), font, tint))
+    };
+    let has_icon = !profile.tag.emote.is_empty();
+    let has_tag = has_icon || !profile.tag.text.is_empty();
+    let tag_text = plain(&profile.tag.text, tiny, colors.text);
+    let tag_height = (size * 0.91).max(14.0);
+    let icon_width = if has_icon { tag_height - 2.5 } else { 0.0 };
+    let tag_width = if has_tag {
+        10.0 + icon_width
+            + if has_icon && !profile.tag.text.is_empty() {
+                3.0
+            } else {
+                0.0
+            }
+            + tag_text.size().x
+    } else {
+        0.0
+    };
+    let show_tag = has_tag && tag_width + 5.0 <= available;
+    let tag_space = if show_tag { tag_width + 5.0 } else { 0.0 };
+    let title = FontId::proportional(size);
+    let title_width = plain(suffix, title.clone(), colors.text).size().x;
+    let title_budget = title_width.min((available - tag_space).max(0.0) * 0.46);
+    let (title_width, title_space) = if title_budget >= size * 1.25 {
+        (title_budget, title_budget + 5.0)
+    } else {
+        (0.0, 0.0)
+    };
+    let nick_budget = (available - tag_space - title_space).max(0.0);
+    let show_nick = fit_nick(ui, nick, &stable_font, nick_budget);
+    let reserved = plain(show_nick.as_ref(), stable_font, base)
+        .size()
+        .x
+        .min(nick_budget);
+    let mut job = LayoutJob::default();
+    if matches!(effect, NickEffect::Prismatic | NickEffect::Gradient) {
+        let count = show_nick.chars().count().saturating_sub(1).max(1) as f32;
+        let gradient_end =
+            Color32::from(Hsva::new((Hsva::from(base).h + 0.31) % 1.0, 0.63, 1.0, 1.0));
+        for (i, ch) in show_nick.chars().enumerate() {
+            let pos = i as f32 / count;
+            let color = if effect == NickEffect::Prismatic {
+                prism(profile.prism_colors, time * 0.28 + pos * 0.78)
+            } else {
+                mix(
+                    profile
+                        .color
+                        .map_or(Color32::from_rgb(255, 150, 200), |_| base),
                     gradient_end,
-                    position,
-                ),
-                NickEffect::Default | NickEffect::Neon => base,
+                    pos,
+                )
             };
             job.append(
                 ch.encode_utf8(&mut [0; 4]),
                 0.0,
-                TextFormat::simple(font_id.clone(), color),
+                TextFormat::simple(font.clone(), color),
             );
         }
+    } else {
+        let face = if effect == NickEffect::Neon {
+            mix(base, Color32::WHITE, 0.68 - dip * 0.27)
+        } else {
+            base
+        };
+        job.append(show_nick.as_ref(), 0.0, TextFormat::simple(font, face));
     }
-    let glow_job = (profile.effect == NickEffect::Neon).then(|| job.clone());
-    let tag_section = tag_text.map(|tag| {
-        let section = job.sections.len() as u32;
-        job.append(
-            &tag,
-            4.0,
-            TextFormat {
-                font_id: tag_font,
-                color: colors.text,
-                extra_letter_spacing: 0.4,
-                ..Default::default()
-            },
-        );
-        section
-    });
-    job.append(
-        suffix,
-        0.0,
-        TextFormat::simple(FontId::proportional(size), colors.text),
-    );
-    job.wrap.max_width = ui.available_width().max(0.0);
+    job.wrap.max_width = nick_budget;
     job.wrap.max_rows = 1;
-    let glow_galley = glow_job.map(|mut glow| {
-        glow.wrap = job.wrap.clone();
-        ui.fonts(|fonts| fonts.layout_job(glow))
-    });
     let galley = ui.fonts(|fonts| fonts.layout_job(job));
-
-    let tag_background = tag_section.map(|_| ui.painter().add(Shape::Noop));
-    let glow = glow_galley.as_ref().map(|_| ui.painter().add(Shape::Noop));
-    let response = ui.add(
-        egui::Label::new(galley.clone())
-            .selectable(false)
-            .sense(sense),
+    let suffix = if title_width > 0.0 {
+        let visible = fit_nick(ui, suffix.trim_start(), &title, title_width);
+        Some(plain(visible.as_ref(), title, colors.subtext))
+    } else {
+        None
+    };
+    let height = (font_size * 1.31).max(tag_height).max(15.0);
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new((reserved + tag_space + title_space).min(available), height),
+        sense,
     );
-    if let (Some(section), Some(background), Some(row)) =
-        (tag_section, tag_background, galley.rows.first())
-    {
-        let mut tag_glyphs = row
-            .glyphs
-            .iter()
-            .filter(|glyph| glyph.section_index == section);
-        if let Some(first) = tag_glyphs.next() {
-            let last = tag_glyphs.last().unwrap_or(first);
-            let width = (last.max_x() - first.pos.x).max(0.0);
-            let y = response.rect.center().y;
-            let height = (size * 0.91).max(13.0);
-            let start = response.rect.left() + first.pos.x;
-            let tag =
-                Rect::from_center_size(Pos2::new(start + width / 2.0, y), Vec2::new(width, height));
-            ui.painter().set(
-                background,
-                Shape::rect_filled(tag, 4.0, mix(colors.surface, colors.accent, 0.16)),
-            );
-            if has_icon && width >= 12.0 {
-                let size = (height - 2.5).max(10.0);
-                let icon = Rect::from_center_size(
-                    Pos2::new(start + size * 0.5 + 2.2, y),
-                    Vec2::splat(size),
-                );
-                emotes::paint(ui, &profile.tag.emote, icon);
-            }
+    let p = ui
+        .painter()
+        .with_clip_rect(rect.expand2(Vec2::new(0.0, 2.0)));
+    let mid = rect.center().y;
+    let origin = Pos2::new(rect.left(), mid - galley.size().y * 0.5);
+    if effect == NickEffect::Neon {
+        let [r, g, b, _] = base.to_array();
+        let glow = Color32::from_rgba_unmultiplied(r, g, b, (29.0 - dip * 15.0) as u8);
+        for step in 0..8 {
+            p.add(Shape::galley_with_override_text_color(
+                origin + Vec2::angled(TAU * step as f32 / 8.0),
+                galley.clone(),
+                glow,
+            ));
         }
     }
-    if let (Some(glow_galley), Some(glow)) = (glow_galley, glow) {
-        let [r, g, b, _] = base.to_array();
-        let color = Color32::from_rgba_unmultiplied(r, g, b, 29);
-        let outline = (0..8)
-            .map(|i| {
-                let angle = TAU * i as f32 / 8.0;
-                Shape::galley_with_override_text_color(
-                    response.rect.min + Vec2::angled(angle),
-                    glow_galley.clone(),
-                    color,
-                )
-            })
-            .collect();
-        ui.painter().set(glow, Shape::Vec(outline));
+    p.galley(origin, galley, base);
+    if show_tag {
+        let tag = Rect::from_center_size(
+            Pos2::new(rect.left() + reserved + 5.0 + tag_width * 0.5, mid),
+            Vec2::new(tag_width, tag_height),
+        );
+        p.rect_filled(tag, 4.0, mix(colors.surface, colors.accent, 0.16));
+        let mut x = tag.left() + 5.0;
+        if has_icon {
+            let image = Rect::from_center_size(
+                Pos2::new(x + icon_width * 0.5, mid),
+                Vec2::splat(icon_width),
+            );
+            emotes::paint(ui, &profile.tag.emote, image);
+            x += icon_width + 3.0;
+        }
+        p.galley(
+            Pos2::new(x, mid - tag_text.size().y * 0.5),
+            tag_text,
+            colors.text,
+        );
+    }
+    if let Some(text) = suffix {
+        let x = rect.left() + reserved + tag_space + 5.0;
+        p.galley(
+            Pos2::new(x, mid - text.size().y * 0.5),
+            text,
+            colors.subtext,
+        );
     }
     response
 }
 
+fn prism(palette: Option<[[u8; 3]; 3]>, phase: f32) -> Color32 {
+    let Some(colors) = palette else {
+        return rainbow(phase);
+    };
+    let t = phase.rem_euclid(1.0) * 3.0;
+    let sample = |index: usize| {
+        let [r, g, b] = colors[index % 3];
+        Color32::from_rgb(r, g, b)
+    };
+    mix(sample(t as usize), sample(t as usize + 1), t.fract())
+}
+
+fn neon_dip(ui: &egui::Ui, time: f32) -> f32 {
+    let phase = time.rem_euclid(16.0);
+    if phase < 0.38 {
+        ui.ctx().request_repaint_after(Duration::from_millis(45));
+        (1.0 - ((phase % 0.18) - 0.065).abs() / 0.065).clamp(0.0, 1.0)
+    } else {
+        ui.ctx()
+            .request_repaint_after(Duration::from_secs_f32(16.0 - phase));
+        0.0
+    }
+}
+
 fn fit_nick<'a>(ui: &egui::Ui, nick: &'a str, font: &FontId, available: f32) -> Cow<'a, str> {
+    if nick.is_empty() {
+        return Cow::Borrowed("");
+    }
     ui.fonts(|fonts| {
         if fonts
             .layout_no_wrap(nick.to_owned(), font.clone(), Color32::WHITE)
@@ -223,6 +288,9 @@ fn fit_nick<'a>(ui: &egui::Ui, nick: &'a str, font: &FontId, available: f32) -> 
             return Cow::Borrowed(nick);
         }
         let mut width = fonts.glyph_width(font, '…');
+        if width > available {
+            return Cow::Borrowed("");
+        }
         let end = nick
             .grapheme_indices(true)
             .find_map(|(offset, part)| {

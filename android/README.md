@@ -1,6 +1,6 @@
 # Janjinha para Android
 
-O APK da versão inicial roda em Android 10 ou mais recente, em aparelhos ARM64. O aplicativo nativo cria salas, entra por convite, lista as transmissões, reproduz vídeo e áudio e compartilha uma tela com microfone opcional. É possível transmitir e assistir na mesma sala. A interface mostra uma transmissão recebida de cada vez.
+O APK da versão inicial roda em Android 10 ou mais recente, em aparelhos ARM64. O aplicativo nativo cria salas, entra por convite, lista as transmissões, reproduz vídeo e áudio e compartilha uma tela com microfone opcional. É possível transmitir e assistir na mesma sala. A interface mostra uma transmissão recebida de cada vez, com tela cheia e PiP em aparelhos que suportam o recurso.
 
 O código de convites e salas é compartilhado com o desktop por meio de uma biblioteca em Rust. A camada Android usa WebRTC nativo. A mídia usa a conexão direta e STUN. A versão inicial captura a tela e o microfone. A captura do áudio interno, as câmeras e a edição completa do perfil ainda estão disponíveis apenas no desktop.
 

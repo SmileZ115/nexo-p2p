@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::profile::{ASSET_BYTES, AVATAR_BYTES, AvatarFrame};
+use crate::profile::{ASSET_BYTES, AVATAR_BYTES, AvatarFrame, FULL_AVATAR_BYTES};
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use image::{
@@ -32,8 +32,14 @@ impl ImageKind {
 
     fn dimensions(self) -> (u32, u32) {
         match self {
-            Self::Avatar => (96, 96),
-            Self::Banner => (384, 128),
+            Self::Avatar => (384, 384),
+            Self::Banner => (960, 320),
+        }
+    }
+    fn limit(self) -> usize {
+        match self {
+            Self::Avatar => FULL_AVATAR_BYTES,
+            Self::Banner => ASSET_BYTES,
         }
     }
 }
@@ -62,11 +68,14 @@ pub(super) async fn choose(kind: ImageKind) -> Result<Option<Vec<u8>>> {
                 .take(MAX_FRAMES)
                 .map(|frame| {
                     let frame = frame?;
-                    let resized = crop(frame.buffer(), width, height, kind);
+                    let resized = match kind {
+                        ImageKind::Avatar => crop(frame.buffer(), 192, 192),
+                        ImageKind::Banner => crop(frame.buffer(), 768, 256),
+                    };
                     Ok(Frame::from_parts(resized, 0, 0, frame.delay()))
                 })
                 .collect::<image::ImageResult<Vec<_>>>()?;
-            return encode_gif(&frames).map(Some);
+            return encode_gif(&frames, kind.limit()).map(Some);
         }
         let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
         reader.limits(limits);
@@ -74,7 +83,12 @@ pub(super) async fn choose(kind: ImageKind) -> Result<Option<Vec<u8>>> {
             .decode()
             .context("Não foi possível abrir a imagem de perfil.")?
             .into_rgba8();
-        bounded_png(crop(&photo, width, height, kind), ASSET_BYTES).map(Some)
+        let cropped = crop(&photo, width, height);
+        if cropped.pixels().all(|pixel| pixel.0[3] == 255) {
+            bounded_jpeg(cropped, kind.limit()).map(Some)
+        } else {
+            bounded_png(cropped, kind.limit()).map(Some)
+        }
     })
     .await?
 }
@@ -87,18 +101,27 @@ fn limits(side: u32, bytes: u64) -> image::Limits {
     limits
 }
 
-fn crop(image: &RgbaImage, width: u32, height: u32, kind: ImageKind) -> RgbaImage {
-    let mut image = image::DynamicImage::ImageRgba8(image.clone())
-        .resize_to_fill(width, height, FilterType::Triangle)
-        .into_rgba8();
-    if matches!(kind, ImageKind::Avatar) {
-        let radius = width as f32 / 2.0;
-        for (x, y, pixel) in image.enumerate_pixels_mut() {
-            let distance = (x as f32 + 0.5 - radius).hypot(y as f32 + 0.5 - radius);
-            pixel.0[3] = (f32::from(pixel.0[3]) * (radius - distance).clamp(0.0, 1.0)) as u8;
+fn crop(image: &RgbaImage, width: u32, height: u32) -> RgbaImage {
+    image::DynamicImage::ImageRgba8(image.clone())
+        .resize_to_fill(width, height, FilterType::Lanczos3)
+        .into_rgba8()
+}
+
+fn bounded_jpeg(mut image: RgbaImage, limit: usize) -> Result<Vec<u8>> {
+    loop {
+        let rgb = image::DynamicImage::ImageRgba8(image.clone()).into_rgb8();
+        for quality in [91, 81, 69, 57] {
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality)
+                .encode_image(&rgb)?;
+            if bytes.len() <= limit {
+                return Ok(bytes);
+            }
         }
+        let (w, h) = image.dimensions();
+        ensure!(w > 8 && h > 8, "Imagem de perfil grande demais.");
+        image = image::imageops::resize(&image, w * 3 / 4, h * 3 / 4, FilterType::Triangle);
     }
-    image
 }
 
 fn bounded_png(mut image: RgbaImage, limit: usize) -> Result<Vec<u8>> {
@@ -119,7 +142,7 @@ fn bounded_png(mut image: RgbaImage, limit: usize) -> Result<Vec<u8>> {
     }
 }
 
-fn encode_gif(frames: &[Frame]) -> Result<Vec<u8>> {
+fn encode_gif(frames: &[Frame], limit: usize) -> Result<Vec<u8>> {
     let first = frames.first().context("O GIF não contém quadros.")?;
     let (mut width, mut height) = first.buffer().dimensions();
     loop {
@@ -133,7 +156,7 @@ fn encode_gif(frames: &[Frame]) -> Result<Vec<u8>> {
                 encoder.encode_frame(Frame::from_parts(raster, 0, 0, frame.delay()))?;
             }
         }
-        if bytes.len() <= ASSET_BYTES {
+        if bytes.len() <= limit {
             return Ok(bytes);
         }
         ensure!(
@@ -153,10 +176,12 @@ pub(super) fn thumbnail(data: &[u8]) -> Option<Vec<u8>> {
 fn decode(data: &[u8], count: usize) -> Result<Vec<Frame>> {
     ensure!(data.len() <= ASSET_BYTES, "Imagem de perfil grande demais.");
     let format = image::guess_format(data)?;
-    let limits = limits(384, 2 * 1024 * 1024);
+    let limits = limits(1024, 8 * 1024 * 1024);
     if format == ImageFormat::Gif {
         let mut decoder = gif::GifDecoder::new(Cursor::new(data))?;
         decoder.set_limits(limits)?;
+        let (w, h) = decoder.dimensions();
+        let count = count.min((6_000_000_u32 / w.saturating_mul(h).max(1)).max(1) as usize);
         return Ok(decoder
             .into_frames()
             .take(count)
@@ -209,7 +234,16 @@ pub(super) struct ImageCache {
 
 impl ImageCache {
     pub fn texture(&mut self, ui: &egui::Ui, data: Option<&[u8]>) -> Option<egui::TextureId> {
-        let key = data.map(egui::Id::new);
+        self.texture_at(ui, data, false)
+    }
+
+    fn texture_at(
+        &mut self,
+        ui: &egui::Ui,
+        data: Option<&[u8]>,
+        small: bool,
+    ) -> Option<egui::TextureId> {
+        let key = data.map(|bytes| egui::Id::new((bytes, small)));
         if self.key != key {
             *self = Self {
                 key,
@@ -225,6 +259,11 @@ impl ImageCache {
                         (numerator / denominator.max(1)).clamp(25, 10_000),
                     ));
                     let rgba = frame.into_buffer();
+                    let rgba = if small && rgba.width().max(rgba.height()) > 72 {
+                        image::imageops::thumbnail(&rgba, 72, 72)
+                    } else {
+                        rgba
+                    };
                     let image = egui::ColorImage::from_rgba_unmultiplied(
                         [rgba.width() as usize, rgba.height() as usize],
                         rgba.as_raw(),
@@ -285,24 +324,44 @@ pub(super) fn show(
     } else {
         rect.shrink(3.0)
     };
-    if let Some(texture) = cache.texture(ui, photo) {
-        ui.painter().image(
-            texture,
-            image,
-            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-            egui::Color32::WHITE,
-        );
+    let outline = super::profile_decor::face_outline(image, frame);
+    if let Some(texture) = cache.texture_at(ui, photo, size <= 38.0) {
+        let mut mesh = egui::Mesh::with_texture(texture);
+        let mut vertex = |pos: egui::Pos2| {
+            let uv = (pos - image.min) / image.size();
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos,
+                uv: egui::pos2(uv.x, uv.y),
+                color: egui::Color32::WHITE,
+            });
+        };
+        vertex(image.center());
+        for &pos in &outline {
+            vertex(pos);
+        }
+        for i in 1..=outline.len() as u32 {
+            mesh.add_triangle(0, i, if i == outline.len() as u32 { 1 } else { i + 1 });
+        }
+        ui.painter().add(egui::Shape::mesh(mesh));
     } else {
         let center = image.center();
         let radius = image.width() * 0.5;
         let gray = egui::Color32::from_rgb(165, 167, 183);
-        ui.painter()
-            .circle_filled(center, radius, egui::Color32::from_rgb(83, 86, 104));
+        let mut mesh = egui::Mesh::default();
+        let surface = egui::Color32::from_rgb(83, 86, 104);
+        mesh.colored_vertex(center, surface);
+        for &pos in &outline {
+            mesh.colored_vertex(pos, surface);
+        }
+        for i in 1..=outline.len() as u32 {
+            mesh.add_triangle(0, i, if i == outline.len() as u32 { 1 } else { i + 1 });
+        }
+        ui.painter().add(egui::Shape::mesh(mesh));
         ui.painter()
             .circle_filled(center - egui::vec2(0.0, radius * 0.26), radius * 0.27, gray);
         let shoulders = egui::Rect::from_center_size(
-            center + egui::vec2(0.0, radius * 0.40),
-            egui::vec2(radius * 1.21, radius * 0.67),
+            center + egui::vec2(0.0, radius * 0.34),
+            egui::vec2(radius * 1.16, radius * 0.58),
         );
         ui.painter()
             .rect_filled(shoulders, (radius * 0.31).max(1.0), gray);
@@ -381,7 +440,7 @@ fn preserves_animation_and_builds_a_bounded_avatar_thumbnail() -> Result<()> {
             image::Delay::from_numer_denom_ms(120, 1),
         ),
     ];
-    let encoded = encode_gif(&frames)?;
+    let encoded = encode_gif(&frames, FULL_AVATAR_BYTES)?;
     let decoded = decode(&encoded, MAX_FRAMES)?;
     assert_eq!(decoded.len(), 2);
     assert_eq!(decoded[0].delay().numer_denom_ms(), (100, 1));
