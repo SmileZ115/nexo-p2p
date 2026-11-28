@@ -12,7 +12,7 @@ use crate::{
 
 use super::{
     avatar, identity_art, profile_ui,
-    settings_ui::{section, tabs, text},
+    settings_ui::{section, text},
     style::palette,
 };
 
@@ -64,8 +64,8 @@ const QUIZ: [(&str, [&str; 4]); 5] = [
     ),
 ];
 
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Tab {
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(super) enum Tab {
     #[default]
     Identity,
     Nick,
@@ -76,7 +76,6 @@ enum Tab {
 
 #[derive(Default)]
 pub(super) struct Editor {
-    tab: Tab,
     hex: String,
     avatar: avatar::ImageCache,
     banner: avatar::ImageCache,
@@ -104,21 +103,10 @@ impl Editor {
         ui: &mut egui::Ui,
         prefs: &mut Preferences,
         loading: bool,
+        tab: Tab,
     ) -> Option<avatar::ImageKind> {
-        tabs(
-            ui,
-            &mut self.tab,
-            &[
-                (Tab::Identity, "Identidade"),
-                (Tab::Nick, "Nick e cores"),
-                (Tab::Decorations, "Molduras e placas"),
-                (Tab::MiniProfile, "Mini perfil"),
-                (Tab::Badges, "Badges"),
-            ],
-        );
-        ui.add_space(8.0);
         let mut image = None;
-        match self.tab {
+        match tab {
             Tab::Identity => section(ui, "Identidade", |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Nick");
@@ -384,24 +372,40 @@ impl Editor {
                     .stroke(Stroke::new(1.0_f32, colors.border))
                     .show(ui, |ui| {
                         let width = ui.available_width().min(288.0);
-                        let (banner, _) =
-                            ui.allocate_exact_size(Vec2::new(width, 59.0), Sense::hover());
+                        let (header, _) =
+                            ui.allocate_exact_size(Vec2::new(width, 94.0), Sense::hover());
+                        let banner = Rect::from_min_size(header.min, Vec2::new(width, 66.0));
                         ui.painter().rect_filled(banner, 9.0, hero);
                         if let Some(texture) = self.banner.texture(ui, prefs.banner.as_deref())
                             && let Some(size) = self.banner.current_size()
                         {
                             identity_art::cover(ui.painter(), banner, 9.0, texture, size, 0.5);
                         }
-                        let (rect, _) =
-                            ui.allocate_exact_size(Vec2::new(width, 53.0), Sense::hover());
-                        profile_ui::identity(
-                            ui,
-                            rect,
-                            &prefs.profile,
-                            sample_nick(&prefs.nick),
+                        let portrait = Rect::from_min_size(
+                            header.min + egui::vec2(9.0, 48.0),
+                            Vec2::splat(42.0),
+                        );
+                        ui.painter().circle_filled(portrait.center(), 23.0, body);
+                        let mut picture = ui.new_child(
+                            egui::UiBuilder::new()
+                                .id_salt("preview-portrait")
+                                .max_rect(portrait),
+                        );
+                        avatar::show(
+                            &mut picture,
                             prefs.avatar.as_deref(),
                             &mut self.avatar,
                             42.0,
+                            prefs.profile.avatar_frame,
+                            Sense::hover(),
+                        );
+                        profile_ui::nick(
+                            ui,
+                            &prefs.profile,
+                            sample_nick(&prefs.nick),
+                            "",
+                            18.0,
+                            Sense::hover(),
                         );
                         if !prefs.profile.pronouns.is_empty() {
                             ui.weak(&prefs.profile.pronouns);

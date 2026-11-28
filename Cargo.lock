@@ -2534,7 +2534,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "janjinha"
-version = "0.19.2"
+version = "0.19.3"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -2555,6 +2555,7 @@ dependencies = [
  "libpulse-binding",
  "postcard",
  "raw-window-handle",
+ "regex",
  "resvg",
  "serde",
  "serde_json",
@@ -4136,6 +4137,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "580c875845b41ecb1564ad1ae4703044cef774145e3d7a94dc2b3fa7c97868fd"
 dependencies = [
  "bitflags 2.13.2",
+]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
 ]
 
 [[package]]

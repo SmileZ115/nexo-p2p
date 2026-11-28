@@ -172,7 +172,7 @@ impl Diagnostics {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let content = self.export();
+        let content = crate::report::sanitize(&self.export());
         let mut file = options.open(&path)?;
         if let Err(error) = writeln!(
             file,

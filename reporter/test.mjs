@@ -78,3 +78,36 @@ test("blocks a burst from the same address", async () => {
     globalThis.fetch = previous;
   }
 });
+
+test("accepts structured reports without a client token on a public intake", async () => {
+  const env = environment();
+  delete env.CLIENT_TOKEN;
+  const request = new Request("https://report.example/v1/reports", {
+    method: "POST",
+    headers: { "cf-connecting-ip": "203.0.113.5" },
+    body: JSON.stringify({
+      title: "Relatório do Janjinha",
+      description: "A tela ficou preta. @user",
+      version: "0.19.2",
+      system: { os: "linux", architecture: "x86_64", environment: { GPU: ["A | B"] } },
+      log: "WARN [webrtc] estado=failed",
+    }),
+  });
+  const previous = globalThis.fetch;
+  let body;
+  globalThis.fetch = async (_, options) => {
+    body = JSON.parse(options.body).body;
+    return new Response(JSON.stringify({
+      number: 43, html_url: "https://github.com/SmileZ115/nexo-p2p/issues/43",
+    }), { status: 201, headers: { "content-type": "application/json" } });
+  };
+  try {
+    assert.equal((await worker.fetch(request, env)).status, 201);
+    assert.ok(body.includes("&#64;user"));
+    assert.ok(body.includes("| Sistema | linux |"));
+    assert.ok(body.includes("| GPU | A \\| B |"));
+    assert.ok(body.includes("WARN [webrtc] estado=failed"));
+  } finally {
+    globalThis.fetch = previous;
+  }
+});

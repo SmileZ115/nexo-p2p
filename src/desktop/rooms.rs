@@ -1352,18 +1352,27 @@ impl Rooms {
                 {
                     open = false;
                 }
-                let identity = egui::Rect::from_min_size(
-                    header.min + egui::vec2(10.0, 87.0),
-                    egui::vec2(width - 20.0, 67.0),
+                let portrait = egui::Rect::from_min_size(
+                    header.min + egui::vec2(14.0, 86.0),
+                    Vec2::splat(66.0),
                 );
-                let (picture, _) = profile_ui::identity(
-                    ui,
-                    identity,
-                    style,
-                    &member.nick,
+                ui.painter().circle_filled(portrait.center(), 35.0, body);
+                let mut picture_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("portrait")
+                        .max_rect(portrait),
+                );
+                let picture = avatar::show(
+                    &mut picture_ui,
                     photo,
                     &mut card.avatar,
-                    56.0,
+                    66.0,
+                    style.avatar_frame,
+                    if photo.is_some() {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
                 );
                 if photo.is_some() && picture.on_hover_text("Ampliar foto").clicked() {
                     card.enlarged = true;
@@ -1378,6 +1387,7 @@ impl Rooms {
                     .show(ui, |ui| {
                         ui.set_width(width - 28.0);
                         ui.spacing_mut().item_spacing.y = 9.0;
+                        profile_ui::nick(ui, style, &member.nick, "", 20.0, egui::Sense::hover());
                         if !style.pronouns.is_empty() {
                             ui.weak(&style.pronouns);
                         }

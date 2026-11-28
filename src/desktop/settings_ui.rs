@@ -2,13 +2,17 @@ use std::path::PathBuf;
 
 use eframe::egui::{self, RichText, Stroke, Vec2};
 
+use anyhow::{Context, Result, ensure};
+
 use crate::{
+    diagnostics::Diagnostics,
     preferences::{OpusMode, OpusSettings, Preferences, Theme, VideoEncoder},
     signal,
 };
 
 use super::{
-    Desktop, Event, Settings, SettingsTab, open_path, primary_button,
+    Desktop, Settings, SettingsTab, open_path, primary_button,
+    profile_editor::Tab,
     style::{self, Icon, icon, palette},
 };
 
@@ -37,39 +41,61 @@ pub(super) fn section<T>(
         .inner
 }
 
-pub(super) fn tabs<T: PartialEq + Copy>(
-    ui: &mut egui::Ui,
-    selected: &mut T,
-    choices: &[(T, &str)],
-) {
-    let p = palette(ui.ctx());
+const NAV_HEIGHT: f32 = 31.0;
+const NAV_WIDTH: f32 = 158.0;
+
+fn sidebar(ui: &mut egui::Ui, selected: &mut SettingsTab, height: f32) {
+    let colors = palette(ui.ctx());
     egui::Frame::new()
-        .fill(p.crust)
-        .corner_radius(11_u8)
-        .inner_margin(4_i8)
+        .fill(colors.crust)
+        .corner_radius(10_u8)
+        .inner_margin(7_i8)
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for &(tab, label) in choices {
-                    let active = *selected == tab;
-                    let mut button = egui::Button::new(RichText::new(label).color(if active {
-                        p.accent
-                    } else {
-                        p.subtext
-                    }))
-                    .min_size(egui::vec2(0.0, CONTROL_HEIGHT))
-                    .corner_radius(8_u8);
-                    if active {
-                        button = button
-                            .fill(p.surface)
-                            .stroke(Stroke::new(1.0_f32, p.border));
+            ui.set_width(NAV_WIDTH);
+            ui.spacing_mut().item_spacing.y = 1.0;
+            egui::ScrollArea::vertical()
+                .id_salt("settings-sidebar")
+                .max_height(height - 14.0)
+                .min_scrolled_height(height - 14.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    nav_item(ui, selected, SettingsTab::General, "Geral");
+                    nav_item(ui, selected, SettingsTab::Profile(Tab::Identity), "Perfil");
+                    ui.indent("profile-subsections", |ui| {
+                        for (page, label) in [
+                            (Tab::Identity, "Identidade"),
+                            (Tab::Nick, "Nick e cores"),
+                            (Tab::Decorations, "Molduras e placas"),
+                            (Tab::MiniProfile, "Mini perfil"),
+                            (Tab::Badges, "Badges"),
+                        ] {
+                            nav_item(ui, selected, SettingsTab::Profile(page), label);
+                        }
+                    });
+                    for (page, label) in [
+                        (SettingsTab::Audio, "Áudio"),
+                        (SettingsTab::Video, "Vídeo"),
+                        (SettingsTab::Interface, "Interface"),
+                    ] {
+                        nav_item(ui, selected, page, label);
                     }
-                    if ui.add(button).clicked() {
-                        *selected = tab;
-                    }
-                }
-            });
+                });
         });
+}
+
+fn nav_item(ui: &mut egui::Ui, selected: &mut SettingsTab, page: SettingsTab, label: &str) {
+    let active = *selected == page && label != "Perfil";
+    let colors = palette(ui.ctx());
+    let text = RichText::new(label).color(if active { colors.accent } else { colors.text });
+    let button = egui::Button::new(text)
+        .min_size(egui::vec2(ui.available_width(), NAV_HEIGHT))
+        .selected(active)
+        .corner_radius(7_u8);
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        if ui.add(button).clicked() {
+            *selected = page;
+        }
+    });
 }
 
 pub(super) fn text(value: &mut String) -> egui::TextEdit<'_> {
@@ -87,125 +113,135 @@ impl Desktop {
         let Some(settings) = &mut self.settings else {
             return;
         };
-        let mut open = true;
-        let mut saved = false;
+        let mut close = false;
+        let mut save = false;
         let mut prepare_report = false;
         let mut choose_image = None;
+        let screen = ctx.screen_rect();
+        let width = (screen.width() - 42.0).clamp(470.0, 730.0);
+        let height = (screen.height() - 160.0).clamp(290.0, 555.0);
         egui::Window::new("Configurações")
             .title_bar(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
-            .default_width(540.0)
+            .default_width(width)
             .show(ctx, |ui| {
                 ui.spacing_mut().interact_size.y = CONTROL_HEIGHT;
-                ui.set_width(540.0_f32.min((ctx.screen_rect().width() - 36.0).max(250.0)));
+                ui.set_width(width);
                 ui.horizontal(|ui| {
                     ui.heading("Configurações");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon(ui, Icon::Close, "Fechar configurações", false).clicked() {
-                            open = false;
-                        }
+                        close = icon(ui, Icon::Close, "Fechar configurações", false).clicked();
                     });
                 });
-                ui.add_space(4.0);
-                tabs(ui, &mut settings.tab, &[
-                    (SettingsTab::General, "Geral"), (SettingsTab::Profile, "Perfil"),
-                    (SettingsTab::Audio, "Áudio"), (SettingsTab::Video, "Vídeo"),
-                    (SettingsTab::Interface, "Interface"),
-                ]);
                 ui.add_space(8.0);
-                egui::ScrollArea::vertical()
-                    .id_salt(("settings-content", settings.tab as u8))
-                    .max_height((ctx.screen_rect().height() - 190.0).max(175.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        match settings.tab {
-                            SettingsTab::General => {
-                                prepare_report = general(ui, settings, self.host.log.directory(), self.preparing_report);
-                            }
-                            SettingsTab::Profile => {
-                                choose_image = settings.profile_editor.show(ui, &mut settings.preferences, self.avatar_loading);
-                            }
-                            SettingsTab::Audio => audio(ui, &mut settings.preferences.opus),
-                            SettingsTab::Video => video(ui, &mut settings.preferences),
-                            SettingsTab::Interface => interface(ui, &mut settings.preferences.theme),
-                        }
-                    });
-                ui.separator();
-                if ui.add(primary_button(ui, "Salvar")).clicked() {
-                    let Some(nick) = signal::nickname(&settings.preferences.nick) else {
-                        settings.error = Some("Informe um nick para salvar o perfil.".into());
-                        return;
-                    };
-                    settings.preferences.nick = nick;
-                    if !settings.profile_editor.valid_hex() {
-                        settings.error = Some("Informe uma cor HEX no formato #RRGGBB.".into());
-                        return;
-                    }
-                    settings.preferences.profile.normalize();
-                    if let Some(code) = &mut settings.preferences.creator_code {
-                        *code = code.trim().to_owned();
-                        if code.is_empty() {
-                            settings.preferences.creator_code = None;
-                        } else if crate::profile::creator_secret(code).is_none() {
-                            settings.error = Some("Código de ativação do criador inválido.".into());
-                            return;
-                        }
-                    }
-                    if let Some(turn) = &mut settings.preferences.turn {
-                        *turn = turn.trim().to_owned();
-                        if turn.is_empty() {
-                            settings.preferences.turn = None;
-                        } else if !crate::preferences::valid_turn(turn) {
-                            settings.error = Some("Use um endereço TURN válido que comece com turn:// ou turns://.".into());
-                            return;
-                        }
-                    }
-                    settings.preferences.log_directory = (!settings.log_input.trim().is_empty())
-                        .then(|| PathBuf::from(settings.log_input.trim()));
-                    let change = if self.preferences.log_directory != settings.preferences.log_directory
-                        || self.host.log.directory().is_none() {
-                        self.host.log.change_directory(settings.preferences.log_directory.as_deref())
-                    } else { Ok(()) };
-                    match change {
-                        Ok(()) => {
-                            self.preferences = settings.preferences.clone();
-                            match self.preferences.save() {
-                                Ok(()) => saved = true,
-                                Err(error) => {
-                                    let message = format!("Configurações aplicadas à sessão. Falha ao salvar no disco · {error}");
-                                    self.host.log.warn("configurações", &message);
-                                    settings.error = Some(message);
+                ui.horizontal_top(|ui| {
+                    sidebar(ui, &mut settings.tab, height);
+                    ui.vertical(|ui| {
+                        let content_height = height - 53.0;
+                        egui::ScrollArea::vertical()
+                            .id_salt(("settings-content", settings.tab))
+                            .max_height(content_height)
+                            .min_scrolled_height(content_height)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match settings.tab {
+                                SettingsTab::General => {
+                                    prepare_report = general(
+                                        ui,
+                                        settings,
+                                        self.host.log.directory(),
+                                        self.preparing_report,
+                                    );
                                 }
-                            }
-                        }
-                        Err(error) => settings.error = Some(format!("Falha ao abrir a pasta de logs · {error}")),
-                    }
+                                SettingsTab::Profile(tab) => {
+                                    choose_image = settings.profile_editor.show(
+                                        ui,
+                                        &mut settings.preferences,
+                                        self.avatar_loading,
+                                        tab,
+                                    );
+                                }
+                                SettingsTab::Audio => audio(ui, &mut settings.preferences.opus),
+                                SettingsTab::Video => video(ui, &mut settings.preferences),
+                                SettingsTab::Interface => {
+                                    interface(ui, &mut settings.preferences.theme)
+                                }
+                            });
+                        ui.separator();
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            save = ui.add(primary_button(ui, "Salvar")).clicked();
+                        });
+                    });
+                });
+                if let Some(error) = &settings.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
                 }
-                if let Some(error) = &settings.error { ui.colored_label(ui.visuals().error_fg_color, error); }
             });
+        if save {
+            match save_settings(settings, &mut self.preferences, &self.host.log) {
+                Ok(()) => close = true,
+                Err(error) => settings.error = Some(error.to_string()),
+            }
+        }
+        if close {
+            self.close_settings(ctx);
+            return;
+        }
         if let Some(kind) = choose_image {
             let id = settings.id;
             self.choose_profile_image(ctx, Some(id), kind);
-            return;
         }
         if prepare_report {
-            self.preparing_report = true;
-            let log = self.host.log.clone();
-            self.submit(ctx, async move {
-                Event::Report(
-                    tokio::task::spawn_blocking(move || log.prepare_report())
-                        .await
-                        .map_err(Into::into)
-                        .and_then(|result| result.map_err(Into::into)),
-                )
-            });
-        }
-        if saved || !open {
-            self.close_settings(ctx);
+            self.prepare_diagnostic(ctx);
         }
     }
+}
+
+fn save_settings(
+    settings: &mut Settings,
+    active: &mut Preferences,
+    log: &Diagnostics,
+) -> Result<()> {
+    let prefs = &mut settings.preferences;
+    prefs.nick = signal::nickname(&prefs.nick).context("Informe um nick para salvar o perfil.")?;
+    ensure!(
+        settings.profile_editor.valid_hex(),
+        "Informe uma cor HEX no formato #RRGGBB."
+    );
+    prefs.profile.normalize();
+    if let Some(code) = &mut prefs.creator_code {
+        *code = code.trim().to_owned();
+        if code.is_empty() {
+            prefs.creator_code = None;
+        } else {
+            ensure!(
+                crate::profile::creator_secret(code).is_some(),
+                "Código de ativação do criador inválido."
+            );
+        }
+    }
+    if let Some(turn) = &mut prefs.turn {
+        *turn = turn.trim().to_owned();
+        if turn.is_empty() {
+            prefs.turn = None;
+        } else {
+            ensure!(
+                crate::preferences::valid_turn(turn),
+                "Use um endereço TURN válido que comece com turn:// ou turns://."
+            );
+        }
+    }
+    prefs.log_directory =
+        (!settings.log_input.trim().is_empty()).then(|| PathBuf::from(settings.log_input.trim()));
+    if active.log_directory != prefs.log_directory || log.directory().is_none() {
+        log.change_directory(prefs.log_directory.as_deref())
+            .context("Falha ao abrir a pasta de logs")?;
+    }
+    active.clone_from(prefs);
+    active
+        .save()
+        .context("Configurações aplicadas à sessão. Falha ao salvar no disco")
 }
 
 fn general(
@@ -224,15 +260,17 @@ fn general(
             "Sons de entrada e saída",
         );
     });
-    section(ui, "Rede", |ui| {
-        ui.label("Servidor TURN opcional");
-        ui.add(
-            text(settings.preferences.turn.get_or_insert_with(String::new))
-                .password(true)
-                .hint_text("turns://usuario:senha@servidor:5349")
-                .char_limit(2048)
-                .desired_width(f32::INFINITY),
-        );
+    section(ui, "", |ui| {
+        ui.collapsing("Configurações avançadas", |ui| {
+            ui.label("Servidor TURN opcional");
+            ui.add(
+                text(settings.preferences.turn.get_or_insert_with(String::new))
+                    .password(true)
+                    .hint_text("turns://usuario:senha@servidor:5349")
+                    .char_limit(2048)
+                    .desired_width(f32::INFINITY),
+            );
+        });
     });
     section(ui, "Diagnóstico", |ui| {
         if let Some(path) = log {

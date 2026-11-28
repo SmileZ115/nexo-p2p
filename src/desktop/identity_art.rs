@@ -237,7 +237,6 @@ pub(super) fn fire_aperture(rect: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::profile::{AvatarFrame, Profile, ProfileTag};
 
     #[test]
     fn supplied_backgrounds_and_fire_frame_decode() {
@@ -258,51 +257,5 @@ mod tests {
         assert_eq!(frame.get_pixel(0, 0)[3], 0);
         assert_eq!(frame.get_pixel(frame.width() / 2, frame.height() / 2)[3], 0);
         assert!(frame.pixels().any(|pixel| pixel[3] > 248));
-    }
-
-    #[test]
-    fn identity_keeps_long_name_and_tag_outside_the_illustration() {
-        let ctx = egui::Context::default();
-        let profile = Profile {
-            nameplate: Nameplate::Paws,
-            avatar_frame: AvatarFrame::Fire,
-            tag: ProfileTag {
-                text: "TESTE".into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut cache = ImageCache::default();
-        let mut plate_rect = Rect::NOTHING;
-        let mut label_rect = Rect::NOTHING;
-        let output = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(296.0, 52.0), egui::Sense::hover());
-                let (avatar, label) = super::super::profile_ui::identity(
-                    ui,
-                    rect,
-                    &profile,
-                    "Participante com um nome longo",
-                    None,
-                    &mut cache,
-                    43.0,
-                );
-                assert!(avatar.rect.right() < label.rect.left());
-                plate_rect = rect;
-                label_rect = label.rect;
-            });
-        });
-        assert!(nameplate_content(plate_rect, profile.nameplate).contains_rect(label_rect));
-        assert!(output.shapes.iter().any(|shape| {
-            matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "TESTE")
-        }));
-        assert!(
-            output
-                .textures_delta
-                .set
-                .iter()
-                .any(|(_, image)| image.image.size()[0] > 1000)
-        );
     }
 }

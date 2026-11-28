@@ -10,7 +10,6 @@ use eframe::egui::{
 
 use crate::profile::{NickEffect, NickFont, Profile};
 
-use super::avatar::{self, ImageCache};
 pub(super) use super::identity_art::{nameplate, nameplate_content};
 pub(super) use super::profile_decor::{SpecialBadges, avatar_frame, badges};
 use super::{emotes, style::palette};
@@ -401,43 +400,4 @@ pub(super) fn card_tints(profile: &Profile, colors: &super::style::Palette) -> [
                 ),
             ]
         })
-}
-
-pub(super) fn identity(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    profile: &Profile,
-    name: &str,
-    photo: Option<&[u8]>,
-    cache: &mut ImageCache,
-    size: f32,
-) -> (egui::Response, egui::Response) {
-    let panel = ui.interact(rect, ui.id().with("identity"), Sense::hover());
-    nameplate(ui, rect, profile.nameplate, panel.hovered());
-    let content = nameplate_content(rect, profile.nameplate);
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt("identity-content")
-            .max_rect(content)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    child.set_clip_rect(ui.clip_rect().intersect(content));
-    child.spacing_mut().item_spacing.x = 9.0;
-    let picture = avatar::show(
-        &mut child,
-        photo,
-        cache,
-        size,
-        profile.avatar_frame,
-        Sense::click(),
-    );
-    let nick = plate_nick(
-        &mut child,
-        profile,
-        name,
-        "",
-        (size * 0.37).clamp(14.0, 18.0),
-        Sense::click(),
-    );
-    (picture, nick)
 }
