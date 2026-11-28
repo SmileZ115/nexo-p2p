@@ -11,3 +11,5 @@ A interface usa a paleta Catppuccin Mocha. [Catppuccin](https://github.com/catpp
 As opções de nick incluem Press Start 2P, Caveat Brush, Lilita One e Rubik Glitch sob a SIL Open Font License. Os avisos e os termos de cada fonte acompanham os pacotes e estão em `assets/fonts` no código-fonte.
 
 O APK usa [WebRTC Android SDK](https://github.com/webrtc-sdk/android/tree/v144.7559.15) e o código do [projeto WebRTC](https://webrtc.googlesource.com/src/). Os avisos MIT e BSD são distribuídos em [android/licenses](android/licenses) e dentro do APK.
+
+Os emotes de tag usam as ilustrações Twemoji sob CC BY 4.0. Os créditos e os termos acompanham os pacotes. [Twemoji](https://github.com/jdecked/twemoji/tree/v16.0.1)

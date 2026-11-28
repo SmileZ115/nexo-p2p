@@ -99,6 +99,8 @@ def main():
     notices.mkdir()
     for license_file in (PROJECT / "assets/fonts").glob("*-OFL.txt"):
         shutil.copy2(license_file, notices / license_file.name)
+    for license_file in (PROJECT / "assets/emotes").glob("*.txt"):
+        shutil.copy2(license_file, notices / license_file.name)
     for copyright_file in (root / "usr/share/doc").glob("*/copyright"):
         shutil.copy2(copyright_file, notices / f"{copyright_file.parent.name}.txt")
     if pipewire:

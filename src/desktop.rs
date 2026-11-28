@@ -1,6 +1,8 @@
 mod activity;
 mod avatar;
 mod cues;
+mod emotes;
+mod profile_decor;
 mod profile_editor;
 mod profile_ui;
 mod rooms;

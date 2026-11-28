@@ -14,7 +14,9 @@ use uuid::Uuid;
 use crate::{
     Answer, Host, Invitation, Remove, Status, answer, invite_stream,
     preferences::{Preferences, read_config, write_config},
-    profile::{ASSET_BYTES, BadgeLevels, Profile, ProfileImages, RoomProfile, decode_image},
+    profile::{
+        ASSET_BYTES, BadgeLevels, Nameplate, Profile, ProfileImages, RoomProfile, decode_image,
+    },
     remove,
     room::{LiveStream, PeerMessage, RecentRoom, Room, RoomEvent, StreamKey},
     stop,
@@ -1025,7 +1027,7 @@ impl Rooms {
                         .fixed_pos(trigger.rect.right_bottom() + Vec2::new(0.0, 4.0))
                         .show(ui.ctx(), |ui| {
                             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                ui.set_width(248.0);
+                                ui.set_width(262.0);
                                 ui.style_mut().interaction.selectable_labels = false;
                                 ui.add(
                                     egui::Label::new(
@@ -1051,7 +1053,7 @@ impl Rooms {
                                         for member in members {
                                             let photo = member.profile.avatar_bytes();
                                             let (rect, row) = ui.allocate_exact_size(
-                                                Vec2::new(ui.available_width(), 39.0),
+                                                Vec2::new(ui.available_width(), 46.0),
                                                 egui::Sense::click(),
                                             );
                                             let style = &member.profile.style;
@@ -1061,34 +1063,42 @@ impl Rooms {
                                                 style.nameplate,
                                                 row.hovered(),
                                             );
-                                            ui.scope_builder(
-                                                egui::UiBuilder::new()
-                                                    .max_rect(rect.shrink2(Vec2::new(7.0, 2.0)))
-                                                    .layout(egui::Layout::left_to_right(
+                                            let content = rect.shrink2(Vec2::new(7.0, 2.0));
+                                            let content = if style.nameplate == Nameplate::Default {
+                                                content
+                                            } else {
+                                                egui::Rect::from_min_max(
+                                                    content.min,
+                                                    content.max - Vec2::new(40.0, 0.0),
+                                                )
+                                            };
+                                            let mut child = ui.new_child(
+                                                egui::UiBuilder::new().max_rect(content).layout(
+                                                    egui::Layout::left_to_right(
                                                         egui::Align::Center,
-                                                    )),
-                                                |ui| {
-                                                    avatar::show(
-                                                        ui,
-                                                        photo.as_deref(),
-                                                        self.avatars.entry(member.id).or_default(),
-                                                        31.0,
-                                                        style.avatar_frame,
-                                                        egui::Sense::hover(),
-                                                    );
-                                                    profile_ui::nick(
-                                                        ui,
-                                                        style,
-                                                        &member.nick,
-                                                        if member.id == room.id {
-                                                            "  · Você"
-                                                        } else {
-                                                            ""
-                                                        },
-                                                        14.0,
-                                                        egui::Sense::hover(),
-                                                    );
+                                                    ),
+                                                ),
+                                            );
+                                            child.set_clip_rect(ui.clip_rect().intersect(content));
+                                            avatar::show(
+                                                &mut child,
+                                                photo.as_deref(),
+                                                self.avatars.entry(member.id).or_default(),
+                                                34.0,
+                                                style.avatar_frame,
+                                                egui::Sense::hover(),
+                                            );
+                                            profile_ui::nick(
+                                                &mut child,
+                                                style,
+                                                &member.nick,
+                                                if member.id == room.id {
+                                                    "  · Você"
+                                                } else {
+                                                    ""
                                                 },
+                                                14.0,
+                                                egui::Sense::hover(),
                                             );
                                             if row.clicked() {
                                                 self.profile_card = ProfileCard {
@@ -1157,7 +1167,7 @@ impl Rooms {
         let mut open = true;
         egui::Window::new("Perfil")
             .id(egui::Id::new("room-member-profile"))
-            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-276.0, 78.0))
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-290.0, 78.0))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
@@ -1177,20 +1187,18 @@ impl Rooms {
                         style.avatar_frame,
                         egui::Sense::hover(),
                     );
-                    ui.vertical(|ui| {
-                        profile_ui::nick(ui, style, &member.nick, "", 20.0, egui::Sense::hover());
-                        let creator = room.is_project_creator(member);
-                        if !style.hide_badges
-                            && (creator
-                                || member.owner
-                                || member.profile.badges != BadgeLevels::default())
-                        {
-                            ui.horizontal(|ui| {
-                                profile_ui::badges(ui, member.profile.badges, member.owner, creator)
-                            });
-                        }
-                    });
+                    profile_ui::nick(ui, style, &member.nick, "", 20.0, egui::Sense::hover());
                 });
+                let style = &member.profile.style;
+                let creator = room.is_project_creator(member);
+                if !style.hide_badges
+                    && (creator || member.owner || member.profile.badges != BadgeLevels::default())
+                {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        profile_ui::badges(ui, member.profile.badges, member.owner, creator);
+                    });
+                }
                 if !member.profile.style.bio.is_empty() {
                     ui.separator();
                     ui.add(

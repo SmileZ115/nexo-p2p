@@ -132,10 +132,6 @@ impl ProfileTag {
             self.emote.clear();
         }
     }
-
-    pub fn label(&self) -> String {
-        format!("{} {}", self.emote, self.text).trim().to_owned()
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -245,7 +241,7 @@ mod tests {
         };
         profile.normalize();
         assert_eq!(profile.tag.text, "a\u{0301}👩‍💻B12");
-        assert_eq!(profile.tag.label(), "★ a\u{0301}👩‍💻B12");
+        assert_eq!(profile.tag.emote, "★");
         profile.tag.emote = "unknown".into();
         profile.normalize();
         assert!(profile.tag.emote.is_empty());

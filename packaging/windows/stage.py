@@ -43,6 +43,8 @@ def main():
     notices.mkdir()
     for license_file in (PROJECT / "assets/fonts").glob("*-OFL.txt"):
         shutil.copy2(license_file, notices / license_file.name)
+    for license_file in (PROJECT / "assets/emotes").glob("*.txt"):
+        shutil.copy2(license_file, notices / license_file.name)
 
     available = {path.name.lower(): path for path in (args.gstreamer / "bin").glob("*.dll")}
     pending = [executable, scanner, *plugins.glob("*.dll")]

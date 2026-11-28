@@ -1,15 +1,17 @@
-use std::{f32::consts::TAU, sync::Arc, time::Duration};
+use std::{borrow::Cow, f32::consts::TAU, sync::Arc, time::Duration};
+
+use unicode_segmentation::UnicodeSegmentation;
 
 use eframe::egui::{
-    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Sense, Shape, Stroke,
-    Vec2,
+    self, Color32, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Sense, Shape, Vec2,
     ecolor::Hsva,
     text::{LayoutJob, TextFormat},
 };
 
-use crate::profile::{AvatarFrame, BadgeLevels, Nameplate, NickEffect, NickFont, Profile};
+use crate::profile::{NickEffect, NickFont, Profile};
 
-use super::style::palette;
+pub(super) use super::profile_decor::{avatar_frame, badges, nameplate};
+use super::{emotes, style::palette};
 
 pub(super) fn install_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -77,6 +79,25 @@ pub(super) fn nick(
         _ => size,
     };
     let font_id = FontId::new(font_size, family(profile.font));
+    let has_icon = !profile.tag.emote.is_empty();
+    let tag_font = FontId::proportional(size * 0.75);
+    let tag_text = (has_icon || !profile.tag.text.is_empty()).then(|| {
+        // Two en spaces reserve the image's width without requiring an emoji glyph.
+        let icon = if has_icon { "\u{2002}\u{2002}" } else { "" };
+        format!("\u{2002}{icon}{}\u{2002}", profile.tag.text)
+    });
+    let visible_nick = tag_text.as_ref().map_or(Cow::Borrowed(nick), |tag| {
+        let width = ui.fonts(|fonts| {
+            fonts
+                .layout_no_wrap(tag.clone(), tag_font.clone(), base)
+                .size()
+                .x
+        });
+        let available =
+            (ui.available_width() - width - tag.chars().count() as f32 * 0.4 - 7.0).max(0.0);
+        fit_nick(ui, nick, &font_id, available)
+    });
+    let nick = visible_nick.as_ref();
     let mut job = LayoutJob::default();
     let span = nick.chars().count().saturating_sub(1).max(1) as f32;
     if matches!(profile.effect, NickEffect::Default | NickEffect::Neon) {
@@ -110,252 +131,110 @@ pub(super) fn nick(
         }
     }
     let glow_job = (profile.effect == NickEffect::Neon).then(|| job.clone());
-    let tag = profile.tag.label();
-    if !tag.is_empty() {
+    let tag_section = tag_text.map(|tag| {
+        let section = job.sections.len() as u32;
         job.append(
-            &format!(" {tag} "),
-            5.0,
+            &tag,
+            4.0,
             TextFormat {
-                font_id: FontId::proportional(size * 0.78),
-                color: colors.accent,
-                background: colors.surface,
+                font_id: tag_font,
+                color: colors.text,
                 extra_letter_spacing: 0.4,
                 ..Default::default()
             },
         );
-    }
+        section
+    });
     job.append(
         suffix,
         0.0,
         TextFormat::simple(FontId::proportional(size), colors.text),
     );
-    if let Some(mut glow_job) = glow_job {
-        job.wrap.max_width = ui.available_width().max(0.0);
-        job.wrap.max_rows = 1;
-        glow_job.wrap = job.wrap.clone();
-        let glow_galley = ui.fonts(|fonts| fonts.layout_job(glow_job));
-        let galley = ui.fonts(|fonts| fonts.layout_job(job));
-        let glow = ui.painter().add(Shape::Noop);
-        let response = ui.add(
-            egui::Label::new(galley.clone())
-                .selectable(false)
-                .sense(sense),
-        );
+    job.wrap.max_width = ui.available_width().max(0.0);
+    job.wrap.max_rows = 1;
+    let glow_galley = glow_job.map(|mut glow| {
+        glow.wrap = job.wrap.clone();
+        ui.fonts(|fonts| fonts.layout_job(glow))
+    });
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+
+    let tag_background = tag_section.map(|_| ui.painter().add(Shape::Noop));
+    let glow = glow_galley.as_ref().map(|_| ui.painter().add(Shape::Noop));
+    let response = ui.add(
+        egui::Label::new(galley.clone())
+            .selectable(false)
+            .sense(sense),
+    );
+    if let (Some(section), Some(background), Some(row)) =
+        (tag_section, tag_background, galley.rows.first())
+    {
+        let mut tag_glyphs = row
+            .glyphs
+            .iter()
+            .filter(|glyph| glyph.section_index == section);
+        if let Some(first) = tag_glyphs.next() {
+            let last = tag_glyphs.last().unwrap_or(first);
+            let width = (last.max_x() - first.pos.x).max(0.0);
+            let y = response.rect.center().y;
+            let height = (size * 0.91).max(13.0);
+            let start = response.rect.left() + first.pos.x;
+            let tag =
+                Rect::from_center_size(Pos2::new(start + width / 2.0, y), Vec2::new(width, height));
+            ui.painter().set(
+                background,
+                Shape::rect_filled(tag, 4.0, mix(colors.surface, colors.accent, 0.16)),
+            );
+            if has_icon && width >= 12.0 {
+                let size = (height - 2.5).max(10.0);
+                let icon = Rect::from_center_size(
+                    Pos2::new(start + size * 0.5 + 2.2, y),
+                    Vec2::splat(size),
+                );
+                emotes::paint(ui, &profile.tag.emote, icon);
+            }
+        }
+    }
+    if let (Some(glow_galley), Some(glow)) = (glow_galley, glow) {
         let [r, g, b, _] = base.to_array();
         let color = Color32::from_rgba_unmultiplied(r, g, b, 29);
         let outline = (0..8)
             .map(|i| {
                 let angle = TAU * i as f32 / 8.0;
                 Shape::galley_with_override_text_color(
-                    response.rect.min + Vec2::angled(angle) * 1.0,
+                    response.rect.min + Vec2::angled(angle),
                     glow_galley.clone(),
                     color,
                 )
             })
             .collect();
         ui.painter().set(glow, Shape::Vec(outline));
-        response
-    } else {
-        ui.add(
-            egui::Label::new(job)
-                .truncate()
-                .selectable(false)
-                .sense(sense),
-        )
     }
+    response
 }
 
-pub(super) fn avatar_frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
-    let (first, last) = match frame {
-        AvatarFrame::Default => {
-            ui.painter().circle_stroke(
-                rect.center(),
-                rect.width() * 0.5 - 0.8,
-                Stroke::new(1.4_f32, palette(ui.ctx()).border),
-            );
-            return;
-        }
-        AvatarFrame::Copper => (
-            Color32::from_rgb(255, 164, 115),
-            Color32::from_rgb(255, 221, 141),
-        ),
-        AvatarFrame::Crystal => (
-            Color32::from_rgb(148, 244, 255),
-            Color32::from_rgb(182, 150, 253),
-        ),
-        AvatarFrame::Prism => (Color32::WHITE, Color32::WHITE),
-    };
-    let time = if frame == AvatarFrame::Prism {
-        animated_time(ui) * 0.15
-    } else {
-        0.0
-    };
-    let radius = rect.width() / 2.0 - 1.0;
-    let center = rect.center();
-    ui.painter().circle_stroke(
-        center,
-        radius - 1.0,
-        Stroke::new(3.0_f32, palette(ui.ctx()).mantle),
-    );
-    let point = |fraction: f32| center + Vec2::angled(fraction * TAU) * radius;
-    for i in 0..48 {
-        let step = i as f32 / 48.0;
-        let color = if frame == AvatarFrame::Prism {
-            rainbow(step + time)
-        } else {
-            mix(first, last, (1.0 + (step * TAU).sin()) * 0.5)
-        };
-        ui.painter().line_segment(
-            [point(step), point(step + 1.0 / 48.0)],
-            Stroke::new(2.0_f32, color),
-        );
-    }
-    for fraction in [0.125, 0.625] {
-        let center = point(fraction);
-        let r = (radius * 0.15).clamp(2.0, 4.5);
-        let points = [
-            Vec2::new(0.0, -r),
-            Vec2::new(r, 0.0),
-            Vec2::new(0.0, r),
-            Vec2::new(-r, 0.0),
-        ];
-        ui.painter().add(Shape::convex_polygon(
-            points.into_iter().map(|offset| center + offset).collect(),
-            if frame == AvatarFrame::Prism {
-                rainbow(fraction + time)
-            } else {
-                last
-            },
-            Stroke::new(0.8_f32, palette(ui.ctx()).mantle),
-        ));
-    }
-}
-
-pub(super) fn nameplate(ui: &egui::Ui, rect: Rect, plate: Nameplate, hovered: bool) {
-    let colors = palette(ui.ctx());
-    let (background, accent) = match plate {
-        Nameplate::Default => {
-            if hovered {
-                ui.painter().rect_filled(rect, 7.0, colors.surface);
-            }
-            return;
-        }
-        Nameplate::Aurora => (
-            Color32::from_rgb(32, 74, 83),
-            Color32::from_rgb(110, 249, 218),
-        ),
-        Nameplate::Ember => (
-            Color32::from_rgb(99, 48, 44),
-            Color32::from_rgb(255, 183, 112),
-        ),
-        Nameplate::Orbit => (
-            Color32::from_rgb(66, 51, 108),
-            Color32::from_rgb(195, 156, 255),
-        ),
-    };
-    let surface = mix(colors.mantle, background, if hovered { 0.78 } else { 0.54 });
-    let tint = mix(surface, accent, 0.44);
-    ui.painter().rect_filled(rect, 7.0, surface);
-    ui.painter().rect_stroke(
-        rect,
-        7.0,
-        Stroke::new(1.0_f32, tint),
-        egui::StrokeKind::Inside,
-    );
-    let center = rect.center();
-    let right = rect.right() - 14.0;
-    let y = 3.0 * (animated_time(ui) * 2.0).sin();
-    let detail = ui.painter().with_clip_rect(rect.shrink(5.0));
-    match plate {
-        Nameplate::Aurora => {
-            for i in 0..3 {
-                let line = i as f32 * 4.5 + y;
-                detail.add(egui::epaint::CubicBezierShape::from_points_stroke(
-                    [
-                        Pos2::new(right - 56.0, center.y + line),
-                        Pos2::new(right - 36.0, center.y - 24.0 + line),
-                        Pos2::new(right - 12.0, center.y + 14.0 + line),
-                        Pos2::new(right + 12.0, center.y - 7.0 + line),
-                    ],
-                    false,
-                    Color32::TRANSPARENT,
-                    Stroke::new(1.3_f32, tint),
-                ));
-            }
-        }
-        Nameplate::Ember => {
-            for i in 0..6 {
-                let x = right - i as f32 * 6.0;
-                let y = center.y + y * (i as f32 - 1.0) * 0.55;
-                detail.circle_filled(egui::pos2(x, y), 1.0 + i as f32 * 0.25, tint);
-            }
-        }
-        Nameplate::Orbit => {
-            let center = egui::pos2(right - 11.0, center.y);
-            for radius in [8.0, 13.0] {
-                detail.circle_stroke(center, radius, Stroke::new(1.0_f32, tint));
-            }
-            detail.circle_filled(center + Vec2::angled(y) * 13.0, 2.6, accent);
-        }
-        Nameplate::Default => {}
-    }
-}
-
-pub(super) fn badges(ui: &mut egui::Ui, badges: BadgeLevels, owner: bool, creator: bool) {
-    if creator {
-        badge(
-            ui,
-            "✦",
-            Color32::from_rgb(255, 219, 134),
-            "Criador do Janjinha",
-        );
-    }
-    if owner {
-        badge(ui, "◆", Color32::from_rgb(210, 172, 254), "Dono da sala");
-    }
-    for (level, icon, label) in [
-        (badges.broadcast, "▶", "Transmissão"),
-        (badges.watch, "◉", "Audiência"),
-    ] {
-        if let Some(hours) = level
-            .checked_sub(1)
-            .and_then(|index| BadgeLevels::HOURS.get(index as usize))
+fn fit_nick<'a>(ui: &egui::Ui, nick: &'a str, font: &FontId, available: f32) -> Cow<'a, str> {
+    ui.fonts(|fonts| {
+        if fonts
+            .layout_no_wrap(nick.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= available
         {
-            let colors = [
-                Color32::from_rgb(222, 163, 123),
-                Color32::from_rgb(195, 220, 233),
-                Color32::from_rgb(249, 216, 114),
-                Color32::from_rgb(161, 233, 245),
-            ];
-            badge(
-                ui,
-                icon,
-                colors[usize::from(level - 1)],
-                &format!("{label} · nível {level} · {hours} h"),
-            );
+            return Cow::Borrowed(nick);
         }
-    }
-}
-
-fn badge(ui: &mut egui::Ui, mark: &str, color: Color32, label: &str) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(23.0), Sense::hover());
-    let surface = palette(ui.ctx()).mantle;
-    ui.painter()
-        .rect_filled(rect, 6.0, mix(surface, color, 0.21));
-    ui.painter().rect_stroke(
-        rect,
-        6.0,
-        Stroke::new(1.0_f32, mix(surface, color, 0.62)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        mark,
-        FontId::proportional(12.0),
-        color,
-    );
-    response.on_hover_text(label);
+        let mut width = fonts.glyph_width(font, '…');
+        let end = nick
+            .grapheme_indices(true)
+            .find_map(|(offset, part)| {
+                width += part
+                    .chars()
+                    .map(|ch| fonts.glyph_width(font, ch))
+                    .sum::<f32>();
+                (width > available).then_some(offset)
+            })
+            .unwrap_or(nick.len());
+        Cow::Owned(format!("{}…", &nick[..end]))
+    })
 }
 
 fn animated_time(ui: &egui::Ui) -> f32 {
@@ -367,7 +246,7 @@ fn rainbow(hue: f32) -> Color32 {
     Hsva::new(hue.rem_euclid(1.0), 0.65, 1.0, 1.0).into()
 }
 
-fn mix(first: Color32, last: Color32, t: f32) -> Color32 {
+pub(super) fn mix(first: Color32, last: Color32, t: f32) -> Color32 {
     let blend = |a, b| (f32::from(a) * (1.0 - t) + f32::from(b) * t).round() as u8;
     Color32::from_rgb(
         blend(first.r(), last.r()),

@@ -3,7 +3,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     preferences::Preferences,
-    profile::{AvatarFrame, BIO_LIMIT, Nameplate, NickEffect, NickFont, Profile, ProfileTag},
+    profile::{AvatarFrame, BIO_LIMIT, Nameplate, NickEffect, NickFont, Profile},
 };
 
 use super::{avatar, profile_ui, style::palette};
@@ -60,26 +60,7 @@ impl Editor {
                 ui.add(egui::TextEdit::singleline(&mut prefs.nick).char_limit(24));
                 ui.label("Tag");
                 ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("profile-tag-emote")
-                        .selected_text(if prefs.profile.tag.emote.is_empty() {
-                            "Emote"
-                        } else {
-                            &prefs.profile.tag.emote
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut prefs.profile.tag.emote,
-                                String::new(),
-                                "Sem emote",
-                            );
-                            for &emote in ProfileTag::EMOTES {
-                                ui.selectable_value(
-                                    &mut prefs.profile.tag.emote,
-                                    emote.to_owned(),
-                                    emote,
-                                );
-                            }
-                        });
+                    super::emotes::picker(ui, &mut prefs.profile.tag.emote);
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut prefs.profile.tag.text)
@@ -137,7 +118,6 @@ impl Editor {
                 ui.horizontal_wrapped(|ui| {
                     for &effect in NickEffect::ALL {
                         let preview = Profile {
-                            font: prefs.profile.font,
                             color: prefs.profile.color,
                             effect,
                             ..Default::default()
@@ -198,45 +178,68 @@ impl Editor {
                 });
                 ui.add_space(8.0);
                 ui.label(RichText::new("Placa de identificação").strong());
-                for &plate in Nameplate::ALL {
-                    let size = Vec2::new(ui.available_width(), 43.0);
-                    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-                    profile_ui::nameplate(ui, rect, plate, response.hovered());
-                    if prefs.profile.nameplate == plate {
-                        ui.painter().rect_stroke(
-                            rect,
-                            7.0,
-                            Stroke::new(1.0_f32, palette(ui.ctx()).accent),
-                            egui::StrokeKind::Inside,
+                let width = (ui.available_width() - 8.0) / 2.0;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
+                    for &plate in Nameplate::ALL {
+                        let (rect, response) =
+                            ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
+                        let colors = palette(ui.ctx());
+                        if plate == Nameplate::Default {
+                            ui.painter().rect_filled(rect, 10.0, colors.mantle);
+                            ui.painter().rect_stroke(
+                                rect,
+                                10.0,
+                                Stroke::new(1.0_f32, colors.border),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        profile_ui::nameplate(ui, rect, plate, response.hovered());
+                        if prefs.profile.nameplate == plate {
+                            ui.painter().rect_stroke(
+                                rect,
+                                10.0,
+                                Stroke::new(1.4_f32, colors.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        let mut content = rect.shrink2(Vec2::new(9.0, 5.0));
+                        if plate != Nameplate::Default {
+                            content.max.x -= 38.0;
+                        }
+                        let mut child = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(content)
+                                .layout(egui::Layout::left_to_right(egui::Align::Center)),
                         );
-                    }
-                    ui.scope_builder(
-                        egui::UiBuilder::new()
-                            .max_rect(rect.shrink2(Vec2::new(10.0, 3.0)))
-                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                        |ui| {
-                            avatar::show(
-                                ui,
-                                prefs.avatar.as_deref(),
-                                &mut self.avatar,
-                                29.0,
-                                prefs.profile.avatar_frame,
-                                Sense::hover(),
+                        child.set_clip_rect(ui.clip_rect().intersect(content));
+                        avatar::show(
+                            &mut child,
+                            prefs.avatar.as_deref(),
+                            &mut self.avatar,
+                            30.0,
+                            prefs.profile.avatar_frame,
+                            Sense::hover(),
+                        );
+                        child.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(plate.label()).size(11.0).weak())
+                                    .selectable(false),
                             );
                             profile_ui::nick(
                                 ui,
                                 &prefs.profile,
                                 sample_nick(&prefs.nick),
                                 "",
-                                15.0,
+                                14.0,
                                 Sense::hover(),
                             );
-                        },
-                    );
-                    if response.on_hover_text(plate.label()).clicked() {
-                        prefs.profile.nameplate = plate;
+                        });
+                        if response.on_hover_text(plate.label()).clicked() {
+                            prefs.profile.nameplate = plate;
+                        }
                     }
-                }
+                });
             }
             Tab::Visibility => {
                 let mut show_badges = !prefs.profile.hide_badges;
