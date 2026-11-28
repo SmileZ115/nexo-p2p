@@ -360,15 +360,16 @@ fn tile(
         Stroke::new(1.0_f32, if selected { p.accent } else { p.border }),
         egui::StrokeKind::Inside,
     );
-    ui.scope_builder(
+    let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(
                 rect.min + Vec2::new(4.0, 6.0),
                 rect.max - Vec2::new(4.0, 2.0),
             ))
             .layout(egui::Layout::top_down(egui::Align::Center)),
-        contents,
     );
+    child.set_clip_rect(ui.clip_rect().intersect(rect));
+    contents(&mut child);
     response.clicked()
 }
 
