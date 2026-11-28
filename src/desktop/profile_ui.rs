@@ -82,9 +82,9 @@ pub(super) fn nick(
     let has_icon = !profile.tag.emote.is_empty();
     let tag_font = FontId::proportional(size * 0.75);
     let tag_text = (has_icon || !profile.tag.text.is_empty()).then(|| {
-        // Two en spaces reserve the image's width without requiring an emoji glyph.
-        let icon = if has_icon { "\u{2002}\u{2002}" } else { "" };
-        format!("\u{2002}{icon}{}\u{2002}", profile.tag.text)
+        // Reserve room using ordinary spaces supported by every bundled font.
+        let icon = if has_icon { "     " } else { "" };
+        format!(" {icon}{} ", profile.tag.text)
     });
     let visible_nick = tag_text.as_ref().map_or(Cow::Borrowed(nick), |tag| {
         let width = ui.fonts(|fonts| {

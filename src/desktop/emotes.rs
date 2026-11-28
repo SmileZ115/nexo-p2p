@@ -85,6 +85,7 @@ pub(super) fn picker(ui: &mut egui::Ui, selected: &mut String) {
                 ui.close_menu();
             }
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
                 let colors = palette(ui.ctx());
                 for emote in EMOTES {
                     let (rect, response) =

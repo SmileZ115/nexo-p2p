@@ -532,27 +532,39 @@ fn badge(
 ) {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
     crest(ui.painter(), rect, mark, color, level);
-    response.on_hover_ui(|ui| {
-        ui.set_min_width(172.0);
-        ui.with_layout(egui::Layout::top_down(Align::Center), |ui| {
-            ui.add_space(6.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::splat(68.0), Sense::hover());
-            crest(ui.painter(), rect, mark, color, level);
-            ui.add(egui::Label::new(RichText::new(name).size(16.0).strong()).selectable(false));
-            if let Some(level) = level {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Nível {level}"))
-                            .color(color)
-                            .size(11.5),
-                    )
-                    .selectable(false),
-                );
-            }
-            ui.add(egui::Label::new(RichText::new(detail).weak()).selectable(false));
-            ui.add_space(6.0);
-        });
-    });
+    if response.contains_pointer() {
+        egui::Area::new(response.id.with("badge-preview"))
+            .order(egui::Order::Tooltip)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(rect.center_top() - Vec2::new(0.0, 6.0))
+            .interactable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(172.0);
+                    ui.with_layout(egui::Layout::top_down(Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(68.0), Sense::hover());
+                        crest(ui.painter(), rect, mark, color, level);
+                        ui.add(
+                            egui::Label::new(RichText::new(name).size(16.0).strong())
+                                .selectable(false),
+                        );
+                        if let Some(level) = level {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Nível {level}"))
+                                        .color(color)
+                                        .size(11.5),
+                                )
+                                .selectable(false),
+                            );
+                        }
+                        ui.add(egui::Label::new(RichText::new(detail).weak()).selectable(false));
+                        ui.add_space(6.0);
+                    });
+                });
+            });
+    }
 }
 
 fn crest(p: &Painter, rect: Rect, mark: Crest, color: Color32, level: Option<u8>) {
