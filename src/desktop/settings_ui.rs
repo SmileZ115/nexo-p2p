@@ -46,41 +46,43 @@ const NAV_WIDTH: f32 = 158.0;
 
 fn sidebar(ui: &mut egui::Ui, selected: &mut SettingsTab, height: f32) {
     let colors = palette(ui.ctx());
-    egui::Frame::new()
-        .fill(colors.crust)
-        .corner_radius(10_u8)
-        .inner_margin(7_i8)
-        .show(ui, |ui| {
-            ui.set_width(NAV_WIDTH);
-            ui.spacing_mut().item_spacing.y = 1.0;
-            egui::ScrollArea::vertical()
-                .id_salt("settings-sidebar")
-                .max_height(height - 14.0)
-                .min_scrolled_height(height - 14.0)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    nav_item(ui, selected, SettingsTab::General, "Geral");
-                    nav_item(ui, selected, SettingsTab::Profile(Tab::Identity), "Perfil");
-                    ui.indent("profile-subsections", |ui| {
+    ui.vertical(|ui| {
+        egui::Frame::new()
+            .fill(colors.crust)
+            .corner_radius(10_u8)
+            .inner_margin(7_i8)
+            .show(ui, |ui| {
+                ui.set_width(NAV_WIDTH);
+                ui.spacing_mut().item_spacing.y = 1.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("settings-sidebar")
+                    .max_height(height - 14.0)
+                    .min_scrolled_height(height - 14.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        nav_item(ui, selected, SettingsTab::General, "Geral");
+                        nav_item(ui, selected, SettingsTab::Profile(Tab::Identity), "Perfil");
+                        ui.indent("profile-subsections", |ui| {
+                            for (page, label) in [
+                                (Tab::Identity, "Identidade"),
+                                (Tab::Nick, "Nick e cores"),
+                                (Tab::Decorations, "Molduras e placas"),
+                                (Tab::MiniProfile, "Mini perfil"),
+                                (Tab::Badges, "Badges"),
+                            ] {
+                                nav_item(ui, selected, SettingsTab::Profile(page), label);
+                            }
+                        });
                         for (page, label) in [
-                            (Tab::Identity, "Identidade"),
-                            (Tab::Nick, "Nick e cores"),
-                            (Tab::Decorations, "Molduras e placas"),
-                            (Tab::MiniProfile, "Mini perfil"),
-                            (Tab::Badges, "Badges"),
+                            (SettingsTab::Audio, "Áudio"),
+                            (SettingsTab::Video, "Vídeo"),
+                            (SettingsTab::Interface, "Interface"),
                         ] {
-                            nav_item(ui, selected, SettingsTab::Profile(page), label);
+                            nav_item(ui, selected, page, label);
                         }
                     });
-                    for (page, label) in [
-                        (SettingsTab::Audio, "Áudio"),
-                        (SettingsTab::Video, "Vídeo"),
-                        (SettingsTab::Interface, "Interface"),
-                    ] {
-                        nav_item(ui, selected, page, label);
-                    }
-                });
-        });
+            });
+    });
 }
 
 fn nav_item(ui: &mut egui::Ui, selected: &mut SettingsTab, page: SettingsTab, label: &str) {
@@ -91,11 +93,9 @@ fn nav_item(ui: &mut egui::Ui, selected: &mut SettingsTab, page: SettingsTab, la
         .min_size(egui::vec2(ui.available_width(), NAV_HEIGHT))
         .selected(active)
         .corner_radius(7_u8);
-    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-        if ui.add(button).clicked() {
-            *selected = page;
-        }
-    });
+    if ui.add(button).clicked() {
+        *selected = page;
+    }
 }
 
 pub(super) fn text(value: &mut String) -> egui::TextEdit<'_> {
@@ -366,4 +366,40 @@ fn interface(ui: &mut egui::Ui, theme: &mut Theme) {
             style::install(ui.ctx(), *theme);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_settings_entry_points_draw_the_sidebar_in_a_horizontal_modal() {
+        for page in [SettingsTab::General, SettingsTab::Profile(Tab::Identity)] {
+            let ctx = egui::Context::default();
+            let mut selected = page;
+            let result = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(620.0, 490.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal_top(|ui| {
+                            sidebar(ui, &mut selected, 330.0);
+                            ui.vertical(|ui| ui.label("Conteúdo da seção"));
+                        });
+                    });
+                },
+            );
+            for label in ["Geral", "Identidade", "Mini perfil", "Conteúdo da seção"] {
+                assert!(result.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+                }), "seção {label} ausente ao abrir {page:?}");
+            }
+            assert_eq!(selected, page);
+        }
+    }
 }

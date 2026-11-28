@@ -1684,26 +1684,24 @@ mod tests {
 
         let ctx = egui::Context::default();
         super::super::style::install(&ctx, crate::preferences::Theme::default());
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(1177.0, 710.0),
+            )),
+            ..Default::default()
+        };
         let mut output = egui::FullOutput::default();
         for _ in 0..3 {
-            output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        Vec2::new(1177.0, 710.0),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::TopBottomPanel::top("room-header").show(ctx, |ui| {
-                        rooms.header(ui);
-                    });
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.painter()
-                            .rect_filled(ui.max_rect(), 10.0, egui::Color32::BLACK);
-                    });
-                },
-            );
+            output = ctx.run(input(), |ctx| {
+                egui::TopBottomPanel::top("room-header").show(ctx, |ui| {
+                    rooms.header(ui);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.painter()
+                        .rect_filled(ui.max_rect(), 10.0, egui::Color32::BLACK);
+                });
+            });
         }
         let panel = ctx
             .memory(|memory| memory.area_rect(egui::Id::new("room-participants")))
@@ -1729,6 +1727,17 @@ mod tests {
             );
             assert!(panel.contains_rect(text.visual_bounding_rect()));
         }
+        let member = rooms.room.as_ref().unwrap().members[1].id;
+        rooms.profile_card = ProfileCard {
+            member: Some(member),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            output = ctx.run(input(), |ctx| rooms.mini_profile(ctx));
+        }
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Caio Teste")
+        }), "Parte visível do mini perfil ausente");
         rooms.room.take().unwrap().close().await;
         Ok(())
     }
