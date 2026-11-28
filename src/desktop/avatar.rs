@@ -364,12 +364,15 @@ pub(super) fn show(
     sense: egui::Sense,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), sense);
-    let image = if frame == AvatarFrame::Default {
-        rect
-    } else {
-        rect.shrink(3.0)
+    let (image, mask) = match frame {
+        AvatarFrame::Fire => (
+            super::identity_art::fire_aperture(rect),
+            AvatarFrame::Square,
+        ),
+        AvatarFrame::Default => (rect, frame),
+        _ => (rect.shrink(3.0), frame),
     };
-    let outline = super::profile_decor::face_outline(image, frame);
+    let outline = super::profile_decor::face_outline(image, mask);
     if let Some(texture) = cache.texture_at(ui, photo, size <= 38.0) {
         let mut mesh = egui::Mesh::with_texture(texture);
         let mut vertex = |pos: egui::Pos2| {
@@ -411,7 +414,11 @@ pub(super) fn show(
         ui.painter()
             .rect_filled(shoulders, (radius * 0.31).max(1.0), gray);
     }
-    super::profile_ui::avatar_frame(ui, rect, frame);
+    if frame == AvatarFrame::Fire {
+        super::identity_art::fire_frame(ui, rect);
+    } else {
+        super::profile_ui::avatar_frame(ui, rect, frame);
+    }
     response
 }
 

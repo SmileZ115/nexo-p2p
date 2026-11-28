@@ -1177,15 +1177,10 @@ impl Rooms {
                                                 style.nameplate,
                                                 row.hovered(),
                                             );
-                                            let content = rect.shrink2(Vec2::new(7.0, 2.0));
-                                            let content = if style.nameplate == Nameplate::Default {
-                                                content
-                                            } else {
-                                                egui::Rect::from_min_max(
-                                                    content.min,
-                                                    content.max - Vec2::new(40.0, 0.0),
-                                                )
-                                            };
+                                            let content = profile_ui::nameplate_content(
+                                                rect,
+                                                style.nameplate,
+                                            );
                                             let mut child = ui.new_child(
                                                 egui::UiBuilder::new().max_rect(content).layout(
                                                     egui::Layout::left_to_right(
@@ -1204,7 +1199,7 @@ impl Rooms {
                                             );
                                             child.vertical(|ui| {
                                                 ui.spacing_mut().item_spacing.y = 1.0;
-                                                profile_ui::nick(
+                                                profile_ui::plate_nick(
                                                     ui,
                                                     style,
                                                     &member.nick,
@@ -1221,7 +1216,17 @@ impl Rooms {
                                                         egui::Label::new(
                                                             RichText::new(&style.status)
                                                                 .size(11.0)
-                                                                .weak(),
+                                                                .color(
+                                                                    if style.nameplate
+                                                                        == Nameplate::Default
+                                                                    {
+                                                                        palette(ui.ctx()).subtext
+                                                                    } else {
+                                                                        egui::Color32::from_rgb(
+                                                                            221, 212, 209,
+                                                                        )
+                                                                    },
+                                                                ),
                                                         )
                                                         .truncate()
                                                         .selectable(false),
@@ -1307,85 +1312,108 @@ impl Rooms {
         let colors = palette(ctx);
         let [body, hero] = profile_ui::card_tints(style, &colors);
         let mut open = true;
-        let width = 302.0_f32.min((ctx.screen_rect().width() - 322.0).max(220.0));
+        let width = 338.0_f32.min((ctx.screen_rect().width() - 358.0).max(252.0));
         egui::Window::new("Perfil")
             .id(egui::Id::new("room-member-profile"))
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-334.0, 78.0))
-            .frame(egui::Frame::window(&ctx.style()).fill(body))
+            .frame(egui::Frame::window(&ctx.style()).fill(body).inner_margin(0))
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
-            .open(&mut open)
             .show(ctx, |ui| {
                 ui.set_width(width);
                 let (header, _) =
-                    ui.allocate_exact_size(Vec2::new(width, 142.0), egui::Sense::hover());
-                let backdrop = egui::Rect::from_min_size(header.min, Vec2::new(width, 107.0));
-                ui.painter().rect_filled(backdrop, 8.0, hero);
-                if let Some(texture) = card.banner.texture(ui, banner) {
-                    ui.painter().image(
-                        texture,
-                        backdrop,
-                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
+                    ui.allocate_exact_size(Vec2::new(width, 157.0), egui::Sense::hover());
+                let backdrop = egui::Rect::from_min_size(header.min, Vec2::new(width, 116.0));
+                ui.painter().rect_filled(backdrop, 13.0, hero);
+                if let Some(texture) = card.banner.texture(ui, banner)
+                    && let Some(size) = card.banner.current_size()
+                {
+                    super::identity_art::cover(ui.painter(), backdrop, 13.0, texture, size, 0.5);
                 }
-                let avatar = egui::Rect::from_min_size(
-                    header.left_bottom() + Vec2::new(11.0, -77.0),
-                    Vec2::splat(74.0),
+                let close_bounds = egui::Rect::from_min_size(
+                    backdrop.right_top() + egui::vec2(-38.0, 8.0),
+                    Vec2::splat(30.0),
                 );
-                ui.painter().circle_filled(avatar.center(), 38.0, body);
-                let mut picture = ui.new_child(egui::UiBuilder::new().max_rect(avatar));
-                let photo = avatar::show(
-                    &mut picture,
+                ui.painter()
+                    .rect_filled(close_bounds, 9.0, egui::Color32::from_black_alpha(165));
+                let mut close_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("profile-close")
+                        .max_rect(close_bounds),
+                );
+                if super::style::icon_tinted(
+                    &mut close_ui,
+                    Icon::Close,
+                    "Fechar perfil",
+                    egui::Color32::WHITE,
+                )
+                .clicked()
+                {
+                    open = false;
+                }
+                let identity = egui::Rect::from_min_size(
+                    header.min + egui::vec2(10.0, 87.0),
+                    egui::vec2(width - 20.0, 67.0),
+                );
+                let (picture, _) = profile_ui::identity(
+                    ui,
+                    identity,
+                    style,
+                    &member.nick,
                     photo,
                     &mut card.avatar,
-                    74.0,
-                    style.avatar_frame,
-                    if photo.is_some() {
-                        egui::Sense::click()
-                    } else {
-                        egui::Sense::hover()
-                    },
+                    56.0,
                 );
-                if photo.clicked() {
+                if photo.is_some() && picture.on_hover_text("Ampliar foto").clicked() {
                     card.enlarged = true;
                 }
-                profile_ui::nick(ui, style, &member.nick, "", 20.0, egui::Sense::hover());
-                if !style.pronouns.is_empty() {
-                    ui.weak(&style.pronouns);
-                }
-                if !style.status.is_empty() {
-                    ui.add(
-                        egui::Label::new(RichText::new(&style.status).color(colors.accent))
-                            .wrap()
-                            .selectable(false),
-                    );
-                }
-                let hidden = style.hidden_badges;
-                let [ambassador, pioneer] = room.recognized_badges(member);
-                let special = profile_ui::SpecialBadges {
-                    owner: member.owner && !hidden.owner,
-                    creator: !hidden.creator && room.is_project_creator(member),
-                    ambassador: ambassador && !hidden.ambassador,
-                    pioneer: pioneer && !hidden.pioneer,
-                    age: member.profile.age.filter(|_| !hidden.age),
-                    faction: style.faction.filter(|_| !hidden.faction),
-                };
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    profile_ui::badges(ui, hidden.apply(member.profile.badges), special);
-                });
-                if !style.bio.is_empty() {
-                    ui.separator();
-                    ui.add(egui::Label::new(&style.bio).wrap().selectable(false));
-                }
-                if let Some(date) = style.member_since {
-                    ui.separator();
-                    ui.weak(format!(
-                        "Membro do Janjinha desde {}",
-                        date.format("%d/%m/%Y")
-                    ));
-                }
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        right: 14,
+                        top: 1,
+                        bottom: 13,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(width - 28.0);
+                        ui.spacing_mut().item_spacing.y = 9.0;
+                        if !style.pronouns.is_empty() {
+                            ui.weak(&style.pronouns);
+                        }
+                        if !style.status.is_empty() {
+                            ui.add(
+                                egui::Label::new(RichText::new(&style.status).color(colors.accent))
+                                    .wrap()
+                                    .selectable(false),
+                            );
+                        }
+                        let hidden = style.hidden_badges;
+                        let [ambassador, pioneer] = room.recognized_badges(member);
+                        let special = profile_ui::SpecialBadges {
+                            owner: member.owner && !hidden.owner,
+                            creator: !hidden.creator && room.is_project_creator(member),
+                            ambassador: ambassador && !hidden.ambassador,
+                            pioneer: pioneer && !hidden.pioneer,
+                            age: member.profile.age.filter(|_| !hidden.age),
+                            faction: style.faction.filter(|_| !hidden.faction),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            profile_ui::badges(ui, hidden.apply(member.profile.badges), special);
+                        });
+                        if !style.bio.is_empty() {
+                            ui.separator();
+                            ui.add(egui::Label::new(&style.bio).wrap().selectable(false));
+                        }
+                        if let Some(date) = style.member_since {
+                            ui.separator();
+                            ui.weak(format!(
+                                "Membro do Janjinha desde {}",
+                                date.format("%d/%m/%Y")
+                            ));
+                        }
+                    });
             });
         if card.enlarged && photo.is_some() {
             let preview =
@@ -1483,7 +1511,7 @@ impl Rooms {
     }
 
     fn room_options(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, nick: &str, owned: bool) {
-        if ui.small_button("‹  Voltar").clicked() {
+        if ui.button("Voltar").clicked() {
             self.menu = None;
             self.confirm_clear = false;
             return;
@@ -1631,7 +1659,13 @@ mod tests {
             id,
             nick: nick.into(),
             owner,
-            profile: RoomProfile::default(),
+            profile: RoomProfile {
+                style: Profile {
+                    nameplate: Nameplate::Aurora,
+                    ..Profile::default()
+                },
+                ..RoomProfile::default()
+            },
             streams: vec![],
         })
         .collect();

@@ -10,7 +10,11 @@ use crate::{
     },
 };
 
-use super::{avatar, profile_ui, style::palette};
+use super::{
+    avatar, identity_art, profile_ui,
+    settings_ui::{section, tabs, text},
+    style::palette,
+};
 
 const QUIZ: [(&str, [&str; 4]); 5] = [
     (
@@ -75,6 +79,7 @@ pub(super) struct Editor {
     tab: Tab,
     hex: String,
     avatar: avatar::ImageCache,
+    banner: avatar::ImageCache,
     answers: Vec<Faction>,
     quiz_open: bool,
     badge_code: String,
@@ -100,46 +105,21 @@ impl Editor {
         prefs: &mut Preferences,
         loading: bool,
     ) -> Option<avatar::ImageKind> {
-        let colors = palette(ui.ctx());
-        egui::Frame::new()
-            .fill(colors.mantle)
-            .corner_radius(11_u8)
-            .inner_margin(5)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
-                    for (tab, label) in [
-                        (Tab::Identity, "Identidade"),
-                        (Tab::Nick, "Nick e cores"),
-                        (Tab::Decorations, "Molduras e placas"),
-                        (Tab::MiniProfile, "Mini perfil"),
-                        (Tab::Badges, "Badges"),
-                    ] {
-                        let selected = self.tab == tab;
-                        let mut button =
-                            egui::Button::new(RichText::new(label).color(if selected {
-                                colors.accent
-                            } else {
-                                colors.subtext
-                            }))
-                            .corner_radius(8_u8);
-                        if selected {
-                            button = button
-                                .fill(colors.surface)
-                                .stroke(Stroke::new(1.0_f32, colors.border));
-                        } else {
-                            button = button.frame(false);
-                        }
-                        if ui.add(button).clicked() {
-                            self.tab = tab;
-                        }
-                    }
-                });
-            });
+        tabs(
+            ui,
+            &mut self.tab,
+            &[
+                (Tab::Identity, "Identidade"),
+                (Tab::Nick, "Nick e cores"),
+                (Tab::Decorations, "Molduras e placas"),
+                (Tab::MiniProfile, "Mini perfil"),
+                (Tab::Badges, "Badges"),
+            ],
+        );
         ui.add_space(8.0);
         let mut image = None;
         match self.tab {
-            Tab::Identity => {
+            Tab::Identity => section(ui, "Identidade", |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Nick");
                     ui.weak(format!(
@@ -148,10 +128,7 @@ impl Editor {
                         crate::signal::NICK_LIMIT
                     ));
                 });
-                if ui
-                    .add(egui::TextEdit::singleline(&mut prefs.nick).char_limit(96))
-                    .changed()
-                {
+                if ui.add(text(&mut prefs.nick).char_limit(96)).changed() {
                     prefs.nick = prefs
                         .nick
                         .graphemes(true)
@@ -162,7 +139,7 @@ impl Editor {
                     ui.vertical(|ui| {
                         ui.label("Pronomes");
                         ui.add(
-                            egui::TextEdit::singleline(&mut prefs.profile.pronouns)
+                            text(&mut prefs.profile.pronouns)
                                 .char_limit(PRONOUNS_LIMIT)
                                 .desired_width(135.0)
                                 .hint_text("Opcional"),
@@ -171,7 +148,7 @@ impl Editor {
                     ui.vertical(|ui| {
                         ui.label("Status");
                         ui.add(
-                            egui::TextEdit::singleline(&mut prefs.profile.status)
+                            text(&mut prefs.profile.status)
                                 .char_limit(STATUS_LIMIT)
                                 .desired_width(225.0)
                                 .hint_text("Opcional"),
@@ -201,7 +178,7 @@ impl Editor {
                     super::emotes::picker(ui, &mut prefs.profile.tag.emote);
                     if ui
                         .add(
-                            egui::TextEdit::singleline(&mut prefs.profile.tag.text)
+                            text(&mut prefs.profile.tag.text)
                                 .desired_width(110.0)
                                 .char_limit(48)
                                 .hint_text("Até 5 caracteres"),
@@ -228,8 +205,8 @@ impl Editor {
                         image = Some(kind);
                     }
                 }
-            }
-            Tab::Nick => {
+            }),
+            Tab::Nick => section(ui, "Aparência do nick", |ui| {
                 ui.label(RichText::new("Fonte").strong());
                 ui.horizontal_wrapped(|ui| {
                     for &font in NickFont::ALL {
@@ -293,8 +270,8 @@ impl Editor {
                     23.0,
                     Sense::hover(),
                 );
-            }
-            Tab::Decorations => {
+            }),
+            Tab::Decorations => section(ui, "Molduras e placas", |ui| {
                 ui.label(RichText::new("Moldura de avatar").strong());
                 ui.horizontal_wrapped(|ui| {
                     for &frame in AvatarFrame::ALL {
@@ -327,15 +304,6 @@ impl Editor {
                         let (rect, response) =
                             ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
                         let colors = palette(ui.ctx());
-                        if plate == Nameplate::Default {
-                            ui.painter().rect_filled(rect, 10.0, colors.mantle);
-                            ui.painter().rect_stroke(
-                                rect,
-                                10.0,
-                                Stroke::new(1.0_f32, colors.border),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
                         profile_ui::nameplate(ui, rect, plate, response.hovered());
                         if prefs.profile.nameplate == plate {
                             ui.painter().rect_stroke(
@@ -345,10 +313,16 @@ impl Editor {
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        let mut content = rect.shrink2(Vec2::new(9.0, 5.0));
-                        if plate != Nameplate::Default {
-                            content.max.x -= 38.0;
-                        }
+                        let content = profile_ui::nameplate_content(rect, plate);
+                        let look = Profile {
+                            nameplate: plate,
+                            ..prefs.profile.clone()
+                        };
+                        let text_color = if plate == Nameplate::Default {
+                            colors.subtext
+                        } else {
+                            Color32::from_rgb(221, 212, 209)
+                        };
                         let mut child = ui.new_child(
                             egui::UiBuilder::new()
                                 .max_rect(content)
@@ -365,12 +339,15 @@ impl Editor {
                         );
                         child.vertical(|ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(plate.label()).size(11.0).weak())
-                                    .selectable(false),
+                                egui::Label::new(
+                                    RichText::new(plate.label()).size(11.0).color(text_color),
+                                )
+                                .truncate()
+                                .selectable(false),
                             );
-                            profile_ui::nick(
+                            profile_ui::plate_nick(
                                 ui,
-                                &prefs.profile,
+                                &look,
                                 sample_nick(&prefs.nick),
                                 "",
                                 14.0,
@@ -382,9 +359,8 @@ impl Editor {
                         }
                     }
                 });
-            }
-            Tab::MiniProfile => {
-                ui.label(RichText::new("Fundo do mini perfil").strong());
+            }),
+            Tab::MiniProfile => section(ui, "Fundo do mini perfil", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if let Some(colors) = &mut prefs.profile.card_colors {
                         ui.label("Cartão");
@@ -411,13 +387,21 @@ impl Editor {
                         let (banner, _) =
                             ui.allocate_exact_size(Vec2::new(width, 59.0), Sense::hover());
                         ui.painter().rect_filled(banner, 9.0, hero);
-                        profile_ui::nick(
+                        if let Some(texture) = self.banner.texture(ui, prefs.banner.as_deref())
+                            && let Some(size) = self.banner.current_size()
+                        {
+                            identity_art::cover(ui.painter(), banner, 9.0, texture, size, 0.5);
+                        }
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(width, 53.0), Sense::hover());
+                        profile_ui::identity(
                             ui,
+                            rect,
                             &prefs.profile,
                             sample_nick(&prefs.nick),
-                            "",
-                            20.0,
-                            Sense::hover(),
+                            prefs.avatar.as_deref(),
+                            &mut self.avatar,
+                            42.0,
                         );
                         if !prefs.profile.pronouns.is_empty() {
                             ui.weak(&prefs.profile.pronouns);
@@ -429,9 +413,8 @@ impl Editor {
                             ui.label(&prefs.profile.bio);
                         }
                     });
-            }
-            Tab::Badges => {
-                ui.label(RichText::new("Badges no mini perfil").strong());
+            }),
+            Tab::Badges => section(ui, "Badges no mini perfil", |ui| {
                 let badges = &mut prefs.profile.hidden_badges;
                 for (hidden, name) in [
                     (&mut badges.broadcast, "Transmissão"),
@@ -467,15 +450,13 @@ impl Editor {
                 self.recognition(ui, prefs);
                 ui.collapsing("Badge de criador", |ui| {
                     ui.add(
-                        egui::TextEdit::singleline(
-                            prefs.creator_code.get_or_insert_with(String::new),
-                        )
-                        .password(true)
-                        .hint_text("Código privado de ativação")
-                        .char_limit(64),
+                        text(prefs.creator_code.get_or_insert_with(String::new))
+                            .password(true)
+                            .hint_text("Código privado de ativação")
+                            .char_limit(64),
                     );
                 });
-            }
+            }),
         }
         image
     }
@@ -537,7 +518,7 @@ impl Editor {
                 }
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.badge_code)
+                        text(&mut self.badge_code)
                             .hint_text("Código recebido")
                             .char_limit(96),
                     );
@@ -584,7 +565,7 @@ impl Editor {
                 ui.separator();
                 ui.label(RichText::new("Emitir código de badge").strong());
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.recipient)
+                    text(&mut self.recipient)
                         .hint_text("ID do perfil de quem vai receber")
                         .char_limit(100),
                 );
@@ -666,7 +647,7 @@ impl Editor {
             }
             if ui
                 .add(
-                    egui::TextEdit::singleline(&mut self.hex)
+                    text(&mut self.hex)
                         .desired_width(100.0)
                         .char_limit(7)
                         .hint_text("#RRGGBB"),

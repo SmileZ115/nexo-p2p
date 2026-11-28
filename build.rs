@@ -4,10 +4,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=RC");
     println!("cargo:rerun-if-changed=packaging/windows/janjinha.ico");
+    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    let overlays =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest directory"))
+            .join("assets/nameplates/overlays");
+    println!("cargo:rerun-if-changed={}", overlays.display());
+    let mut assets =
+        String::from("fn overlay(name: &str) -> Option<&'static [u8]> { match name {\n");
+    for name in [
+        "aurora", "ember", "orbit", "paws", "nebula", "digital", "ravens", "brazil",
+    ] {
+        let path = overlays.join(format!("{name}.gif"));
+        if path.is_file() {
+            assets.push_str(&format!(
+                "{name:?} => Some(include_bytes!({:?})),\n",
+                path.to_string_lossy()
+            ));
+        }
+    }
+    assets.push_str("_ => None, } }");
+    fs::write(output.join("nameplate_overlays.rs"), assets)?;
     if env::var("CARGO_CFG_TARGET_OS")?.as_str() != "windows" {
         return Ok(());
     }
-    let output = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let version = env::var("CARGO_PKG_VERSION")?;
     let major = env::var("CARGO_PKG_VERSION_MAJOR")?;
     let minor = env::var("CARGO_PKG_VERSION_MINOR")?;

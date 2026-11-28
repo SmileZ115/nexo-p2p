@@ -1,4 +1,4 @@
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
+use eframe::egui::{self, Color32, Rect, RichText, Stroke, Vec2};
 
 use crate::preferences::Theme;
 
@@ -31,7 +31,7 @@ pub fn palette(ctx: &egui::Context) -> Palette {
 fn colors(theme: Theme) -> Palette {
     let values = match theme {
         Theme::Mocha => [
-            0xcba6f7, 0x1e1e2e, 0x313244, 0x45475a, 0x181825, 0x11111b, 0xcdd6f4, 0xa6adc8,
+            0xd1b2fb, 0x1a1828, 0x2c293f, 0x45405a, 0x211e32, 0x141221, 0xede6f9, 0xbbb2cc,
             0x89b4fa, 0xf38ba8, 0xf9e2af,
         ],
         Theme::Latte => [
@@ -143,34 +143,14 @@ pub fn install(ctx: &egui::Context, theme: Theme) {
         .size = 23.0;
     style.spacing.item_spacing = Vec2::new(8.0, 7.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
-    style.spacing.interact_size.y = 25.0;
+    style.spacing.interact_size.y = 30.0;
+    style.spacing.slider_rail_height = 7.0;
+    style.spacing.slider_width = 160.0;
     style.spacing.window_margin = egui::Margin::same(12);
     ctx.set_style(style);
 }
 
-#[derive(Clone, Copy)]
-pub enum Icon {
-    Broadcast,
-    StopBroadcast,
-    Settings,
-    Participants,
-    Back,
-    Pip,
-    Focus,
-    Grid,
-    Fullscreen,
-    ExitFullscreen,
-    Minimize,
-    Restore,
-    WindowMaximize,
-    WindowRestore,
-    Play,
-    Send,
-    Audio,
-    Muted,
-    Leave,
-    Close,
-}
+pub use super::icons::Icon;
 
 pub fn icon(ui: &mut egui::Ui, shape: Icon, label: &str, highlighted: bool) -> egui::Response {
     control_icon(ui, shape, label, highlighted).on_hover_text(label)
@@ -182,178 +162,51 @@ pub fn control_icon(
     label: &str,
     highlighted: bool,
 ) -> egui::Response {
+    icon_button(ui, shape, label, highlighted, None)
+}
+
+pub(super) fn icon_tinted(
+    ui: &mut egui::Ui,
+    shape: Icon,
+    label: &str,
+    color: Color32,
+) -> egui::Response {
+    icon_button(ui, shape, label, false, Some(color)).on_hover_text(label)
+}
+
+fn icon_button(
+    ui: &mut egui::Ui,
+    shape: Icon,
+    label: &str,
+    highlighted: bool,
+    color: Option<Color32>,
+) -> egui::Response {
     let response = ui.add_sized(Vec2::splat(28.0), egui::Button::new("").frame(false));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let p = palette(ui.ctx());
     if response.hovered() || response.has_focus() || highlighted {
-        if matches!(shape, Icon::Send) {
-            ui.painter()
-                .circle_filled(response.rect.center(), 13.0, p.surface);
+        let fill = if highlighted {
+            super::profile_ui::mix(p.surface, p.accent, 0.20)
         } else {
-            ui.painter()
-                .rect_filled(response.rect.shrink(1.0), 13.0, p.surface);
-        }
+            p.surface
+        };
+        ui.painter()
+            .rect_filled(response.rect.shrink(1.0), 9.0, fill);
     }
     let color = if matches!(shape, Icon::StopBroadcast) {
         p.red
-    } else if highlighted {
+    } else if highlighted || response.hovered() || response.has_focus() {
         p.accent
     } else {
-        p.text
+        color.unwrap_or(p.text)
     };
-    paint(
-        ui.painter(),
-        Rect::from_center_size(response.rect.center(), Vec2::splat(16.0)),
+    super::icons::paint(
+        ui,
+        Rect::from_center_size(response.rect.center(), Vec2::splat(18.0)),
         shape,
         color,
     );
     response
-}
-
-fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-    let pos = |x: f32, y: f32| rect.left_top() + Vec2::new(x, y);
-    let stroke = Stroke::new(1.4_f32, color);
-    let path = |points: &[(f32, f32)]| {
-        let points: Vec<Pos2> = points.iter().map(|&(x, y)| pos(x, y)).collect();
-        painter.add(egui::Shape::line(points, stroke));
-    };
-    let curve = |points: [(f32, f32); 4]| {
-        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
-            points.map(|(x, y)| pos(x, y)),
-            false,
-            Color32::TRANSPARENT,
-            stroke,
-        ));
-    };
-    let outline = |x, y, width, height, radius| {
-        painter.rect_stroke(
-            Rect::from_min_size(pos(x, y), Vec2::new(width, height)),
-            radius,
-            stroke,
-            egui::StrokeKind::Inside,
-        );
-    };
-    match icon {
-        Icon::Broadcast => {
-            outline(0.5, 1.0, 15.0, 11.0, 2.0);
-            path(&[(5.0, 15.0), (11.0, 15.0)]);
-            path(&[(8.0, 12.0), (8.0, 15.0)]);
-            painter.add(egui::Shape::convex_polygon(
-                vec![pos(6.0, 3.8), pos(11.2, 6.5), pos(6.0, 9.2)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Icon::StopBroadcast => {
-            outline(0.5, 1.0, 15.0, 11.0, 2.0);
-            path(&[(5.0, 15.0), (11.0, 15.0)]);
-            path(&[(8.0, 12.0), (8.0, 15.0)]);
-            path(&[(5.5, 4.0), (10.5, 9.0)]);
-            path(&[(10.5, 4.0), (5.5, 9.0)]);
-        }
-        Icon::Settings => {
-            let center = pos(8.0, 8.0);
-            let mut gear = Vec::with_capacity(25);
-            for tooth in 0..6 {
-                for (offset, radius) in [(-0.42, 5.6), (-0.22, 7.0), (0.22, 7.0), (0.42, 5.6)] {
-                    let angle = tooth as f32 * std::f32::consts::TAU / 6.0 + offset;
-                    gear.push(center + Vec2::angled(angle) * radius);
-                }
-            }
-            painter.add(egui::Shape::closed_line(gear, stroke));
-            painter.circle_stroke(center, 2.35, stroke);
-        }
-        Icon::Pip => {
-            outline(0.5, 2.0, 15.0, 12.0, 2.5);
-            painter.rect_filled(
-                Rect::from_min_size(pos(8.0, 8.0), Vec2::new(5.0, 3.6)),
-                1.0,
-                color,
-            );
-        }
-        Icon::Focus | Icon::Fullscreen => {
-            path(&[(1.0, 5.7), (1.0, 1.0), (5.7, 1.0)]);
-            path(&[(10.3, 1.0), (15.0, 1.0), (15.0, 5.7)]);
-            path(&[(1.0, 10.3), (1.0, 15.0), (5.7, 15.0)]);
-            path(&[(10.3, 15.0), (15.0, 15.0), (15.0, 10.3)]);
-            if matches!(icon, Icon::Focus) {
-                outline(4.8, 4.8, 6.4, 6.4, 1.5);
-            }
-        }
-        Icon::ExitFullscreen => {
-            path(&[(1.0, 5.5), (5.5, 5.5), (5.5, 1.0)]);
-            path(&[(10.5, 1.0), (10.5, 5.5), (15.0, 5.5)]);
-            path(&[(1.0, 10.5), (5.5, 10.5), (5.5, 15.0)]);
-            path(&[(10.5, 15.0), (10.5, 10.5), (15.0, 10.5)]);
-        }
-        Icon::Minimize => path(&[(3.0, 8.0), (13.0, 8.0)]),
-        Icon::Restore => {
-            outline(1.5, 3.0, 13.0, 10.0, 2.0);
-            path(&[(6.0, 8.0), (8.0, 6.0), (10.0, 8.0)]);
-        }
-        Icon::Play => {
-            painter.add(egui::Shape::convex_polygon(
-                vec![pos(4.5, 2.5), pos(13.0, 8.0), pos(4.5, 13.5)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Icon::Send => {
-            let tip = (13.9, 2.3);
-            let fold = (6.2, 9.5);
-            path(&[tip, (9.0, 15.0), fold, (0.9, 6.9), tip]);
-            path(&[fold, tip]);
-        }
-        Icon::Back => {
-            path(&[(7.3, 3.5), (2.8, 8.0), (7.3, 12.5)]);
-            path(&[(2.8, 8.0), (13.4, 8.0)]);
-        }
-        Icon::Participants => {
-            painter.circle_stroke(pos(6.0, 5.5), 2.35, stroke);
-            painter.circle_stroke(pos(12.0, 6.3), 1.7, stroke);
-            curve([(1.4, 13.5), (2.0, 8.7), (10.0, 8.7), (10.6, 13.5)]);
-            curve([(10.1, 10.0), (12.5, 9.1), (14.6, 10.1), (15.0, 13.5)]);
-        }
-        Icon::WindowMaximize => outline(3.0, 3.0, 10.0, 10.0, 1.5),
-        Icon::WindowRestore => {
-            path(&[(6.0, 2.0), (13.0, 2.0), (14.0, 3.0), (14.0, 10.0)]);
-            outline(2.0, 5.0, 9.0, 9.0, 1.5);
-        }
-        Icon::Grid => {
-            for (x, y) in [(1.0, 1.0), (8.8, 1.0), (1.0, 8.8), (8.8, 8.8)] {
-                outline(x, y, 6.2, 6.2, 1.5);
-            }
-        }
-        Icon::Audio | Icon::Muted => {
-            path(&[
-                (1.0, 6.0),
-                (3.6, 6.0),
-                (7.5, 2.6),
-                (7.5, 13.4),
-                (3.6, 10.0),
-                (1.0, 10.0),
-                (1.0, 6.0),
-            ]);
-            if matches!(icon, Icon::Muted) {
-                path(&[(10.7, 6.0), (14.7, 10.0)]);
-                path(&[(14.7, 6.0), (10.7, 10.0)]);
-            } else {
-                curve([(10.0, 5.2), (11.8, 6.6), (11.8, 9.4), (10.0, 10.8)]);
-                curve([(12.4, 2.9), (15.6, 5.4), (15.6, 10.6), (12.4, 13.1)]);
-            }
-        }
-        Icon::Leave => {
-            curve([(0.7, 8.0), (2.2, 5.8), (3.5, 4.7), (5.3, 4.1)]);
-            curve([(0.7, 8.0), (3.2, 12.3), (7.8, 14.3), (11.5, 11.8)]);
-            curve([(7.4, 3.2), (10.5, 3.0), (13.3, 4.5), (15.3, 8.0)]);
-            curve([(15.3, 8.0), (14.9, 8.8), (14.2, 9.6), (13.7, 9.9)]);
-            path(&[(1.3, 1.3), (14.7, 14.7)]);
-        }
-        Icon::Close => {
-            path(&[(4.0, 4.0), (12.0, 12.0)]);
-            path(&[(12.0, 4.0), (4.0, 12.0)]);
-        }
-    }
 }
 
 pub fn popup(

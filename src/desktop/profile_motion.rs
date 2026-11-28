@@ -2,7 +2,7 @@ use std::{f32::consts::TAU, time::Duration};
 
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
-use crate::profile::{AvatarFrame, Nameplate};
+use crate::profile::AvatarFrame;
 
 use super::{
     profile_decor::{curve, diamond, line, poly, rgb, shine},
@@ -88,7 +88,6 @@ pub(super) fn frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
         AvatarFrame::Holiday => (rgb(166, 243, 194), rgb(25, 120, 89)),
         AvatarFrame::Flower => (rgb(255, 185, 219), rgb(174, 118, 220)),
         AvatarFrame::Clouds => (rgb(210, 246, 255), rgb(111, 164, 236)),
-        AvatarFrame::Fire => (rgb(255, 214, 132), rgb(234, 73, 59)),
         _ => (rgb(215, 175, 255), rgb(89, 139, 246)),
     };
     p.add(Shape::closed_line(
@@ -193,9 +192,6 @@ pub(super) fn frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
                 }
             }
         }
-        AvatarFrame::Fire => {
-            flame_rim(p, center, r, time);
-        }
         AvatarFrame::Spin => {
             for j in 0..3 {
                 let phase = (sweep + j as f32 / 3.0).fract();
@@ -212,9 +208,6 @@ pub(super) fn frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
         _ => {}
     }
 
-    if frame == AvatarFrame::Fire {
-        return;
-    }
     for index in 0..3 {
         let life = (time * 0.38 + index as f32 / 3.0).fract();
         let side = if index % 2 == 0 { 1.0 } else { -1.0 };
@@ -268,231 +261,49 @@ fn santa_hat(p: &Painter, center: Pos2, size: f32, time: f32) {
     p.circle_filled(at(0.54, -0.33), size * 0.128, rgb(255, 250, 239));
 }
 
-fn flame_rim(p: &Painter, center: Pos2, r: f32, time: f32) {
-    use egui::epaint::Mesh;
-
-    let hot = rgb(255, 240, 178);
-    let amber = rgb(255, 147, 48);
-    let coal = rgb(224, 61, 28);
-    for scale in [0.42_f32, 0.82, 1.0] {
-        let mut mesh = Mesh::default();
-        for column in 0..=36 {
-            let x = column as f32 / 36.0;
-            let radial = Vec2::angled((0.018 + x * 0.464) * TAU);
-            let taper = (std::f32::consts::PI * x).sin().max(0.0).powf(0.65);
-            let noise = (x * 32.0 + time * 3.6).sin() * 0.46
-                + (x * 55.0 - time * 4.4).sin() * 0.30
-                + (x * 12.0 - time * 2.1).sin() * 0.24;
-            let height = r * (0.15 + taper * (0.22 + noise * 0.18)) * scale;
-            let base = center + radial * (r * 0.94);
-            let bend = Vec2::new(height * (0.19 * (x * 9.0 + time * 3.0).sin()), -height);
-            let heat = taper * (0.79 + 0.21 * noise);
-            for (fraction, tint) in [
-                (0.0, coal.gamma_multiply(0.20 * heat)),
-                (0.15, mix(amber, hot, 1.0 - scale).gamma_multiply(heat)),
-                (0.42, amber.gamma_multiply(heat * 0.83)),
-                (0.74, coal.gamma_multiply(heat * 0.50)),
-                (1.0, egui::Color32::TRANSPARENT),
-            ] {
-                mesh.colored_vertex(base + bend * fraction, tint);
-            }
-            if column > 0 {
-                let row = (column - 1) * 5;
-                for i in row..row + 4 {
-                    mesh.add_triangle(i, i + 5, i + 1);
-                    mesh.add_triangle(i + 1, i + 5, i + 6);
-                }
-            }
-        }
-        p.add(Shape::mesh(mesh));
-    }
-    for seed in 0..7 {
-        let life = (time * (0.36 + seed as f32 * 0.017) + seed as f32 * 0.157).fract();
-        let angle = (0.12 + seed as f32 * 0.045) * TAU;
-        let at = center
-            + Vec2::angled(angle) * r * 0.92
-            + Vec2::new((life * 7.0 + seed as f32).sin() * 0.12, -life * 0.76) * r;
-        let fade = (std::f32::consts::PI * life).sin().powi(2);
-        p.circle_filled(
-            at,
-            r * (0.056 - life * 0.020),
-            amber.gamma_multiply(fade * 0.24),
-        );
-        p.circle_filled(
-            at,
-            r * (0.029 - life * 0.012),
-            hot.gamma_multiply(fade * 0.80),
-        );
-    }
-}
-
-pub(super) fn plate(ui: &egui::Ui, p: &Painter, rect: Rect, plate: Nameplate) {
+pub(super) fn brazil(ui: &egui::Ui, p: &Painter, rect: Rect) {
     let time = clock(ui, rect);
     let scale = (rect.height() / 48.0).min(1.5);
     let origin = rect.right_center() - Vec2::new(114.0, 24.0) * scale;
     let at = |x, y| origin + Vec2::new(x, y) * scale;
-    match plate {
-        Nameplate::Paws => {
-            let tap = ((time * 2.0).cos() * 0.5 + 0.5).powi(2);
-            for (side, skin, pad) in [
-                (-1.0, rgb(233, 172, 219), rgb(155, 79, 144)),
-                (1.0, rgb(251, 212, 207), rgb(204, 106, 148)),
-            ] {
-                let center = at(79.0 + side * (17.0 - tap * 9.5), 28.0 + tap * 1.5);
-                let local = |x, y| center + Vec2::new(x * side, y) * scale;
-                p.circle_filled(center + Vec2::Y * 6.0 * scale, 11.6 * scale, skin);
-                p.circle_filled(center, 10.2 * scale, skin);
-                for (x, y) in [(-6.0, -8.7), (0.0, -11.0), (6.0, -8.7)] {
-                    p.circle_filled(local(x, y), 3.9 * scale, skin);
-                    p.circle_filled(local(x, y), 1.85 * scale, pad);
-                }
-                heart(p, center, 8.0 * scale, pad);
-            }
-            shine(
-                p,
-                at(79.0, 9.0),
-                (2.0 + tap * 3.0) * scale,
-                rgb(255, 226, 243).gamma_multiply(0.54 + tap * 0.38),
-            );
-            heart(
-                p,
-                at(51.0, 14.0 - tap * 3.0),
-                3.0 * scale,
-                rgb(254, 176, 227),
-            );
-        }
-        Nameplate::Nebula => {
-            for j in 0..12 {
-                let step = j as f32;
-                let x = 27.0 + step * 6.7;
-                let y = 25.0 + (step * 0.64 + time * 0.48).sin() * 8.8;
-                let c = mix(rgb(82, 156, 247), rgb(241, 124, 244), step / 11.0);
-                for (radius, strength) in [(15.0, 0.052), (11.0, 0.066), (7.0, 0.094)] {
-                    p.circle_filled(at(x, y), radius * scale, c.gamma_multiply(strength));
-                }
-            }
-            curve(
-                p,
-                [
-                    at(41.0, 34.0),
-                    at(70.0, 8.0),
-                    at(72.0, 38.0),
-                    at(109.0, 14.0),
-                ],
-                2.2 * scale,
-                rgb(219, 181, 255).gamma_multiply(0.50),
-            );
-            for (x, y, size) in [
-                (52.0, 17.0, 1.5),
-                (72.0, 29.0, 2.0),
-                (91.0, 13.0, 3.6),
-                (108.0, 36.0, 1.8),
-            ] {
-                shine(
-                    p,
-                    at(x, y),
-                    size * scale,
-                    rgb(225, 217, 255).gamma_multiply(0.66 + 0.23 * (time + x).sin()),
-                );
-            }
-        }
-        Nameplate::Digital => {
-            for column in 0..9 {
-                let x = 43.0 + column as f32 * 7.5;
-                let head = (time * (9.0 + column as f32 % 3.0 * 2.3) + x * 4.8).rem_euclid(48.0);
-                for digit in 0..4 {
-                    let y = (head - digit as f32 * 9.0).rem_euclid(48.0);
-                    p.text(
-                        at(x, y),
-                        egui::Align2::CENTER_CENTER,
-                        if (column + digit) % 2 == 0 { "1" } else { "0" },
-                        egui::FontId::monospace(7.4 * scale),
-                        rgb(133, 255, 169).gamma_multiply(0.92 - digit as f32 * 0.20),
-                    );
-                }
-            }
-        }
-        Nameplate::Ravens => {
-            for (x, y, size) in [(47.0, 36.0, 7.5), (83.0, 29.0, 11.0), (105.0, 39.0, 7.0)] {
-                let edge = rgb(225, 79, 105).gamma_multiply(0.68);
-                let shadow = rgb(100, 30, 58);
-                for (dx, dy, rad) in [(-0.68, 0.19, 0.68), (0.0, -0.06, 0.92), (0.75, 0.23, 0.53)] {
-                    let center = at(x + dx * size, y + dy * size);
-                    p.circle_filled(center, rad * size * scale + 0.8, edge);
-                    p.circle_filled(center, rad * size * scale, shadow);
-                }
-            }
-            for (x, y, width) in [(63.0, 14.0, 9.0), (92.0, 11.0, 12.0), (106.0, 19.0, 7.0)] {
-                let wing = (time * 3.2 + x).sin() * 2.5;
-                let ink = rgb(22, 15, 34);
-                curve(
-                    p,
-                    [
-                        at(x - width, y - wing),
-                        at(x - width * 0.35, y - 5.0),
-                        at(x - 2.4, y + 3.5),
-                        at(x, y + 2.0),
-                    ],
-                    2.0 * scale,
-                    ink,
-                );
-                curve(
-                    p,
-                    [
-                        at(x, y + 2.0),
-                        at(x + 4.0, y + 0.8),
-                        at(x + width * 0.55, y - 6.0),
-                        at(x + width, y - wing),
-                    ],
-                    2.0 * scale,
-                    ink,
-                );
-                diamond(p, at(x, y + 2.8), 2.8 * scale, ink);
-            }
-        }
-        Nameplate::Brazil => {
-            let wave = |x: f32| (x * 0.06 + time * 1.8).sin() * 2.0;
-            for i in 0..12 {
-                let x = 37.0 + i as f32 * 6.25;
-                let right = x + 6.25;
-                let a = (wave(x) * 0.25 + 0.5).clamp(0.0, 1.0);
-                poly(
-                    p,
-                    &[
-                        at(x, 9.0 + wave(x)),
-                        at(right, 9.0 + wave(right)),
-                        at(right, 39.0 + wave(right)),
-                        at(x, 39.0 + wave(x)),
-                    ],
-                    mix(rgb(13, 97, 63), rgb(46, 181, 91), a)
-                        .gamma_multiply((i as f32 / 4.0).min(1.0)),
-                );
-            }
-            let y = 24.0 + wave(86.0);
-            poly(
-                p,
-                &[
-                    at(63.0, y),
-                    at(86.0, y - 12.0),
-                    at(108.0, y),
-                    at(86.0, y + 12.0),
-                ],
-                rgb(251, 216, 76),
-            );
-            p.circle_filled(at(86.0, y), 7.5 * scale, rgb(41, 73, 166));
-            curve(
-                p,
-                [
-                    at(79.1, y - 2.0),
-                    at(83.2, y - 3.3),
-                    at(90.2, y + 0.3),
-                    at(92.7, y + 2.4),
-                ],
-                1.5 * scale,
-                rgb(250, 252, 251),
-            );
-            p.circle_filled(at(86.0, y + 3.8), 0.7 * scale, Color32::WHITE);
-        }
-        _ => {}
+    let wave = |x: f32| (x * 0.06 + time * 1.8).sin() * 2.0;
+    for i in 0..12 {
+        let x = 37.0 + i as f32 * 6.25;
+        let right = x + 6.25;
+        let a = (wave(x) * 0.25 + 0.5).clamp(0.0, 1.0);
+        poly(
+            p,
+            &[
+                at(x, 9.0 + wave(x)),
+                at(right, 9.0 + wave(right)),
+                at(right, 39.0 + wave(right)),
+                at(x, 39.0 + wave(x)),
+            ],
+            mix(rgb(13, 97, 63), rgb(46, 181, 91), a).gamma_multiply((i as f32 / 4.0).min(1.0)),
+        );
     }
+    let y = 24.0 + wave(86.0);
+    poly(
+        p,
+        &[
+            at(63.0, y),
+            at(86.0, y - 12.0),
+            at(108.0, y),
+            at(86.0, y + 12.0),
+        ],
+        rgb(251, 216, 76),
+    );
+    p.circle_filled(at(86.0, y), 7.5 * scale, rgb(41, 73, 166));
+    curve(
+        p,
+        [
+            at(79.1, y - 2.0),
+            at(83.2, y - 3.3),
+            at(90.2, y + 0.3),
+            at(92.7, y + 2.4),
+        ],
+        1.5 * scale,
+        rgb(250, 252, 251),
+    );
+    p.circle_filled(at(86.0, y + 3.8), 0.7 * scale, Color32::WHITE);
 }

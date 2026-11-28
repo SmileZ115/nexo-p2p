@@ -2,11 +2,14 @@ mod activity;
 mod avatar;
 mod cues;
 mod emotes;
+mod icons;
+mod identity_art;
 mod profile_decor;
 mod profile_editor;
 mod profile_motion;
 mod profile_ui;
 mod rooms;
+mod settings_ui;
 mod style;
 mod watch;
 mod window;
@@ -29,7 +32,7 @@ use uuid::Uuid;
 
 use crate::{
     Capture, Host, SourceChange, Start, Status, audio, camera, cancel_capture, display, media,
-    preferences::{OpusMode, Preferences, Theme, VideoEncoder},
+    preferences::Preferences,
     quality::{self, Performance},
     signal, start_broadcast, stop_stream,
 };
@@ -1183,25 +1186,22 @@ impl Desktop {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             let profile = &self.preferences.profile;
-            let photo = avatar::show(
+            let (rect, _) = ui.allocate_exact_size(
+                Vec2::new((ui.available_width() - 126.0).clamp(154.0, 352.0), 52.0),
+                egui::Sense::hover(),
+            );
+            let (photo, name) = profile_ui::identity(
                 ui,
-                self.preferences.avatar.as_deref(),
-                &mut self.avatar_texture,
-                36.0,
-                profile.avatar_frame,
-                egui::Sense::click(),
-            )
-            .on_hover_text("Editar perfil");
-            let name = profile_ui::nick(
-                ui,
+                rect,
                 profile,
                 &self.preferences.nick,
-                "",
-                16.0,
-                egui::Sense::click(),
-            )
-            .on_hover_text("Editar perfil");
-            if photo.clicked() || name.clicked() {
+                self.preferences.avatar.as_deref(),
+                &mut self.avatar_texture,
+                43.0,
+            );
+            if photo.on_hover_text("Editar perfil").clicked()
+                || name.on_hover_text("Editar perfil").clicked()
+            {
                 self.transmit_open = false;
                 self.open_settings(SettingsTab::Profile);
             }
@@ -1229,7 +1229,12 @@ impl Desktop {
             } else {
                 "Copiar convite"
             };
-            let invite = style::control_icon(ui, Icon::Send, label, recent);
+            let invite = style::control_icon(
+                ui,
+                if recent { Icon::Check } else { Icon::Send },
+                label,
+                recent,
+            );
             if invite.hovered() {
                 egui::Area::new(invite.id.with("invite-tooltip"))
                     .order(egui::Order::Tooltip)
@@ -1315,180 +1320,6 @@ impl Desktop {
         }
     }
 
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        let Some(settings) = &mut self.settings else {
-            return;
-        };
-        let mut open = true;
-        let mut saved = false;
-        let mut prepare_report = false;
-        let mut choose_image = None;
-        egui::Window::new("Configurações")
-            .open(&mut open)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(485.0)
-            .show(ctx, |ui| {
-                ui.set_width(485.0_f32.min((ctx.screen_rect().width() - 36.0).max(250.0)));
-                ui.horizontal_wrapped(|ui| {
-                    for (tab, label) in [
-                        (SettingsTab::General, "Geral"), (SettingsTab::Profile, "Perfil"), (SettingsTab::Audio, "Áudio"),
-                        (SettingsTab::Video, "Vídeo"), (SettingsTab::Interface, "Interface"),
-                    ] { ui.selectable_value(&mut settings.tab, tab, label); }
-                });
-                ui.separator();
-                match settings.tab {
-                    SettingsTab::General => {
-                        ui.checkbox(&mut settings.preferences.auto_watch, "Entrar automaticamente nas transmissões da sala");
-                        ui.checkbox(&mut settings.preferences.room_sounds, "Sons de entrada e saída");
-                        ui.separator();
-                        ui.label(RichText::new("Rede · TURN opcional").strong());
-                        ui.add(egui::TextEdit::singleline(settings.preferences.turn.get_or_insert_with(String::new))
-                            .password(true).hint_text("turns://usuario:senha@servidor:5349")
-                            .char_limit(2048).desired_width(f32::INFINITY));
-                        ui.separator();
-                        ui.label(RichText::new("Pasta de logs").strong());
-                        if let Some(path) = self.host.log.directory() {
-                            ui.label(path.to_string_lossy());
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.small_button("Abrir pasta de logs").clicked() {
-                                    settings.error = open_path(&path).err().map(|error| format!("Falha ao abrir a pasta de logs · {error}"));
-                                }
-                                if ui.small_button("Copiar caminho").clicked() {
-                                    ctx.copy_text(path.to_string_lossy().into_owned());
-                                }
-                            });
-                        } else {
-                            ui.colored_label(ui.visuals().error_fg_color, "Gravação em arquivo indisponível.");
-                        }
-                        ui.add(egui::TextEdit::singleline(&mut settings.log_input)
-                            .hint_text("Pasta padrão").desired_width(f32::INFINITY));
-                        if ui.small_button("Usar pasta padrão").clicked() { settings.log_input.clear(); }
-                        ui.separator();
-                        prepare_report = ui.add_enabled(!self.preparing_report, egui::Button::new("Preparar relatório")).clicked();
-                        if self.preparing_report { ui.spinner(); }
-                    }
-                    SettingsTab::Profile => {
-                        egui::ScrollArea::vertical()
-                            .id_salt("profile-editor-scroll")
-                            .max_height((ctx.screen_rect().height() - 190.0).max(245.0))
-                            .show(ui, |ui| {
-                                choose_image = settings.profile_editor.show(
-                                    ui,
-                                    &mut settings.preferences,
-                                    self.avatar_loading,
-                                );
-                            });
-                    }
-                    SettingsTab::Audio => {
-                        ui.label(RichText::new("Opus · 48 kHz").strong());
-                        let opus = &mut settings.preferences.opus;
-                        ui.horizontal_wrapped(|ui| {
-                            ui.radio_value(&mut opus.mode, OpusMode::Music, "Mídia");
-                            ui.radio_value(&mut opus.mode, OpusMode::Voice, "Voz");
-                        });
-                        ui.add(egui::Slider::new(&mut opus.kbps, 24..=256).suffix(" kb/s").text("Bitrate de áudio"));
-                        ui.checkbox(&mut opus.stereo, "Som estéreo");
-                        ui.checkbox(&mut opus.fec, "Correção de perda de pacotes (FEC)");
-                        ui.checkbox(&mut opus.dtx, "Reduzir envio em silêncio (DTX)");
-                    }
-                    SettingsTab::Video => {
-                        ui.label(RichText::new("Codificador de vídeo").strong());
-                        egui::ComboBox::from_id_salt("video-codec").selected_text(settings.preferences.encoder.label()).show_ui(ui, |ui| {
-                            for option in VideoEncoder::ALL { ui.selectable_value(&mut settings.preferences.encoder, option, option.label()); }
-                        });
-                        ui.add_enabled(settings.preferences.encoder == VideoEncoder::Automatic,
-                            egui::Checkbox::new(&mut settings.preferences.hardware, "Preferir aceleração de hardware"));
-                        ui.weak(if cfg!(target_os = "linux") {
-                            "Automático usa H.264 por VA-API quando disponível e VP8 nos demais casos."
-                        } else {
-                            "Automático tenta H.264 por AMD AMF ou Media Foundation e usa VP8 se necessário."
-                        });
-                    }
-                    SettingsTab::Interface => {
-                        ui.label(RichText::new("Tema").strong());
-                        let theme = settings.preferences.theme;
-                        egui::ComboBox::from_id_salt("theme").selected_text(theme.label()).show_ui(ui, |ui| {
-                            for option in Theme::ALL { ui.selectable_value(&mut settings.preferences.theme, option, option.label()); }
-                        });
-                        if theme != settings.preferences.theme { style::install(ctx, settings.preferences.theme); }
-                    }
-                }
-                ui.separator();
-                if ui.add(primary_button(ui, "Salvar")).clicked() {
-                    let Some(nick) = signal::nickname(&settings.preferences.nick) else {
-                        settings.error = Some("Informe um nick para salvar o perfil.".into());
-                        return;
-                    };
-                    settings.preferences.nick = nick;
-                    if !settings.profile_editor.valid_hex() {
-                        settings.error = Some("Informe uma cor HEX no formato #RRGGBB.".into());
-                        return;
-                    }
-                    settings.preferences.profile.normalize();
-                    if let Some(code) = &mut settings.preferences.creator_code {
-                        *code = code.trim().to_owned();
-                        if code.is_empty() {
-                            settings.preferences.creator_code = None;
-                        } else if crate::profile::creator_secret(code).is_none() {
-                            settings.error = Some("Código de ativação do criador inválido.".into());
-                            return;
-                        }
-                    }
-                    if let Some(turn) = &mut settings.preferences.turn {
-                        *turn = turn.trim().to_owned();
-                        if turn.is_empty() {
-                            settings.preferences.turn = None;
-                        } else if !crate::preferences::valid_turn(turn) {
-                            settings.error = Some("Use um endereço TURN válido que comece com turn:// ou turns://.".into());
-                            return;
-                        }
-                    }
-                    settings.preferences.log_directory = (!settings.log_input.trim().is_empty())
-                        .then(|| PathBuf::from(settings.log_input.trim()));
-                    let change = if self.preferences.log_directory != settings.preferences.log_directory
-                        || self.host.log.directory().is_none() {
-                        self.host.log.change_directory(settings.preferences.log_directory.as_deref())
-                    } else { Ok(()) };
-                    match change {
-                        Ok(()) => {
-                            self.preferences = settings.preferences.clone();
-                            match self.preferences.save() {
-                                Ok(()) => saved = true,
-                                Err(error) => {
-                                    let message = format!("Configurações aplicadas à sessão. Falha ao salvar no disco · {error}");
-                                    self.host.log.warn("configurações", &message);
-                                    settings.error = Some(message);
-                                }
-                            }
-                        }
-                        Err(error) => settings.error = Some(format!("Falha ao abrir a pasta de logs · {error}")),
-                    }
-                }
-                if let Some(error) = &settings.error { ui.colored_label(ui.visuals().error_fg_color, error); }
-            });
-        if let Some(kind) = choose_image {
-            let id = settings.id;
-            self.choose_profile_image(ctx, Some(id), kind);
-            return;
-        }
-        if prepare_report {
-            self.preparing_report = true;
-            let log = self.host.log.clone();
-            self.submit(ctx, async move {
-                Event::Report(
-                    tokio::task::spawn_blocking(move || log.prepare_report())
-                        .await
-                        .map_err(Into::into)
-                        .and_then(|result| result.map_err(Into::into)),
-                )
-            });
-        }
-        if saved || !open {
-            self.close_settings(ctx);
-        }
-    }
     fn report_window(&mut self, ctx: &egui::Context) {
         let Some(path) = self.report.clone() else {
             return;
