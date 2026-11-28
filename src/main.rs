@@ -10,6 +10,7 @@ mod media;
 mod metrics;
 mod preferences;
 mod preview;
+mod profile;
 mod quality;
 mod report;
 mod room;

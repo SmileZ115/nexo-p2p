@@ -25,7 +25,11 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{diagnostics::Diagnostics, signal};
+use crate::{
+    diagnostics::Diagnostics,
+    profile::{ProfileImages, RoomProfile},
+    signal,
+};
 
 const LINK_PREFIX: &str = "janjinha://sala/2/";
 const LEGACY_LINK_PREFIX: &str = "janjinha://sala/1/";
@@ -53,6 +57,8 @@ pub struct LiveStream {
 pub struct Member {
     pub id: Uuid,
     pub nick: String,
+    #[serde(default, skip_serializing_if = "RoomProfile::is_default")]
+    pub profile: RoomProfile,
     pub streams: Vec<LiveStream>,
 }
 
@@ -93,10 +99,25 @@ pub enum PeerMessage {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RoomEvent {
-    Welcome { id: Uuid, title: String },
-    State { members: Vec<Member> },
-    Peer { from: Uuid, message: PeerMessage },
-    Denied { message: String },
+    Welcome {
+        id: Uuid,
+        title: String,
+    },
+    State {
+        members: Vec<Member>,
+    },
+    ProfileImages {
+        member: Uuid,
+        version: Uuid,
+        images: ProfileImages,
+    },
+    Peer {
+        from: Uuid,
+        message: PeerMessage,
+    },
+    Denied {
+        message: String,
+    },
 }
 
 #[derive(Deserialize, Serialize)]
@@ -106,10 +127,17 @@ enum Command {
         streams: Vec<LiveStream>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nick: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<RoomProfile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        images: Option<ProfileImages>,
     },
     Route {
         to: Uuid,
         message: PeerMessage,
+    },
+    ViewProfile {
+        member: Uuid,
     },
     #[serde(other)]
     Ignored,
@@ -197,6 +225,7 @@ pub struct Room {
     rx: mpsc::Receiver<RoomEvent>,
     announced: Vec<LiveStream>,
     announced_nick: String,
+    announced_profile: RoomProfile,
     invite: Invite,
     endpoint: Endpoint,
     runner: JoinHandle<()>,
@@ -267,6 +296,7 @@ impl Room {
         let local = Member {
             id,
             nick: nick.clone(),
+            profile: RoomProfile::default(),
             streams: Vec::new(),
         };
         let (tx, inbox) = mpsc::channel(QUEUE);
@@ -293,6 +323,7 @@ impl Room {
             rx,
             announced: Vec::new(),
             announced_nick: nick,
+            announced_profile: RoomProfile::default(),
             invite,
             endpoint,
             runner,
@@ -402,6 +433,7 @@ impl Room {
             rx,
             announced: Vec::new(),
             announced_nick: nick,
+            announced_profile: RoomProfile::default(),
             invite,
             endpoint,
             runner,
@@ -453,20 +485,35 @@ impl Room {
         self.endpoint.close().await;
     }
 
-    pub fn publish(&mut self, streams: Vec<LiveStream>, nick: &str) {
+    pub fn publish(
+        &mut self,
+        streams: Vec<LiveStream>,
+        nick: &str,
+        profile: &RoomProfile,
+        images: &ProfileImages,
+    ) {
         let new_nick = (nick != self.announced_nick).then(|| nick.to_owned());
-        if (streams != self.announced || new_nick.is_some())
+        let new_profile = (profile != &self.announced_profile).then(|| profile.clone());
+        if (streams != self.announced || new_nick.is_some() || new_profile.is_some())
             && self
                 .tx
                 .try_send(Command::Publish {
                     streams: streams.clone(),
                     nick: new_nick,
+                    images: (profile.images != self.announced_profile.images)
+                        .then(|| images.clone()),
+                    profile: new_profile,
                 })
                 .is_ok()
         {
             self.announced = streams;
             self.announced_nick = nick.to_owned();
+            self.announced_profile.clone_from(profile);
         }
+    }
+
+    pub fn request_profile(&self, member: Uuid) -> bool {
+        self.tx.try_send(Command::ViewProfile { member }).is_ok()
     }
 
     pub fn route(&self, to: Uuid, message: PeerMessage) -> Result<()> {
@@ -623,6 +670,7 @@ async fn bind(lan: bool, owner: Option<&RoomOwner>, log: &Diagnostics) -> Result
 
 struct Participant {
     member: Member,
+    images: ProfileImages,
     outbox: mpsc::Sender<RoomEvent>,
 }
 
@@ -652,6 +700,7 @@ async fn serve(
         local_id,
         Participant {
             member: local,
+            images: ProfileImages::default(),
             outbox,
         },
     )]);
@@ -684,7 +733,7 @@ async fn serve(
                 match event {
                     Some(Remote::Join { id, nick, outbox }) => {
                         if outbox.try_send(RoomEvent::Welcome { id, title: title.clone() }).is_ok() {
-                            people.insert(id, Participant { member: Member { id, nick, streams: Vec::new() }, outbox });
+                            people.insert(id, Participant { images: ProfileImages::default(), member: Member { id, nick, profile: RoomProfile::default(), streams: Vec::new() }, outbox });
                             log.info("sala", "Um participante entrou.");
                             true
                         } else { false }
@@ -713,7 +762,24 @@ fn apply(people: &mut BTreeMap<Uuid, Participant>, sender: Uuid, command: Comman
     }
     match command {
         Command::Ignored => false,
-        Command::Publish { mut streams, nick } => {
+        Command::ViewProfile { member } => {
+            if let Some(participant) = people.get(&member)
+                && let Some(version) = participant.member.profile.images
+            {
+                let _ = people[&sender].outbox.try_send(RoomEvent::ProfileImages {
+                    member,
+                    version,
+                    images: participant.images.clone(),
+                });
+            }
+            false
+        }
+        Command::Publish {
+            mut streams,
+            nick,
+            profile,
+            images,
+        } => {
             streams.truncate(MAX_STREAMS_PER_MEMBER);
             for stream in &mut streams {
                 stream.title =
@@ -731,6 +797,21 @@ fn apply(people: &mut BTreeMap<Uuid, Participant>, sender: Uuid, command: Comman
             {
                 member.nick = nick;
                 changed = true;
+            }
+            if let Some(mut profile) = profile {
+                profile.normalize();
+                if profile.images != member.profile.images {
+                    let mut images = images.unwrap_or_default();
+                    images.normalize();
+                    if images.empty() {
+                        profile.images = None;
+                    }
+                    participant.images = images;
+                }
+                if profile != member.profile {
+                    member.profile = profile;
+                    changed = true;
+                }
             }
             member.streams = streams;
             changed
@@ -757,7 +838,17 @@ fn apply(people: &mut BTreeMap<Uuid, Participant>, sender: Uuid, command: Comman
 }
 
 fn publish_members(people: &mut BTreeMap<Uuid, Participant>) -> bool {
-    let members: Vec<_> = people.values().map(|peer| peer.member.clone()).collect();
+    let mut members: Vec<_> = people.values().map(|peer| peer.member.clone()).collect();
+    // Preserve the original frame limit for clients running older versions.
+    if serde_json::to_vec(&RoomEvent::State {
+        members: members.clone(),
+    })
+    .is_ok_and(|data| data.len() > MAX_FRAME)
+    {
+        for member in &mut members {
+            member.profile = RoomProfile::default();
+        }
+    }
     people.retain(|_, peer| {
         peer.outbox
             .try_send(RoomEvent::State {
@@ -886,6 +977,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn profiles_publish_metadata_and_send_images_only_to_the_requester() -> Result<()> {
+        let log = Diagnostics::default();
+        let mut host = Room::create("Sala".into(), "Bia".into(), true, log.clone()).await?;
+        let mut guest = Room::join(host.invite_link()?, "Gabi".into(), true, log).await?;
+        let id = guest.id;
+        let version = Uuid::new_v4();
+        let images = ProfileImages::new(Some(b"avatar"), Some(b"banner"));
+        let mut profile = RoomProfile {
+            images: Some(version),
+            ..Default::default()
+        };
+        profile.style.bio = "a".repeat(crate::profile::BIO_LIMIT + 1);
+        profile.style.font = crate::profile::NickFont::Monospace;
+        profile.style.color = Some([25, 150, 90]);
+        guest.publish(Vec::new(), "Gabi", &profile, &images);
+        let state = next(&mut host, |event| matches!(event, RoomEvent::State { members }
+            if members.iter().any(|member| member.id == id && member.profile.images == Some(version)))).await;
+        let RoomEvent::State { members } = state else {
+            unreachable!()
+        };
+        let stored = &members
+            .iter()
+            .find(|member| member.id == id)
+            .unwrap()
+            .profile;
+        assert_eq!(stored.style.bio.chars().count(), crate::profile::BIO_LIMIT);
+        assert_eq!(stored.style.font, profile.style.font);
+        assert_eq!(stored.style.color, profile.style.color);
+        assert!(host.request_profile(id));
+        let response = next(&mut host, |event| {
+            matches!(event, RoomEvent::ProfileImages { member, version: image_version, .. }
+            if *member == id && *image_version == version)
+        })
+        .await;
+        assert!(
+            matches!(response, RoomEvent::ProfileImages { images: received, .. } if received == images)
+        );
+        assert!(
+            !std::iter::from_fn(|| guest.event())
+                .any(|event| matches!(event, RoomEvent::ProfileImages { .. }))
+        );
+        guest.publish(
+            Vec::new(),
+            "Gabi",
+            &RoomProfile::default(),
+            &ProfileImages::default(),
+        );
+        next(&mut host, |event| {
+            matches!(event, RoomEvent::State { members }
+            if members.iter().any(|member| member.id == id && member.profile.is_default()))
+        })
+        .await;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn one_link_shows_existing_and_new_broadcasts_and_routes_only_to_the_target() -> Result<()>
     {
         let log = Diagnostics::default();
@@ -896,7 +1043,12 @@ mod tests {
             title: "Tela".into(),
             revision: 0,
         };
-        host.publish(vec![first.clone()], "Lia");
+        host.publish(
+            vec![first.clone()],
+            "Lia",
+            &RoomProfile::default(),
+            &ProfileImages::default(),
+        );
         next(&mut host, |packet| matches!(packet, RoomEvent::State { members, .. } if members[0].streams.contains(&first))).await;
         let mut ana = Room::join(link.clone(), "Ana".into(), true, log.clone()).await?;
         let mut bia = Room::join(link, "Bia".into(), true, log).await?;
@@ -907,7 +1059,12 @@ mod tests {
             title: "Filme".into(),
             revision: 0,
         };
-        ana.publish(vec![second.clone()], "Ana");
+        ana.publish(
+            vec![second.clone()],
+            "Ana",
+            &RoomProfile::default(),
+            &ProfileImages::default(),
+        );
         next(&mut bia, |packet| matches!(packet, RoomEvent::State { members, .. } if members.iter().any(|item| item.id == ana.id && item.streams.contains(&second)))).await;
 
         let request = Uuid::new_v4();
@@ -943,7 +1100,12 @@ mod tests {
         let mut guest = Room::join(link, "Ana".into(), true, log).await?;
         assert!(host.bookmark().same_room(&guest.bookmark()));
         assert!(!guest.bookmark().owned());
-        guest.publish(Vec::new(), "Bia");
+        guest.publish(
+            Vec::new(),
+            "Bia",
+            &RoomProfile::default(),
+            &ProfileImages::default(),
+        );
         next(&mut host, |event| {
             matches!(event, RoomEvent::State { members, .. }
             if members.iter().any(|member| member.id == guest.id && member.nick == "Bia"))

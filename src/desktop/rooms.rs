@@ -13,17 +13,19 @@ use uuid::Uuid;
 
 use crate::{
     Answer, Host, Invitation, Remove, Status, answer, invite_stream,
-    preferences::{read_config, write_config},
+    preferences::{Preferences, read_config, write_config},
+    profile::{ASSET_BYTES, Profile, ProfileImages, RoomProfile, decode_image},
     remove,
     room::{LiveStream, PeerMessage, RecentRoom, Room, RoomEvent, StreamKey},
     stop,
 };
 
 use super::{
+    avatar::{self, ImageCache},
     code_edit,
     cues::{Cue, Cues},
     primary_button,
-    style::{Icon, icon, palette},
+    style::{Icon, icon, palette, popup},
     watch::{WatchEvent, WatchGrid},
 };
 
@@ -33,7 +35,9 @@ const RECENT_FILE: &str = "salas.json";
 
 pub(super) struct Live {
     pub key: StreamKey,
-    pub name: String,
+    pub nick: String,
+    pub title: String,
+    pub profile: Profile,
     revision: u64,
 }
 
@@ -89,6 +93,40 @@ enum RoomTarget {
     Recent(RecentRoom),
 }
 
+#[derive(Default)]
+struct PublishedProfile {
+    avatar: Option<Vec<u8>>,
+    banner: Option<Vec<u8>>,
+    profile: RoomProfile,
+    images: ProfileImages,
+}
+
+impl PublishedProfile {
+    fn update(&mut self, preferences: &Preferences) {
+        self.profile.style.clone_from(&preferences.profile);
+        if self.avatar != preferences.avatar || self.banner != preferences.banner {
+            self.avatar.clone_from(&preferences.avatar);
+            self.banner.clone_from(&preferences.banner);
+            self.images = ProfileImages::new(self.avatar.as_deref(), self.banner.as_deref());
+            self.profile.avatar = self
+                .avatar
+                .as_deref()
+                .and_then(avatar::thumbnail)
+                .and_then(|thumb| ProfileImages::new(Some(&thumb), None).avatar);
+            self.profile.images = (!self.images.empty()).then(Uuid::new_v4);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ProfileCard {
+    member: Option<Uuid>,
+    requested: Option<(Uuid, Instant)>,
+    assets: Option<(Uuid, ProfileImages)>,
+    avatar: ImageCache,
+    banner: ImageCache,
+}
+
 pub struct Rooms {
     host: Arc<Host>,
     runtime: Handle,
@@ -96,6 +134,9 @@ pub struct Rooms {
     rx: mpsc::Receiver<(Uuid, Task)>,
     generation: Uuid,
     room: Option<Room>,
+    profile: PublishedProfile,
+    profile_card: ProfileCard,
+    avatars: HashMap<Uuid, ImageCache>,
     recent: Vec<RecentRoom>,
     cues: Cues,
     heard_viewers: HashMap<(Uuid, Uuid), Instant>,
@@ -124,6 +165,9 @@ impl Rooms {
             rx,
             generation: Uuid::new_v4(),
             room: None,
+            profile: PublishedProfile::default(),
+            profile_card: ProfileCard::default(),
+            avatars: HashMap::new(),
             recent,
             cues,
             heard_viewers: HashMap::new(),
@@ -206,6 +250,8 @@ impl Rooms {
 
     pub fn close_room(&mut self, ctx: &egui::Context, watch: &mut WatchGrid) {
         let room = self.room.take();
+        self.profile_card = ProfileCard::default();
+        self.avatars.clear();
         if let Some(room) = room.as_ref().filter(|room| room.creator) {
             let bookmark = room.bookmark();
             let mut recent = self.recent.clone();
@@ -240,9 +286,7 @@ impl Rooms {
         ctx: &egui::Context,
         status: &Status,
         watch: &mut WatchGrid,
-        nick: &str,
-        auto_watch: bool,
-        room_sounds: bool,
+        preferences: &Preferences,
     ) {
         self.prune_transmissions(status);
         while let Ok((generation, task)) = self.rx.try_recv() {
@@ -252,6 +296,10 @@ impl Rooms {
             watch.take_events();
             return;
         };
+        let nick = preferences.nick.as_str();
+        let auto_watch = preferences.auto_watch;
+        let room_sounds = preferences.room_sounds;
+        self.profile.update(preferences);
         room.publish(
             status
                 .broadcasts
@@ -263,6 +311,8 @@ impl Rooms {
                 })
                 .collect(),
             nick,
+            &self.profile.profile,
+            &self.profile.images,
         );
         let mut events = Vec::new();
         while let Some(event) = room.event() {
@@ -289,6 +339,20 @@ impl Rooms {
                         room.members = members;
                     }
                     self.reconcile(ctx, status, watch);
+                }
+                RoomEvent::ProfileImages {
+                    member,
+                    version,
+                    images,
+                } => {
+                    if self.profile_card.member == Some(member)
+                        && self
+                            .profile_card
+                            .requested
+                            .is_some_and(|(expected, _)| expected == version)
+                    {
+                        self.profile_card.assets = Some((version, images));
+                    }
                 }
                 RoomEvent::Peer { from, message } => {
                     self.peer_message(ctx, from, message, watch, nick, status)
@@ -472,7 +536,9 @@ impl Rooms {
                         owner: member.id,
                         stream: stream.id,
                     },
-                    name: format!("{} · {}", member.nick, stream.title),
+                    nick: member.nick.clone(),
+                    title: stream.title.clone(),
+                    profile: member.profile.style.clone(),
                     revision: stream.revision,
                 })
             })
@@ -913,49 +979,163 @@ impl Rooms {
         }
     }
 
-    pub fn sidebar(&mut self, ui: &mut egui::Ui, watch: &mut WatchGrid) {
+    pub fn header(&mut self, ui: &mut egui::Ui, watch: &mut WatchGrid) {
         let Some(room) = &self.room else {
             return;
         };
-        if ui.button("‹  Sair da sala").clicked() {
-            self.close_room(ui.ctx(), watch);
-            return;
-        }
-        ui.add_space(14.0);
-        ui.add(
-            egui::Label::new(
-                RichText::new(&room.title)
-                    .heading()
-                    .strong()
-                    .color(palette(ui.ctx()).accent),
-            )
-            .wrap(),
-        );
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(RichText::new("Participantes").strong());
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                let mut members: Vec<_> = room.members.iter().collect();
-                members.sort_by_cached_key(|member| {
-                    (member.id != room.id, member.nick.to_lowercase())
+        let mut leave = false;
+        ui.horizontal(|ui| {
+            leave = ui.button("‹  Sair da sala").clicked();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let trigger = icon(ui, Icon::Participants, "Participantes da sala", false);
+                popup(ui, &trigger, false, |ui| {
+                    ui.set_width(250.0);
+                    ui.heading(format!("Participantes ({})", room.members.len()));
+                    ui.separator();
+                    self.avatars
+                        .retain(|id, _| room.members.iter().any(|member| member.id == *id));
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            let mut members: Vec<_> = room.members.iter().collect();
+                            members.sort_by_cached_key(|member| {
+                                (member.id != room.id, member.nick.to_lowercase())
+                            });
+                            for member in members {
+                                ui.push_id(member.id, |ui| {
+                                    let photo = member.profile.avatar_bytes();
+                                    let row = ui
+                                        .horizontal(|ui| {
+                                            let photo = avatar::show(
+                                                ui,
+                                                &member.nick,
+                                                photo.as_deref(),
+                                                self.avatars.entry(member.id).or_default(),
+                                                30.0,
+                                                egui::Sense::click(),
+                                            );
+                                            let name = ui.add(
+                                                egui::Label::new(
+                                                    member
+                                                        .profile
+                                                        .style
+                                                        .nick_text(&member.nick)
+                                                        .strong(),
+                                                )
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            );
+                                            if member.id == room.id {
+                                                ui.weak("Você");
+                                            }
+                                            photo.union(name)
+                                        })
+                                        .inner;
+                                    if row.clicked() {
+                                        self.profile_card = ProfileCard {
+                                            member: Some(member.id),
+                                            ..Default::default()
+                                        };
+                                        ui.memory_mut(|memory| memory.close_popup());
+                                    }
+                                });
+                            }
+                        });
                 });
-                for member in members {
-                    ui.horizontal(|ui| {
-                        let (dot, _) =
-                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot.center(), 3.0, palette(ui.ctx()).accent);
-                        ui.add(egui::Label::new(&member.nick).truncate())
-                            .on_hover_text(&member.nick);
-                        if member.id == room.id {
-                            ui.weak("Você");
-                        }
-                    });
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&room.title)
+                                .strong()
+                                .color(palette(ui.ctx()).accent),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+        });
+        if leave {
+            self.close_room(ui.ctx(), watch);
+        }
+        self.show_error(ui);
+    }
+
+    pub fn mini_profile(&mut self, ctx: &egui::Context) {
+        let (Some(room), Some(id)) = (&self.room, self.profile_card.member) else {
+            return;
+        };
+        let Some(member) = room.members.iter().find(|member| member.id == id) else {
+            self.profile_card = ProfileCard::default();
+            return;
+        };
+        let card = &mut self.profile_card;
+        let images = if id == room.id {
+            Some(&self.profile.images)
+        } else if let Some(version) = member.profile.images {
+            if card
+                .assets
+                .as_ref()
+                .is_none_or(|(current, _)| *current != version)
+                && card.requested.is_none_or(|(current, time)| {
+                    current != version || time.elapsed() >= Duration::from_secs(3)
+                })
+                && room.request_profile(id)
+            {
+                card.requested = Some((version, Instant::now()));
+            }
+            card.assets
+                .as_ref()
+                .filter(|(current, _)| *current == version)
+                .map(|(_, images)| images)
+        } else {
+            None
+        };
+        let photo = images
+            .and_then(|images| decode_image(images.avatar.as_ref()?, ASSET_BYTES))
+            .or_else(|| member.profile.avatar_bytes());
+        let banner = images.and_then(|images| decode_image(images.banner.as_ref()?, ASSET_BYTES));
+        let mut open = true;
+        egui::Window::new("Perfil")
+            .id(egui::Id::new("room-member-profile"))
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 78.0))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(294.0);
+                if let Some(texture) = card.banner.texture(ui, banner.as_deref()) {
+                    ui.image((texture, Vec2::new(294.0, 98.0)));
+                    ui.add_space(7.0);
+                }
+                ui.horizontal(|ui| {
+                    avatar::show(
+                        ui,
+                        &member.nick,
+                        photo.as_deref(),
+                        &mut card.avatar,
+                        56.0,
+                        egui::Sense::hover(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            member
+                                .profile
+                                .style
+                                .nick_text(&member.nick)
+                                .size(18.0)
+                                .strong(),
+                        )
+                        .wrap(),
+                    );
+                });
+                if !member.profile.style.bio.is_empty() {
+                    ui.separator();
+                    ui.add(egui::Label::new(&member.profile.style.bio).wrap());
                 }
             });
-        self.show_error(ui);
+        if !open {
+            self.profile_card = ProfileCard::default();
+        }
     }
 
     fn show_error(&mut self, ui: &mut egui::Ui) {

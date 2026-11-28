@@ -146,6 +146,7 @@ pub enum Icon {
     Broadcast,
     StopBroadcast,
     Settings,
+    Participants,
     Pip,
     Focus,
     Grid,
@@ -177,8 +178,13 @@ pub fn control_icon(
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     let p = palette(ui.ctx());
     if response.hovered() || response.has_focus() || highlighted {
-        ui.painter()
-            .rect_filled(response.rect.shrink(1.0), 13.0, p.surface);
+        if matches!(shape, Icon::Send) {
+            ui.painter()
+                .circle_filled(response.rect.center(), 13.0, p.surface);
+        } else {
+            ui.painter()
+                .rect_filled(response.rect.shrink(1.0), 13.0, p.surface);
+        }
     }
     let color = if matches!(shape, Icon::StopBroadcast) {
         p.red
@@ -285,14 +291,16 @@ fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             ));
         }
         Icon::Send => {
-            path(&[
-                (14.7, 1.6),
-                (9.7, 14.4),
-                (6.9, 8.8),
-                (1.3, 6.2),
-                (14.7, 1.6),
-            ]);
-            path(&[(6.9, 8.8), (14.7, 1.6)]);
+            let tip = (13.9, 2.3);
+            let fold = (6.2, 9.5);
+            path(&[tip, (9.0, 15.0), fold, (0.9, 6.9), tip]);
+            path(&[fold, tip]);
+        }
+        Icon::Participants => {
+            painter.circle_stroke(pos(6.0, 5.5), 2.35, stroke);
+            painter.circle_stroke(pos(12.0, 6.3), 1.7, stroke);
+            curve([(1.4, 13.5), (2.0, 8.7), (10.0, 8.7), (10.6, 13.5)]);
+            curve([(10.1, 10.0), (12.5, 9.1), (14.6, 10.1), (15.0, 13.5)]);
         }
         Icon::WindowMaximize => outline(3.0, 3.0, 10.0, 10.0, 1.5),
         Icon::WindowRestore => {

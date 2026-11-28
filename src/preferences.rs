@@ -96,6 +96,8 @@ impl Theme {
 pub struct Preferences {
     pub nick: String,
     pub avatar: Option<Vec<u8>>,
+    pub banner: Option<Vec<u8>>,
+    pub profile: crate::profile::Profile,
     pub turn: Option<String>,
     pub hardware: bool,
     pub opus: OpusSettings,
@@ -112,6 +114,8 @@ impl Default for Preferences {
         Self {
             nick: String::new(),
             avatar: None,
+            banner: None,
+            profile: Default::default(),
             turn: None,
             hardware: true,
             opus: OpusSettings::default(),
@@ -129,6 +133,7 @@ impl Preferences {
     pub fn load() -> Self {
         let mut settings: Self = read_config("config.json");
         settings.nick = signal::nickname(&settings.nick).unwrap_or_default();
+        settings.profile.normalize();
         settings.opus.kbps = settings.opus.kbps.clamp(24, 256);
         settings.log_directory = settings.log_directory.filter(|path| path.is_absolute());
         settings

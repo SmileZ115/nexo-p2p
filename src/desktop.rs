@@ -23,6 +23,7 @@ use uuid::Uuid;
 use crate::{
     Capture, Host, SourceChange, Start, Status, audio, camera, cancel_capture, display, media,
     preferences::{OpusMode, Preferences, Theme, VideoEncoder},
+    profile::{BIO_LIMIT, NickFont},
     quality::{self, Performance},
     signal, start_broadcast, stop_stream,
 };
@@ -30,7 +31,7 @@ use crate::{
 use style::{Icon, bandwidth, icon, palette, popup, stats_header};
 
 enum Event {
-    Avatar(Option<Uuid>, Result<Option<Vec<u8>>>),
+    ProfileImage(Option<Uuid>, avatar::ImageKind, Result<Option<Vec<u8>>>),
     Displays(Vec<display::Display>),
     VideoPrepared(Result<Capture>),
     CameraAvailable(bool),
@@ -69,7 +70,7 @@ struct Desktop {
     nick_input: String,
     avatar_loading: bool,
     avatar_error: Option<String>,
-    avatar_texture: Option<(egui::Id, egui::TextureHandle)>,
+    avatar_texture: avatar::ImageCache,
     sound: AudioChoice,
     sources: Vec<audio::App>,
     source_icons: Vec<Option<egui::TextureHandle>>,
@@ -182,7 +183,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 nick_input: String::new(),
                 avatar_loading: false,
                 avatar_error: None,
-                avatar_texture: None,
+                avatar_texture: avatar::ImageCache::default(),
                 sound: AudioChoice::System,
                 preferences,
                 sources: Vec::new(),
@@ -373,7 +374,7 @@ impl Desktop {
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
-                Event::Avatar(target, result) => {
+                Event::ProfileImage(target, kind, result) => {
                     self.avatar_loading = false;
                     let update =
                         |photo: &mut Option<Vec<u8>>, error: &mut Option<String>| match result {
@@ -388,7 +389,11 @@ impl Desktop {
                         if let Some(settings) =
                             self.settings.as_mut().filter(|settings| settings.id == id)
                         {
-                            update(&mut settings.preferences.avatar, &mut settings.error);
+                            let image = match kind {
+                                avatar::ImageKind::Avatar => &mut settings.preferences.avatar,
+                                avatar::ImageKind::Banner => &mut settings.preferences.banner,
+                            };
+                            update(image, &mut settings.error);
                         }
                     } else if self.preferences.nick.is_empty() {
                         update(&mut self.preferences.avatar, &mut self.avatar_error);
@@ -991,8 +996,12 @@ impl Desktop {
         if let Ok(session) = self.host.session.try_lock() {
             self.status = session.status();
         }
-        self.watch
-            .sync_local(ctx, &self.status.broadcasts, &self.preferences.nick);
+        self.watch.sync_local(
+            ctx,
+            &self.status.broadcasts,
+            &self.preferences.nick,
+            &self.preferences.profile,
+        );
         if self.status.error != self.seen_failure {
             self.seen_failure = self.status.error.clone();
             self.show_failure = self.seen_failure.is_some();
@@ -1009,12 +1018,16 @@ impl Desktop {
         }
     }
 
-    fn choose_avatar(&mut self, ctx: &egui::Context, target: Option<Uuid>) {
+    fn choose_profile_image(
+        &mut self,
+        ctx: &egui::Context,
+        target: Option<Uuid>,
+        kind: avatar::ImageKind,
+    ) {
         self.avatar_loading = true;
-        self.submit(
-            ctx,
-            async move { Event::Avatar(target, avatar::choose().await) },
-        );
+        self.submit(ctx, async move {
+            Event::ProfileImage(target, kind, avatar::choose(kind).await)
+        });
     }
 
     fn identity(&mut self, ctx: &egui::Context) {
@@ -1037,8 +1050,13 @@ impl Desktop {
                 if self.nick_input.is_empty() {
                     input.request_focus();
                 }
-                if avatar::controls(ui, &mut self.preferences.avatar, self.avatar_loading) {
-                    self.choose_avatar(ctx, None);
+                if avatar::controls(
+                    ui,
+                    &mut self.preferences.avatar,
+                    self.avatar_loading,
+                    avatar::ImageKind::Avatar,
+                ) {
+                    self.choose_profile_image(ctx, None, avatar::ImageKind::Avatar);
                 }
                 if let Some(error) = &self.avatar_error {
                     ui.colored_label(ui.visuals().error_fg_color, error);
@@ -1065,45 +1083,51 @@ impl Desktop {
             });
     }
 
-    fn room_sidebar(&mut self, ctx: &egui::Context) {
+    fn room_bars(&mut self, ctx: &egui::Context) {
         let colors = palette(ctx);
-        egui::SidePanel::left("room-sidebar")
-            .exact_width(228.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(colors.mantle)
-                    .stroke(egui::Stroke::new(1.0_f32, colors.border))
-                    .inner_margin(egui::Margin::same(13)),
-            )
+        let frame = egui::Frame::new()
+            .fill(colors.mantle)
+            .stroke(egui::Stroke::new(1.0_f32, colors.border))
+            .inner_margin(egui::Margin::symmetric(12, 5));
+        egui::TopBottomPanel::top("room-header")
+            .frame(frame)
             .show(ctx, |ui| {
-                egui::TopBottomPanel::bottom("room-profile")
-                    .frame(egui::Frame::NONE)
-                    .show_inside(ui, |ui| {
-                        ui.separator();
-                        ui.add_space(5.0);
-                        self.profile_bar(ui);
-                    });
-                self.rooms.sidebar(ui, &mut self.watch);
+                self.rooms.header(ui, &mut self.watch);
             });
+        if self.rooms.active() {
+            egui::TopBottomPanel::bottom("room-profile")
+                .frame(frame)
+                .show(ctx, |ui| self.profile_bar(ui));
+        }
     }
 
     fn profile_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            avatar::show(
+            let photo = avatar::show(
                 ui,
                 &self.preferences.nick,
                 self.preferences.avatar.as_deref(),
                 &mut self.avatar_texture,
-            );
-            let width =
-                (ui.available_width() - 3.0 * (28.0 + ui.spacing().item_spacing.x)).max(0.0);
-            ui.add_sized(
-                [width, 28.0],
-                egui::Label::new(RichText::new(&self.preferences.nick).strong()).truncate(),
+                30.0,
+                egui::Sense::click(),
             )
-            .on_hover_text(&self.preferences.nick);
+            .on_hover_text("Editar perfil");
+            let name = ui
+                .add(
+                    egui::Button::new(
+                        self.preferences
+                            .profile
+                            .nick_text(&self.preferences.nick)
+                            .strong(),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text("Editar perfil");
+            if photo.clicked() || name.clicked() {
+                self.transmit_open = false;
+                self.open_settings(SettingsTab::Profile);
+            }
             let transmit = icon(
                 ui,
                 Icon::Broadcast,
@@ -1113,46 +1137,54 @@ impl Desktop {
             self.capture_menu(ui, &transmit);
             if icon(ui, Icon::Settings, "Configurações", self.settings.is_some()).clicked() {
                 self.transmit_open = false;
-                self.open_settings(&ctx);
+                if self.settings.is_some() {
+                    self.close_settings(&ctx);
+                } else {
+                    self.open_settings(SettingsTab::General);
+                }
             }
             let copied = ui.id().with("convite-copiado");
             let recent = ui
                 .data(|data| data.get_temp::<Instant>(copied))
                 .is_some_and(|time| time.elapsed() < Duration::from_secs(2));
-            if icon(
-                ui,
-                Icon::Send,
-                if recent {
-                    "Convite copiado"
-                } else {
-                    "Copiar convite"
-                },
-                recent,
-            )
-            .clicked()
-                && self.rooms.copy_invite(&ctx)
-            {
+            let label = if recent {
+                "Convite copiado"
+            } else {
+                "Copiar convite"
+            };
+            let invite = style::control_icon(ui, Icon::Send, label, recent);
+            if invite.hovered() {
+                egui::Area::new(invite.id.with("invite-tooltip"))
+                    .order(egui::Order::Tooltip)
+                    .pivot(egui::Align2::CENTER_BOTTOM)
+                    .fixed_pos(invite.rect.center_top() - Vec2::new(0.0, 5.0))
+                    .interactable(false)
+                    .show(&ctx, |ui| {
+                        egui::Frame::popup(ui.style()).show(ui, |ui| {
+                            ui.label(label);
+                        });
+                    });
+            }
+            if invite.clicked() && self.rooms.copy_invite(&ctx) {
                 ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
             }
         });
     }
 
-    fn open_settings(&mut self, ctx: &egui::Context) {
-        if self.settings.is_some() {
-            self.close_settings(ctx);
-        } else {
-            self.settings = Some(Settings {
+    fn open_settings(&mut self, tab: SettingsTab) {
+        self.settings
+            .get_or_insert_with(|| Settings {
                 id: Uuid::new_v4(),
                 preferences: self.preferences.clone(),
-                tab: SettingsTab::default(),
+                tab,
                 log_input: self
                     .preferences
                     .log_directory
                     .as_ref()
                     .map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
                 error: None,
-            });
-        }
+            })
+            .tab = tab;
     }
 
     fn capture_menu(&mut self, ui: &mut egui::Ui, button: &egui::Response) {
@@ -1212,7 +1244,7 @@ impl Desktop {
         let mut open = true;
         let mut saved = false;
         let mut prepare_report = false;
-        let mut choose_avatar = false;
+        let mut choose_image = None;
         egui::Window::new("Configurações")
             .open(&mut open)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
@@ -1263,7 +1295,33 @@ impl Desktop {
                         ui.label(RichText::new("Nick").strong());
                         ui.add(egui::TextEdit::singleline(&mut settings.preferences.nick)
                             .char_limit(24).desired_width(280.0));
-                        choose_avatar = avatar::controls(ui, &mut settings.preferences.avatar, self.avatar_loading);
+                        ui.label("Fonte do nick");
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut settings.preferences.profile.font, NickFont::Proportional, "Proporcional");
+                            ui.selectable_value(&mut settings.preferences.profile.font, NickFont::Monospace, "Monoespaçada");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Cor do nick");
+                            let default = palette(ctx).text.to_array();
+                            if let Some(color) = &mut settings.preferences.profile.color {
+                                ui.color_edit_button_srgb(color);
+                                if ui.small_button("Usar tema").clicked() { settings.preferences.profile.color = None; }
+                            } else if ui.small_button("Escolher cor").clicked() {
+                                settings.preferences.profile.color = Some([default[0], default[1], default[2]]);
+                            }
+                            ui.label(settings.preferences.profile.nick_text(&settings.preferences.nick).strong());
+                        });
+                        ui.label("Bio");
+                        ui.add(egui::TextEdit::multiline(&mut settings.preferences.profile.bio)
+                            .char_limit(BIO_LIMIT).desired_width(f32::INFINITY).desired_rows(3));
+                        ui.separator();
+                        ui.weak("Sua foto, seu banner e sua bio aparecem para quem estiver na sala.");
+                        if avatar::controls(ui, &mut settings.preferences.avatar, self.avatar_loading, avatar::ImageKind::Avatar) {
+                            choose_image = Some(avatar::ImageKind::Avatar);
+                        }
+                        if avatar::controls(ui, &mut settings.preferences.banner, self.avatar_loading, avatar::ImageKind::Banner) {
+                            choose_image = Some(avatar::ImageKind::Banner);
+                        }
                     }
                     SettingsTab::Audio => {
                         ui.label(RichText::new("Opus · 48 kHz").strong());
@@ -1306,6 +1364,7 @@ impl Desktop {
                         return;
                     };
                     settings.preferences.nick = nick;
+                    settings.preferences.profile.normalize();
                     if let Some(turn) = &mut settings.preferences.turn {
                         *turn = turn.trim().to_owned();
                         if turn.is_empty() {
@@ -1338,9 +1397,9 @@ impl Desktop {
                 }
                 if let Some(error) = &settings.error { ui.colored_label(ui.visuals().error_fg_color, error); }
             });
-        if choose_avatar {
+        if let Some(kind) = choose_image {
             let id = settings.id;
-            self.choose_avatar(ctx, Some(id));
+            self.choose_profile_image(ctx, Some(id), kind);
             return;
         }
         if prepare_report {
@@ -1490,14 +1549,8 @@ impl eframe::App for Desktop {
         }
         self.poll(ctx);
         self.watch.update(ctx);
-        self.rooms.sync(
-            ctx,
-            &self.status,
-            &mut self.watch,
-            &self.preferences.nick,
-            self.preferences.auto_watch,
-            self.preferences.room_sounds,
-        );
+        self.rooms
+            .sync(ctx, &self.status, &mut self.watch, &self.preferences);
         if !self.rooms.active() {
             self.transmit_open = false;
         }
@@ -1506,7 +1559,7 @@ impl eframe::App for Desktop {
         }
         if !self.watch.fullscreen() {
             if self.rooms.active() {
-                self.room_sidebar(ctx);
+                self.room_bars(ctx);
             }
             if let Some(error) = self.seen_failure.as_ref().filter(|_| self.show_failure) {
                 egui::TopBottomPanel::bottom("capture-error").show(ctx, |ui| {
@@ -1534,6 +1587,9 @@ impl eframe::App for Desktop {
                 }
             });
         self.watch.show_pip(ctx);
+        if !self.watch.fullscreen() {
+            self.rooms.mini_profile(ctx);
+        }
         self.local_actions(ctx);
         if self.transmit_open {
             self.transmit_window(ctx);

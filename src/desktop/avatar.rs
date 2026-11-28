@@ -1,17 +1,45 @@
 use std::{
     fs::File,
-    io::{BufReader, Cursor, Read},
+    io::{Cursor, Read},
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
+use crate::profile::{ASSET_BYTES, AVATAR_BYTES};
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
+use image::{
+    AnimationDecoder, Frame, ImageDecoder, ImageFormat, RgbaImage, codecs::gif,
+    imageops::FilterType,
+};
 
-const SIZE: u32 = 96;
 const MAX_BYTES: u64 = 12 * 1024 * 1024;
+const MAX_FRAMES: usize = 48;
 
-pub(super) async fn choose() -> Result<Option<Vec<u8>>> {
-    let Some(path) = choose_file().await? else {
+#[derive(Clone, Copy)]
+pub(super) enum ImageKind {
+    Avatar,
+    Banner,
+}
+
+impl ImageKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Avatar => "Escolher foto de perfil",
+            Self::Banner => "Escolher banner de perfil",
+        }
+    }
+
+    fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Avatar => (96, 96),
+            Self::Banner => (384, 128),
+        }
+    }
+}
+
+pub(super) async fn choose(kind: ImageKind) -> Result<Option<Vec<u8>>> {
+    let Some(path) = choose_file(kind).await? else {
         return Ok(None);
     };
     tokio::task::spawn_blocking(move || {
@@ -21,102 +49,265 @@ pub(super) async fn choose() -> Result<Option<Vec<u8>>> {
             .read_to_end(&mut data)?;
         ensure!(
             data.len() as u64 <= MAX_BYTES,
-            "Escolha um PNG de até 12 MB."
+            "Escolha uma imagem de até 12 MB."
         );
-        let mut reader = image::ImageReader::with_format(
-            BufReader::new(Cursor::new(data)),
-            image::ImageFormat::Png,
-        );
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(80 * 1024 * 1024);
-        reader.limits(limits);
-        let mut photo = reader
-            .decode()
-            .context("Não foi possível abrir o PNG de até 4096 × 4096.")?
-            .resize_to_fill(SIZE, SIZE, image::imageops::FilterType::Triangle)
-            .into_rgba8();
-        let radius = SIZE as f32 / 2.0;
-        for (x, y, pixel) in photo.enumerate_pixels_mut() {
-            let distance = (x as f32 + 0.5 - radius).hypot(y as f32 + 0.5 - radius);
-            pixel.0[3] = (f32::from(pixel.0[3]) * (radius - distance).clamp(0.0, 1.0)) as u8;
+        let (width, height) = kind.dimensions();
+        let format = image::guess_format(&data)?;
+        let limits = limits(4096, 80 * 1024 * 1024);
+        if format == ImageFormat::Gif {
+            let mut decoder = gif::GifDecoder::new(Cursor::new(data))?;
+            decoder.set_limits(limits)?;
+            let frames = decoder
+                .into_frames()
+                .take(MAX_FRAMES)
+                .map(|frame| {
+                    let frame = frame?;
+                    let resized = crop(frame.buffer(), width, height, kind);
+                    Ok(Frame::from_parts(resized, 0, 0, frame.delay()))
+                })
+                .collect::<image::ImageResult<Vec<_>>>()?;
+            return encode_gif(&frames).map(Some);
         }
-        let mut encoded = Cursor::new(Vec::new());
-        photo.write_to(&mut encoded, image::ImageFormat::Png)?;
-        Ok(Some(encoded.into_inner()))
+        let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
+        reader.limits(limits);
+        let photo = reader
+            .decode()
+            .context("Não foi possível abrir a imagem de perfil.")?
+            .into_rgba8();
+        bounded_png(crop(&photo, width, height, kind), ASSET_BYTES).map(Some)
     })
     .await?
 }
 
-pub(super) fn controls(ui: &mut egui::Ui, photo: &mut Option<Vec<u8>>, busy: bool) -> bool {
+fn limits(side: u32, bytes: u64) -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(side);
+    limits.max_image_height = Some(side);
+    limits.max_alloc = Some(bytes);
+    limits
+}
+
+fn crop(image: &RgbaImage, width: u32, height: u32, kind: ImageKind) -> RgbaImage {
+    let mut image = image::DynamicImage::ImageRgba8(image.clone())
+        .resize_to_fill(width, height, FilterType::Triangle)
+        .into_rgba8();
+    if matches!(kind, ImageKind::Avatar) {
+        let radius = width as f32 / 2.0;
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            let distance = (x as f32 + 0.5 - radius).hypot(y as f32 + 0.5 - radius);
+            pixel.0[3] = (f32::from(pixel.0[3]) * (radius - distance).clamp(0.0, 1.0)) as u8;
+        }
+    }
+    image
+}
+
+fn bounded_png(mut image: RgbaImage, limit: usize) -> Result<Vec<u8>> {
+    loop {
+        let mut encoded = Cursor::new(Vec::new());
+        image.write_to(&mut encoded, ImageFormat::Png)?;
+        let bytes = encoded.into_inner();
+        if bytes.len() <= limit {
+            return Ok(bytes);
+        }
+        let (width, height) = image.dimensions();
+        ensure!(
+            width > 4 && height > 4,
+            "A imagem de perfil é grande demais."
+        );
+        image =
+            image::imageops::resize(&image, width * 3 / 4, height * 3 / 4, FilterType::Triangle);
+    }
+}
+
+fn encode_gif(frames: &[Frame]) -> Result<Vec<u8>> {
+    let first = frames.first().context("O GIF não contém quadros.")?;
+    let (mut width, mut height) = first.buffer().dimensions();
+    loop {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = gif::GifEncoder::new_with_speed(&mut bytes, 15);
+            encoder.set_repeat(gif::Repeat::Infinite)?;
+            for frame in frames {
+                let raster =
+                    image::imageops::resize(frame.buffer(), width, height, FilterType::Triangle);
+                encoder.encode_frame(Frame::from_parts(raster, 0, 0, frame.delay()))?;
+            }
+        }
+        if bytes.len() <= ASSET_BYTES {
+            return Ok(bytes);
+        }
+        ensure!(
+            width > 8 && height > 8,
+            "O GIF ultrapassa o limite do perfil."
+        );
+        width = width * 3 / 4;
+        height = height * 3 / 4;
+    }
+}
+
+pub(super) fn thumbnail(data: &[u8]) -> Option<Vec<u8>> {
+    let photo = decode(data, 1).ok()?.into_iter().next()?.into_buffer();
+    bounded_png(image::imageops::thumbnail(&photo, 32, 32), AVATAR_BYTES).ok()
+}
+
+fn decode(data: &[u8], count: usize) -> Result<Vec<Frame>> {
+    ensure!(data.len() <= ASSET_BYTES, "Imagem de perfil grande demais.");
+    let format = image::guess_format(data)?;
+    let limits = limits(384, 2 * 1024 * 1024);
+    if format == ImageFormat::Gif {
+        let mut decoder = gif::GifDecoder::new(Cursor::new(data))?;
+        decoder.set_limits(limits)?;
+        return Ok(decoder
+            .into_frames()
+            .take(count)
+            .collect::<image::ImageResult<_>>()?);
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
+    reader.limits(limits);
+    Ok(vec![Frame::new(reader.decode()?.into_rgba8())])
+}
+
+pub(super) fn controls(
+    ui: &mut egui::Ui,
+    image: &mut Option<Vec<u8>>,
+    busy: bool,
+    kind: ImageKind,
+) -> bool {
     ui.horizontal(|ui| {
+        let noun = match kind {
+            ImageKind::Avatar => "foto",
+            ImageKind::Banner => "banner",
+        };
         let choose = ui
             .add_enabled(
                 !busy,
-                egui::Button::new(if photo.is_some() {
-                    "Trocar foto"
+                egui::Button::new(if image.is_some() {
+                    format!("Trocar {noun}")
                 } else {
-                    "Escolher foto (PNG)"
+                    kind.title().to_owned()
                 }),
             )
             .clicked();
         if busy {
             ui.spinner();
-        } else if photo.is_some() && ui.small_button("Remover foto").clicked() {
-            *photo = None;
+        } else if image.is_some() && ui.small_button(format!("Remover {noun}")).clicked() {
+            *image = None;
         }
         choose
     })
     .inner
 }
 
+#[derive(Default)]
+pub(super) struct ImageCache {
+    key: Option<egui::Id>,
+    frames: Vec<(Duration, egui::ColorImage)>,
+    start: Option<Instant>,
+    texture: Option<egui::TextureHandle>,
+    shown: usize,
+}
+
+impl ImageCache {
+    pub fn texture(&mut self, ui: &egui::Ui, data: Option<&[u8]>) -> Option<egui::TextureId> {
+        let key = data.map(egui::Id::new);
+        if self.key != key {
+            *self = Self {
+                key,
+                ..Default::default()
+            };
+            let frames = decode(data?, MAX_FRAMES).ok()?;
+            self.start = Some(Instant::now());
+            self.frames = frames
+                .into_iter()
+                .map(|frame| {
+                    let (numerator, denominator) = frame.delay().numer_denom_ms();
+                    let duration = Duration::from_millis(u64::from(
+                        (numerator / denominator.max(1)).clamp(25, 10_000),
+                    ));
+                    let rgba = frame.into_buffer();
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_raw(),
+                    );
+                    (duration, image)
+                })
+                .collect();
+        }
+        if self.frames.is_empty() {
+            return None;
+        }
+        let mut index = 0;
+        if self.frames.len() > 1 {
+            let total = self
+                .frames
+                .iter()
+                .map(|(delay, _)| delay.as_millis())
+                .sum::<u128>();
+            let mut position = self.start?.elapsed().as_millis() % total;
+            for (i, (duration, _)) in self.frames.iter().enumerate() {
+                if position < duration.as_millis() {
+                    index = i;
+                    ui.ctx().request_repaint_after(Duration::from_millis(
+                        (duration.as_millis() - position) as u64,
+                    ));
+                    break;
+                }
+                position -= duration.as_millis();
+            }
+        }
+        if let Some(texture) = &mut self.texture {
+            if self.shown != index {
+                texture.set(self.frames[index].1.clone(), egui::TextureOptions::LINEAR);
+            }
+        } else {
+            self.texture = Some(ui.ctx().load_texture(
+                "imagem de perfil",
+                self.frames[index].1.clone(),
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        self.shown = index;
+        self.texture.as_ref().map(egui::TextureHandle::id)
+    }
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     nick: &str,
     photo: Option<&[u8]>,
-    cache: &mut Option<(egui::Id, egui::TextureHandle)>,
-) {
-    if let Some(data) = photo {
-        let id = egui::Id::new(data);
-        if cache.as_ref().is_none_or(|(key, _)| *key != id)
-            && let Ok(image) = image::load_from_memory_with_format(data, image::ImageFormat::Png)
-        {
-            let image = image.into_rgba8();
-            let size = [image.width() as usize, image.height() as usize];
-            let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-            *cache = Some((
-                id,
-                ui.ctx()
-                    .load_texture("avatar", color, egui::TextureOptions::LINEAR),
-            ));
-        }
-        if let Some((_, texture)) = cache.as_ref().filter(|(key, _)| *key == id) {
-            ui.image((texture.id(), egui::Vec2::splat(30.0)));
-            return;
-        }
-    } else {
-        *cache = None;
-    }
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::splat(30.0), egui::Sense::hover());
-    let colors = super::style::palette(ui.ctx());
-    ui.painter()
-        .circle_filled(rect.center(), 15.0, colors.surface);
-    if let Some(initial) = nick.chars().next() {
-        ui.painter().text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            initial.to_uppercase().to_string(),
-            egui::FontId::proportional(15.0),
-            colors.text,
+    cache: &mut ImageCache,
+    size: f32,
+    sense: egui::Sense,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), sense);
+    if let Some(texture) = cache.texture(ui, photo) {
+        ui.painter().image(
+            texture,
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
         );
+    } else {
+        let colors = super::style::palette(ui.ctx());
+        ui.painter()
+            .circle_filled(rect.center(), size / 2.0, colors.surface);
+        if let Some(initial) = nick.chars().next() {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                initial.to_uppercase().to_string(),
+                egui::FontId::proportional(size / 2.0),
+                colors.text,
+            );
+        }
     }
+    response
 }
 
 #[cfg(target_os = "linux")]
-pub(super) async fn choose_file() -> Result<Option<PathBuf>> {
+pub(super) async fn choose_file(kind: ImageKind) -> Result<Option<PathBuf>> {
     let request = ashpd::desktop::file_chooser::SelectedFiles::open_file()
-        .title("Escolher foto de perfil")
+        .title(kind.title())
         .modal(true)
         .multiple(false)
         .send()
@@ -130,18 +321,22 @@ pub(super) async fn choose_file() -> Result<Option<PathBuf>> {
 }
 
 #[cfg(windows)]
-pub(super) async fn choose_file() -> Result<Option<PathBuf>> {
-    tokio::task::spawn_blocking(|| {
+pub(super) async fn choose_file(kind: ImageKind) -> Result<Option<PathBuf>> {
+    tokio::task::spawn_blocking(move || {
         use std::{ffi::OsString, mem::size_of, os::windows::ffi::OsStringExt};
         use windows_sys::Win32::UI::Controls::Dialogs::{
             CommDlgExtendedError, GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
             OFN_PATHMUSTEXIST, OPENFILENAMEW,
         };
         let mut path = vec![0_u16; 32_768];
-        let filter: Vec<_> = "Imagem PNG\0*.png\0\0".encode_utf16().collect();
+        let filter: Vec<_> = "Imagens\0*.gif;*.png;*.jpg;*.jpeg;*.webp\0\0"
+            .encode_utf16()
+            .collect();
+        let title: Vec<_> = kind.title().encode_utf16().chain([0]).collect();
         let mut options = OPENFILENAMEW {
             lStructSize: size_of::<OPENFILENAMEW>() as u32,
             lpstrFilter: filter.as_ptr(),
+            lpstrTitle: title.as_ptr(),
             lpstrFile: path.as_mut_ptr(),
             nMaxFile: path.len() as u32,
             Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
@@ -161,4 +356,34 @@ pub(super) async fn choose_file() -> Result<Option<PathBuf>> {
         Ok(Some(PathBuf::from(OsString::from_wide(&path[..len]))))
     })
     .await?
+}
+
+#[test]
+fn preserves_animation_and_builds_a_bounded_avatar_thumbnail() -> Result<()> {
+    let frames = [
+        Frame::from_parts(
+            RgbaImage::from_pixel(96, 96, image::Rgba([255, 0, 0, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(100, 1),
+        ),
+        Frame::from_parts(
+            RgbaImage::from_pixel(96, 96, image::Rgba([0, 0, 255, 255])),
+            0,
+            0,
+            image::Delay::from_numer_denom_ms(120, 1),
+        ),
+    ];
+    let encoded = encode_gif(&frames)?;
+    let decoded = decode(&encoded, MAX_FRAMES)?;
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].delay().numer_denom_ms(), (100, 1));
+    assert_ne!(
+        decoded[0].buffer().get_pixel(48, 48),
+        decoded[1].buffer().get_pixel(48, 48)
+    );
+    let thumbnail = thumbnail(&encoded).context("Missing thumbnail.")?;
+    assert!(thumbnail.len() <= AVATAR_BYTES);
+    assert_eq!(image::guess_format(&thumbnail)?, ImageFormat::Png);
+    Ok(())
 }

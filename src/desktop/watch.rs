@@ -12,6 +12,7 @@ use crate::{
     diagnostics::Diagnostics,
     display::Kind as CaptureKind,
     media::BroadcastStatus,
+    profile::Profile,
     quality::{Resolution, VideoProfile},
     room::StreamKey,
     signal::{Kind, Signal},
@@ -65,6 +66,8 @@ struct Stream {
     id: Uuid,
     remote: Option<Remote>,
     name: String,
+    nick_len: usize,
+    profile: Profile,
     connection: State,
     texture: Option<egui::TextureHandle>,
     volume: u32,
@@ -127,7 +130,13 @@ impl WatchGrid {
         }
     }
 
-    pub fn sync_local(&mut self, ctx: &egui::Context, broadcasts: &[BroadcastStatus], nick: &str) {
+    pub fn sync_local(
+        &mut self,
+        ctx: &egui::Context,
+        broadcasts: &[BroadcastStatus],
+        nick: &str,
+        profile: &Profile,
+    ) {
         self.streams.retain_mut(|stream| {
             let State::Local(status) = &mut stream.connection else {
                 return true;
@@ -138,6 +147,8 @@ impl WatchGrid {
             {
                 **status = current.clone();
                 stream.name = format!("{nick} · {}", current.title);
+                stream.nick_len = nick.len();
+                stream.profile.clone_from(profile);
                 true
             } else {
                 status.preview.set_target(None);
@@ -150,6 +161,8 @@ impl WatchGrid {
                     id: item.id,
                     remote: None,
                     name: format!("{nick} · {}", item.title),
+                    nick_len: nick.len(),
+                    profile: profile.clone(),
                     connection: State::Local(Box::new(item.clone())),
                     texture: None,
                     volume: 0,
@@ -168,7 +181,9 @@ impl WatchGrid {
                 return true;
             };
             if let Some(live) = catalogue.iter().find(|live| live.key == remote.key) {
-                stream.name.clone_from(&live.name);
+                stream.name = format!("{} · {}", live.nick, live.title);
+                stream.nick_len = live.nick.len();
+                stream.profile.clone_from(&live.profile);
                 true
             } else {
                 close(
@@ -193,7 +208,9 @@ impl WatchGrid {
                     key: live.key,
                     request: None,
                 }),
-                name: live.name.clone(),
+                name: format!("{} · {}", live.nick, live.title),
+                nick_len: live.nick.len(),
+                profile: live.profile.clone(),
                 connection: State::Idle,
                 texture: None,
                 volume: 100,
@@ -429,11 +446,8 @@ impl WatchGrid {
                                 .inner_margin(egui::Margin::symmetric(6, 2))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.add_sized(
-                                            Vec2::new(162.0, 26.0),
-                                            egui::Label::new(&stream.name).truncate(),
-                                        )
-                                        .on_hover_text(&stream.name);
+                                        ui.add_sized(Vec2::new(162.0, 26.0), stream.name_label(ui))
+                                            .on_hover_text(&stream.name);
                                         if stream.remote.is_some()
                                             && icon(ui, Icon::Play, "Assistir à transmissão", false)
                                                 .clicked()
@@ -803,12 +817,29 @@ impl Stream {
         }
     }
 
+    fn name_label(&self, ui: &egui::Ui) -> egui::Label {
+        let mut text = egui::text::LayoutJob::default();
+        let (nick, title) = self.name.split_at(self.nick_len);
+        self.profile.nick_text(nick).strong().append_to(
+            &mut text,
+            ui.style(),
+            egui::FontSelection::Default,
+            Align::Center,
+        );
+        RichText::new(title).append_to(
+            &mut text,
+            ui.style(),
+            egui::FontSelection::Default,
+            Align::Center,
+        );
+        egui::Label::new(text).truncate()
+    }
+
     fn heading(&self, ui: &mut egui::Ui) {
         if matches!(self.connection, State::Local(_)) {
             ui.colored_label(palette(ui.ctx()).accent, "Prévia");
         }
-        ui.add(egui::Label::new(RichText::new(&self.name).strong()).truncate())
-            .on_hover_text(&self.name);
+        ui.add(self.name_label(ui)).on_hover_text(&self.name);
     }
 
     fn video(&mut self, ui: &mut egui::Ui, size: Vec2, floating: bool) -> egui::Response {
