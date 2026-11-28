@@ -54,6 +54,7 @@ test("creates an issue without exposing the GitHub token to the client", async (
     assert.equal(response.status, 201);
     assert.equal(authorization, "Bearer github-secret");
     assert.deepEqual(await response.json(), {
+      ok: true,
       issue_number: 42,
       issue_url: "https://github.com/SmileZ115/nexo-p2p/issues/42",
     });
@@ -82,14 +83,12 @@ test("blocks a burst from the same address", async () => {
 test("accepts structured reports without a client token on a public intake", async () => {
   const env = environment();
   delete env.CLIENT_TOKEN;
-  const request = new Request("https://report.example/v1/reports", {
+  const request = new Request("https://report.example/", {
     method: "POST",
     headers: { "cf-connecting-ip": "203.0.113.5" },
     body: JSON.stringify({
-      title: "Relatório do Janjinha",
       description: "A tela ficou preta. @user",
-      version: "0.19.2",
-      system: { os: "linux", architecture: "x86_64", environment: { GPU: ["A | B"] } },
+      meta: { os: "linux", version: "0.19.3", logFile: "A | B.txt" },
       log: "WARN [webrtc] estado=failed",
     }),
   });
@@ -105,7 +104,7 @@ test("accepts structured reports without a client token on a public intake", asy
     assert.equal((await worker.fetch(request, env)).status, 201);
     assert.ok(body.includes("&#64;user"));
     assert.ok(body.includes("| Sistema | linux |"));
-    assert.ok(body.includes("| GPU | A \\| B |"));
+    assert.ok(body.includes("| Arquivo local | A \\| B\\.txt |"));
     assert.ok(body.includes("WARN [webrtc] estado=failed"));
   } finally {
     globalThis.fetch = previous;

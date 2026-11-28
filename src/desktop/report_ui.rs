@@ -9,6 +9,7 @@ use super::{Desktop, Event, open_path, primary_button, style::palette};
 
 pub(super) struct Draft {
     path: PathBuf,
+    title: String,
     description: String,
     state: State,
     file_notice: Option<(bool, String)>,
@@ -25,6 +26,7 @@ impl Draft {
     pub(super) fn new(path: PathBuf) -> Self {
         Self {
             path,
+            title: String::new(),
             description: String::new(),
             state: State::Ready,
             file_notice: None,
@@ -80,6 +82,11 @@ impl Desktop {
             ui.heading("Relatório de diagnóstico");
             ui.label("O envio inclui a descrição, os dados técnicos do sistema e os eventos recentes sanitizados. A issue pode ficar pública.");
             ui.separator();
+            ui.add_enabled(!sending && !sent,
+                egui::TextEdit::singleline(&mut draft.title)
+                    .hint_text("Título curto (opcional)")
+                    .char_limit(120)
+                    .desired_width(f32::INFINITY));
             ui.label(RichText::new("O que aconteceu?").strong());
             ui.add_enabled(!sending && !sent, egui::TextEdit::multiline(&mut draft.description)
                 .hint_text("Descreva o erro e o que você esperava que acontecesse.")
@@ -145,15 +152,18 @@ impl Desktop {
             return;
         }
         if response.inner.0 {
+            let title = draft.title.clone();
             let description = draft.description.clone();
             let path = draft.path.clone();
             draft.state = State::Sending;
             self.submit(ctx, async move {
                 Event::ReportSubmitted(
-                    tokio::task::spawn_blocking(move || report::submit(&description, &path))
-                        .await
-                        .map_err(Into::into)
-                        .and_then(|result| result),
+                    tokio::task::spawn_blocking(move || {
+                        report::submit(&title, &description, &path)
+                    })
+                    .await
+                    .map_err(Into::into)
+                    .and_then(|result| result),
                 )
             });
         }

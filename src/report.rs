@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::Path,
@@ -13,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use ureq::tls::{RootCerts, TlsConfig};
 use url::{Host, Url};
 
+const DEFAULT_ENDPOINT: &str = "https://janjinha-bug-report.arthuuu.workers.dev";
 const RESPONSE_LIMIT: u64 = 16 * 1024;
 const LOG_BUDGET: usize = 36 * 1024;
 const FILE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -25,40 +25,34 @@ pub struct Submitted {
 
 #[derive(Serialize)]
 struct Report {
-    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     description: String,
-    app: &'static str,
-    version: &'static str,
-    system: System,
+    meta: Meta,
     log: String,
 }
 
 #[derive(Serialize)]
-struct System {
+#[serde(rename_all = "camelCase")]
+struct Meta {
     os: &'static str,
-    architecture: &'static str,
-    environment: BTreeMap<&'static str, Vec<String>>,
+    version: &'static str,
+    log_file: String,
 }
 
 #[derive(Deserialize)]
 struct Response {
-    issue_url: String,
-}
-
-fn env_setting(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+    ok: bool,
+    issue_url: Option<String>,
 }
 
 fn endpoint() -> Result<Url> {
-    let raw = env_setting("REPORT_ENDPOINT_URL")
-        .or_else(|| env_setting("JANJINHA_REPORT_API_URL"))
-        .or_else(|| option_env!("REPORT_ENDPOINT_URL").map(str::to_owned))
-        .or_else(|| option_env!("JANJINHA_REPORT_API_URL").map(str::to_owned))
-        .filter(|value| !value.trim().is_empty())
-        .context("O endereço de envio precisa ser configurado em REPORT_ENDPOINT_URL.")?;
-    validate_endpoint(raw.trim())
+    let override_url = std::env::var("REPORT_ENDPOINT_URL").ok();
+    let raw = override_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    validate_endpoint(raw.unwrap_or(DEFAULT_ENDPOINT))
 }
 
 fn validate_endpoint(raw: &str) -> Result<Url> {
@@ -84,13 +78,26 @@ pub fn availability() -> Result<()> {
     endpoint().map(|_| ())
 }
 
-pub fn submit(description: &str, path: &Path) -> Result<Submitted> {
-    let url = endpoint()?;
+pub fn submit(title: &str, description: &str, path: &Path) -> Result<Submitted> {
+    submit_to(&endpoint()?, title, description, path)
+}
+
+fn submit_to(url: &Url, title: &str, description: &str, path: &Path) -> Result<Submitted> {
+    ensure!(
+        !description.trim().is_empty(),
+        "Escreva uma descrição para enviar o relatório."
+    );
     let local = read_local(path)?;
-    write_description(path, &local, description)?;
-    let report = Report::new(description, &local);
-    let token = env_setting("JANJINHA_REPORT_API_TOKEN");
-    post(&url, token.as_deref(), &report)
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("relatorio-janjinha.txt");
+    let report = Report::new(title, description, file_name, &local);
+    ensure!(
+        !report.description.is_empty(),
+        "Escreva uma descrição para enviar o relatório."
+    );
+    post(url, &report)
 }
 
 pub fn save_description(path: &Path, description: &str) -> Result<()> {
@@ -142,7 +149,7 @@ fn write_description(path: &Path, local: &str, description: &str) -> Result<()> 
     result.context("Falha ao atualizar a cópia local do relatório")
 }
 
-fn post(url: &Url, token: Option<&str>, report: &Report) -> Result<Submitted> {
+fn post(url: &Url, report: &Report) -> Result<Submitted> {
     let payload = serde_json::to_vec(report)?;
     ensure!(
         payload.len() < 96 * 1024,
@@ -159,16 +166,13 @@ fn post(url: &Url, token: Option<&str>, report: &Report) -> Result<Submitted> {
         .timeout_global(Some(Duration::from_secs(20)))
         .build()
         .into();
-    let mut request = agent
+    let request = agent
         .post(url.as_str())
         .header("Content-Type", "application/json")
         .header(
             "User-Agent",
             concat!("Janjinha/", env!("CARGO_PKG_VERSION")),
         );
-    if let Some(token) = token {
-        request = request.header("Authorization", &format!("Bearer {token}"));
-    }
     let mut response = request.send(payload.as_slice()).map_err(|_| {
         anyhow!("O serviço de diagnóstico está indisponível ou demorou para responder.")
     })?;
@@ -196,16 +200,24 @@ fn post(url: &Url, token: Option<&str>, report: &Report) -> Result<Submitted> {
         .read_to_string()
         .context("O serviço retornou uma resposta inválida")?;
     let response: Response = serde_json::from_str(&response)
-        .map_err(|_| anyhow!("O serviço não devolveu o link da issue."))?;
-    let issue = Url::parse(&response.issue_url).ok().filter(|url| {
-        url.scheme() == "https"
-            && url.host_str() == Some("github.com")
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.port().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-    });
+        .map_err(|_| anyhow!("O serviço não confirmou o recebimento do relatório."))?;
+    ensure!(
+        response.ok,
+        "O serviço não confirmou o recebimento do relatório."
+    );
+    let issue = response
+        .issue_url
+        .as_deref()
+        .and_then(|link| Url::parse(link).ok())
+        .filter(|url| {
+            url.scheme() == "https"
+                && url.host_str() == Some("github.com")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
     let issue = issue
         .filter(|url| {
             matches!(url.path().split('/').collect::<Vec<_>>().as_slice(),
@@ -219,37 +231,11 @@ fn post(url: &Url, token: Option<&str>, report: &Report) -> Result<Submitted> {
 }
 
 impl Report {
-    fn new(description: &str, contents: &str) -> Self {
+    fn new(title: &str, description: &str, file_name: &str, contents: &str) -> Self {
         let contents = sanitize(contents);
-        let mut environment = BTreeMap::<_, Vec<_>>::new();
-        for line in contents.lines().take(64) {
-            let Some((area, detail)) = log_entry(line) else {
-                continue;
-            };
-            let area = match area {
-                "app" => "Aplicativo",
-                "sistema" => "Sistema",
-                "sessão" => "Sessão gráfica",
-                "hardware" => "Hardware",
-                "ambiente" => "Mídia",
-                "plugins" => "Plugins",
-                "áudio" => "Áudio",
-                "interface" => "Interface",
-                _ => continue,
-            };
-            let entries = environment.entry(area).or_default();
-            let detail = limit_bytes(detail, 380);
-            if entries.len() < 3 && !entries.iter().any(|entry| entry == detail) {
-                entries.push(detail.into());
-            }
-        }
         let mut used = 0;
         let mut logs = Vec::new();
-        for line in contents
-            .lines()
-            .rev()
-            .filter(|line| log_entry(line).is_some())
-        {
+        for line in contents.lines().rev() {
             let line = limit_bytes(line, 650);
             used += line.len() + 1;
             if used > LOG_BUDGET {
@@ -258,26 +244,21 @@ impl Report {
             logs.push(line);
         }
         logs.reverse();
+        let title = sanitize(title);
+        let title = limit_bytes(title.trim(), 120);
         let description = sanitize(description);
+        let log_file = sanitize(file_name);
         Self {
-            title: format!("Relatório do Janjinha {}", env!("CARGO_PKG_VERSION")),
+            title: (!title.is_empty()).then(|| title.to_owned()),
             description: limit_bytes(description.trim(), 6_400).into(),
-            app: "janjinha",
-            version: env!("CARGO_PKG_VERSION"),
-            system: System {
+            meta: Meta {
                 os: std::env::consts::OS,
-                architecture: std::env::consts::ARCH,
-                environment,
+                version: env!("CARGO_PKG_VERSION"),
+                log_file: limit_bytes(log_file.trim(), 160).into(),
             },
             log: logs.join("\n"),
         }
     }
-}
-
-fn log_entry(line: &str) -> Option<(&str, &str)> {
-    let (_, rest) = line.split_once(" [")?;
-    let (area, detail) = rest.split_once(']')?;
-    Some((area, detail.trim()))
 }
 
 fn limit_bytes(value: &str, limit: usize) -> &str {
@@ -335,7 +316,9 @@ mod tests {
             "2026-11-20T14:17:12Z WARN [config] github_pat_cannotbeshared\n",
             "2026-11-20T14:17:13Z WARN [webrtc] estado=failed\n",
         );
-        let payload = serde_json::to_string(&Report::new(description, contents)).unwrap();
+        let payload =
+            serde_json::to_string(&Report::new("", description, "relatorio.txt", contents))
+                .unwrap();
         for secret in [
             "Ana Maria",
             "private-value",
@@ -385,52 +368,89 @@ mod tests {
     }
 
     #[test]
-    fn posts_structured_data_without_github_login_and_reads_the_issue_link() -> Result<()> {
+    fn posts_exact_contract_and_leaves_local_copy_intact_after_http_error() -> Result<()> {
         let server = TcpListener::bind("127.0.0.1:0")?;
-        let endpoint = validate_endpoint(&format!("http://{}/v1/reports", server.local_addr()?))?;
+        let endpoint = validate_endpoint(&format!("http://{}", server.local_addr()?))?;
         let worker = std::thread::spawn(move || {
-            let (mut peer, _) = server.accept().unwrap();
-            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut input = BufReader::new(&mut peer);
-            let mut first = String::new();
-            input.read_line(&mut first).unwrap();
-            assert!(first.starts_with("POST /v1/reports "));
-            let headers: Vec<_> = input
-                .by_ref()
-                .lines()
-                .map_while(std::result::Result::ok)
-                .take_while(|line| !line.is_empty())
-                .collect();
-            assert!(
-                !headers
+            for (status, expected_title, body) in [
+                (
+                    "503 Service Unavailable",
+                    Some("Tela preta"),
+                    r#"{"ok":false}"#,
+                ),
+                (
+                    "201 Created",
+                    None,
+                    r#"{"ok":true,"issue_url":"https://github.com/SmileZ115/nexo-p2p/issues/42"}"#,
+                ),
+            ] {
+                let (mut peer, _) = server.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut input = BufReader::new(&mut peer);
+                let mut first = String::new();
+                input.read_line(&mut first).unwrap();
+                assert!(first.starts_with("POST / HTTP/"));
+                let headers: Vec<_> = input
+                    .by_ref()
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                    .map(|header| header.to_ascii_lowercase())
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                assert!(
+                    headers
+                        .iter()
+                        .any(|line| line == "content-type: application/json")
+                );
+                assert!(
+                    !headers
+                        .iter()
+                        .any(|line| line.starts_with("authorization:"))
+                );
+                let len = headers
                     .iter()
-                    .any(|line| line.to_lowercase().starts_with("authorization:"))
-            );
-            let len = headers
-                .iter()
-                .find_map(|line| {
-                    line.to_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                })
-                .unwrap();
-            let mut bytes = vec![0; len];
-            input.read_exact(&mut bytes).unwrap();
-            let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(payload["description"], "A tela ficou preta.");
-            assert!(payload["system"]["os"].is_string());
-            assert!(payload["log"].as_str().unwrap().contains("failed"));
-            let body = r#"{"issue_url":"https://github.com/SmileZ115/nexo-p2p/issues/42"}"#;
-            write!(peer, "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap();
+                let mut bytes = vec![0; len];
+                input.read_exact(&mut bytes).unwrap();
+                let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(payload["description"], "A tela ficou preta.");
+                let meta = payload["meta"].as_object().unwrap();
+                assert_eq!(meta.len(), 3);
+                assert!(meta["os"].is_string());
+                assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
+                assert!(
+                    meta["logFile"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("janjinha-test-")
+                );
+                assert_eq!(
+                    payload.as_object().unwrap().len(),
+                    3 + usize::from(expected_title.is_some())
+                );
+                assert_eq!(
+                    payload.get("title").and_then(serde_json::Value::as_str),
+                    expected_title
+                );
+                let log = payload["log"].as_str().unwrap();
+                assert!(log.contains("failed"));
+                assert!(!log.contains("/home/ana/video.mp4"));
+                write!(peer, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
         });
-        let result = post(
-            &endpoint,
-            None,
-            &Report::new(
-                "A tela ficou preta.",
-                "2026-11-20T14:17:12Z WARN [webrtc] estado=failed\n",
-            ),
-        )?;
+        let path = std::env::temp_dir().join(format!("janjinha-test-{}.txt", uuid::Uuid::new_v4()));
+        let original = b"2026-11-20T14:17:12Z WARN [webrtc] estado=failed /home/ana/video.mp4\n";
+        fs::write(&path, original)?;
+        let failed = submit_to(&endpoint, "Tela preta", "A tela ficou preta.", &path).unwrap_err();
+        assert!(failed.to_string().contains("HTTP 503"));
+        assert_eq!(fs::read(&path)?, original);
+        let result = submit_to(&endpoint, "", "A tela ficou preta.", &path)?;
+        assert_eq!(fs::read(&path)?, original);
+        fs::remove_file(path)?;
         worker.join().unwrap();
         assert!(result.issue_url.ends_with("/issues/42"));
         Ok(())

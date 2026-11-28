@@ -91,15 +91,15 @@ function table(value) {
 function issueBody(report) {
   // Older releases post a Markdown body instead of individual fields.
   if (typeof report.body === "string" && !("description" in report)) return report.body.trim();
+  const meta = report.meta ?? report.system;
+  const version = meta?.version ?? report.version;
   if (typeof report.description !== "string" || !report.description.trim()
-      || typeof report.log !== "string" || typeof report.system?.os !== "string"
-      || typeof report.system?.architecture !== "string") return "";
-  const rows = [
-    ["Versão", typeof report.version === "string" ? report.version : "indisponível"],
-    ["Sistema", report.system.os],
-    ["Arquitetura", report.system.architecture],
-  ];
-  const environment = report.system.environment;
+      || typeof report.log !== "string" || typeof meta?.os !== "string"
+      || typeof version !== "string") return "";
+  const rows = [["Versão", version], ["Sistema", meta.os]];
+  if (typeof meta.logFile === "string") rows.push(["Arquivo local", meta.logFile]);
+  if (typeof meta.architecture === "string") rows.push(["Arquitetura", meta.architecture]);
+  const environment = meta.environment;
   if (environment && typeof environment === "object" && !Array.isArray(environment)) {
     for (const [area, details] of Object.entries(environment).slice(0, 12)) {
       if (!Array.isArray(details)) continue;
@@ -135,7 +135,8 @@ async function createIssue(env, request) {
   if (!env.CLIENT_TOKEN && !("description" in input)) {
     return json(400, { error: "Use o formato estruturado do relatório." });
   }
-  const title = typeof input.title === "string" ? input.title.trim() : "";
+  const title = (typeof input.title === "string" && input.title.trim())
+    || "Relatório do Janjinha";
   const body = issueBody(input);
   if (!title || title.length > 200 || !body) {
     return json(400, { error: "Título ou descrição inválidos." });
@@ -165,7 +166,7 @@ async function createIssue(env, request) {
     if (!response.ok || typeof github.html_url !== "string") {
       return json(502, { error: "O GitHub recusou a issue (HTTP " + response.status + ")." });
     }
-    return json(201, { issue_number: github.number, issue_url: github.html_url });
+    return json(201, { ok: true, issue_number: github.number, issue_url: github.html_url });
   } catch {
     return json(502, { error: "Falha temporária ao registrar a issue." });
   } finally {
@@ -192,7 +193,7 @@ export default {
     if (request.method === "GET" && url.pathname === "/v1/block-status") {
       return blockStatus(env, request);
     }
-    if (request.method === "POST" && url.pathname === "/v1/reports") {
+    if (request.method === "POST" && ["/", "/v1/reports"].includes(url.pathname)) {
       return createIssue(env, request);
     }
     return json(404, { error: "Rota inexistente." });
