@@ -1529,6 +1529,7 @@ impl Rooms {
         };
         match room.invite_link() {
             Ok(link) => {
+                self.error = None;
                 ctx.copy_text(link);
                 true
             }

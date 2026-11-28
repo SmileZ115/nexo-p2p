@@ -472,8 +472,20 @@ impl Room {
 
     pub fn invite_link(&self) -> Result<String> {
         let invite = self.current_invite();
+        let relay_online = !self.creator
+            || self
+                .endpoint
+                .home_relay_status()
+                .get()
+                .iter()
+                .any(|status| status.is_connected());
         ensure!(
-            invite.lan || invite.host.addrs.iter().any(internet_route),
+            invite.lan
+                || invite
+                    .host
+                    .addrs
+                    .iter()
+                    .any(|addr| internet_route(addr) && (!addr.is_relay() || relay_online)),
             "Nenhuma rota pela Internet está disponível. Aguarde o relay conectar e tente copiar o convite novamente."
         );
         invite.link()
@@ -617,8 +629,7 @@ fn internet_route(address: &TransportAddr) -> bool {
 }
 
 fn log_relay_status(endpoint: &Endpoint, log: &Diagnostics) {
-    let mut watcher = endpoint.home_relay_status();
-    let status = watcher.get();
+    let status = endpoint.home_relay_status().get();
     let connected = status.iter().filter(|item| item.is_connected()).count();
     let failures = status
         .iter()
