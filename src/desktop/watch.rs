@@ -733,7 +733,9 @@ impl WatchGrid {
                 .as_ref()
                 .is_some_and(|remote| remote.key == key)
         }) {
-            stream.remote.as_mut().unwrap().request = Some(request);
+            if let Some(remote) = &mut stream.remote {
+                remote.request = Some(request);
+            }
             stream.connection = State::Joining;
         }
     }
@@ -750,7 +752,9 @@ impl WatchGrid {
             &self.runtime,
             std::mem::replace(&mut stream.connection, State::Joining),
         );
-        stream.remote.as_mut().unwrap().request = Some(next);
+        if let Some(remote) = &mut stream.remote {
+            remote.request = Some(next);
+        }
         stream.texture = None;
     }
 

@@ -6,7 +6,6 @@ pub enum Icon {
     StopBroadcast,
     Settings,
     Shop,
-    Chat,
     Coins,
     Participants,
     Back,
@@ -38,7 +37,6 @@ impl Icon {
                 "stop-broadcast",
                 include_bytes!("../../assets/icons/stop-broadcast.svg"),
             ),
-            Self::Chat => ("chat", include_bytes!("../../assets/icons/chat.svg")),
             Self::Shop => ("shop", include_bytes!("../../assets/icons/shop.svg")),
             Self::Coins => ("coins", include_bytes!("../../assets/icons/coins.svg")),
             Self::Settings => (

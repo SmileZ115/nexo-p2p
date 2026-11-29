@@ -173,9 +173,7 @@ impl Desktop {
                                 }
                                 SettingsTab::Audio => audio(ui, &mut settings.preferences.opus),
                                 SettingsTab::Video => video(ui, &mut settings.preferences),
-                                SettingsTab::Interface => {
-                                    interface(ui, &mut settings.preferences.theme)
-                                }
+                                SettingsTab::Interface => interface(ui, &mut settings.preferences),
                             });
                         ui.separator();
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -257,7 +255,17 @@ fn save_settings(
         log.change_directory(prefs.log_directory.as_deref())
             .context("Falha ao abrir a pasta de logs")?;
     }
+    if let Some(endpoint) = &mut prefs.directory {
+        *endpoint = endpoint.trim().to_owned();
+        if endpoint.is_empty() {
+            prefs.directory = None;
+        } else {
+            crate::directory::validate_endpoint(endpoint)
+                .context("Informe um endereço HTTPS válido para o diretório.")?;
+        }
+    }
     crate::media::set_saved_turn(prefs.turn.clone());
+    crate::directory::set_saved_endpoint(prefs.directory.clone());
     active.clone_from(prefs);
     active
         .save()
@@ -282,6 +290,18 @@ fn general(
     });
     section(ui, "", |ui| {
         ui.collapsing("Configurações avançadas", |ui| {
+            ui.label("Diretório de contas e convites");
+            ui.add(
+                text(
+                    settings
+                        .preferences
+                        .directory
+                        .get_or_insert_with(String::new),
+                )
+                .desired_width(290.0)
+                .hint_text("https://diretorio.exemplo.com"),
+            );
+            ui.weak("Usado para nomes de usuário e palavras-chave de convite.");
             ui.label("Servidor TURN opcional");
             ui.add(
                 text(settings.preferences.turn.get_or_insert_with(String::new))
@@ -372,7 +392,8 @@ fn video(ui: &mut egui::Ui, prefs: &mut Preferences) {
     });
 }
 
-fn interface(ui: &mut egui::Ui, theme: &mut Theme) {
+fn interface(ui: &mut egui::Ui, preferences: &mut Preferences) {
+    let theme = &mut preferences.theme;
     section(ui, "Tema da interface", |ui| {
         let previous = *theme;
         select("theme")
@@ -385,6 +406,16 @@ fn interface(ui: &mut egui::Ui, theme: &mut Theme) {
         if previous != *theme {
             style::install(ui.ctx(), *theme);
         }
+    });
+    section(ui, "Botões da janela", |ui| {
+        let value = &mut preferences.window_buttons;
+        select("window-buttons")
+            .selected_text(value.label())
+            .show_ui(ui, |ui| {
+                for choice in crate::preferences::WindowButtons::ALL {
+                    ui.selectable_value(value, choice, choice.label());
+                }
+            });
     });
 }
 

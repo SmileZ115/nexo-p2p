@@ -1,0 +1,16 @@
+name = "janjinha-directory"
+main = "worker.mjs"
+compatibility_date = "2026-11-29"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "janjinha-directory"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[[ratelimits]]
+name = "DIRECTORY_LIMIT"
+namespace_id = "1001"
+simple = { limit = 45, period = 60 }
+
+[triggers]
+crons = ["*/15 * * * *"]

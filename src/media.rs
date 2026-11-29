@@ -274,7 +274,9 @@ fn limit_frame_rate(pad: &gst::Pad, fps: Option<u32>) -> Result<RateLimit> {
     let control = limit.clone();
     let clock = Instant::now();
     pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-        let mut limiter = control.lock().unwrap();
+        let Ok(mut limiter) = control.lock() else {
+            return gst::PadProbeReturn::Ok;
+        };
         let Some(rate) = limiter.as_mut() else {
             return gst::PadProbeReturn::Ok;
         };
@@ -679,7 +681,10 @@ impl Broadcast {
             let nominal = gst::ClockTime::from_nseconds(1_000_000_000 / u64::from(preset.fps));
             let rate = Mutex::new(FrameRate::new(preset.fps));
             pad.add_probe(gst::PadProbeType::BUFFER, move |pad, info| {
-                if !rate.lock().unwrap().accepts(Instant::now()) {
+                if rate
+                    .lock()
+                    .is_ok_and(|mut limiter| !limiter.accepts(Instant::now()))
+                {
                     return gst::PadProbeReturn::Drop;
                 }
                 let time = pad
@@ -892,7 +897,9 @@ impl Broadcast {
             {
                 viewers += 1;
                 congested &= peer.congested;
-                let network = *peer.network.lock().unwrap();
+                let Ok(network) = peer.network.try_lock() else {
+                    continue;
+                };
                 if let Some(part) = network.video.fraction_lost.filter(|_| {
                     network
                         .sampled_at
@@ -935,8 +942,10 @@ impl Broadcast {
                         }
                         size.set_property("caps", caps);
                     }
-                    if self.preset.fps != profile.fps {
-                        *self.rate_limit.lock().unwrap() = Some(FrameRate::new(profile.fps));
+                    if self.preset.fps != profile.fps
+                        && let Ok(mut limiter) = self.rate_limit.lock()
+                    {
+                        *limiter = Some(FrameRate::new(profile.fps));
                     }
                     self.preset = profile;
                 }
@@ -1301,7 +1310,11 @@ impl Peer {
         }
         if state == "connected" && self.last_stats.elapsed() >= Duration::from_secs(3) {
             let video = self.video_overruns.swap(0, Ordering::Relaxed);
-            self.congested = video >= 8 && self.network.lock().unwrap().sampled_at.is_some();
+            self.congested = video >= 8
+                && self
+                    .network
+                    .try_lock()
+                    .is_ok_and(|network| network.sampled_at.is_some());
             let audio = self.audio_overruns.swap(0, Ordering::Relaxed);
             if video > 0 {
                 self.request_keyframe();
@@ -1357,7 +1370,10 @@ impl Peer {
             id: self.id,
             state,
             invite: self.offer.clone(),
-            network: *self.network.lock().unwrap(),
+            network: self
+                .network
+                .try_lock()
+                .map_or_else(|_| metrics::Network::default(), |value| *value),
             nick: self.nick.clone(),
         }
     }

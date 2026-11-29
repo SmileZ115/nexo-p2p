@@ -54,9 +54,11 @@ enum Event {
     Report(Result<PathBuf>),
     ReportSubmitted(Result<crate::report::Submitted>),
     FriendsReady(Result<iroh::Endpoint>),
+    AccountRegistered(Result<(iroh::EndpointId, String)>),
+    ContactFound(Result<crate::direct::Contact>),
     FriendMessageSent(iroh::EndpointId, Uuid, String, Result<()>),
-    FriendFilePicked(iroh::EndpointId, Result<Option<PathBuf>>),
-    FriendFileSent(iroh::EndpointId, Uuid, Result<()>),
+    FriendFilePicked(Option<Uuid>, iroh::EndpointId, Result<Option<PathBuf>>),
+    FriendFileSent(Option<Uuid>, iroh::EndpointId, Uuid, Result<()>),
 }
 
 struct Desktop {
@@ -235,7 +237,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 exit_prompt: None,
                 closing: false,
             };
-            if !app.preferences.nick.is_empty() && app.friends.has_contacts() {
+            if !app.preferences.nick.is_empty() && app.friends.should_listen() {
                 app.start_friends(&cc.egui_ctx);
             }
             app.test_performance(&cc.egui_ctx);
@@ -267,10 +269,17 @@ impl Desktop {
                 self.title_controls(ui);
                 if self.rooms.active() {
                     ui.separator();
-                    let participants_available = self.settings.is_none() && self.report.is_none();
+                    let participants_available = self.settings.is_none()
+                        && self.report.is_none()
+                        && !self.shop.open
+                        && !self.friends.blocks_participants()
+                        && !self.transmit_open
+                        && self.release.saw_news
+                        && self.exit_prompt.is_none();
                     if self.rooms.header(ui, participants_available) {
                         self.exit_prompt = Some(ExitPrompt::Room);
                     }
+                    self.rooms.header_notice(ui);
                 }
             });
     }
@@ -280,15 +289,19 @@ impl Desktop {
         let p = palette(&ctx);
         let (bar, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
-        let controls_width = if self.preferences.nick.is_empty() {
-            102.0
+        use crate::preferences::WindowButtons;
+        let style = self
+            .settings
+            .as_ref()
+            .map_or(self.preferences.window_buttons, |settings| {
+                settings.preferences.window_buttons
+            });
+        let mut drag = bar;
+        if style == WindowButtons::Mac {
+            drag.min.x += 102.0;
         } else {
-            210.0
-        };
-        let drag = egui::Rect::from_min_max(
-            bar.min,
-            egui::pos2(bar.right() - controls_width, bar.bottom()),
-        );
+            drag.max.x -= 144.0;
+        }
         let response = ui.interact(
             drag,
             ui.id().with("window-drag"),
@@ -308,43 +321,82 @@ impl Desktop {
             egui::FontId::proportional(14.0),
             p.text,
         );
+        let layout = if style == WindowButtons::Mac {
+            Layout::left_to_right(Align::Center)
+        } else {
+            Layout::right_to_left(Align::Center)
+        };
         let mut controls = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("title-controls")
                 .max_rect(bar)
-                .layout(Layout::right_to_left(Align::Center)),
+                .layout(layout),
         );
-        let ui = &mut controls;
+        let (maximize_icon, maximize_label) = if maximized {
+            (Icon::WindowRestore, "Restaurar janela")
+        } else {
+            (Icon::WindowMaximize, "Maximizar janela")
+        };
+        let close = (
+            Icon::Close,
+            "Fechar janela",
+            egui::Color32::from_rgb(255, 95, 87),
+        );
+        let minimize = (
+            Icon::Minimize,
+            "Minimizar janela",
+            egui::Color32::from_rgb(254, 188, 46),
+        );
+        let maximize = (
+            maximize_icon,
+            maximize_label,
+            egui::Color32::from_rgb(40, 200, 64),
+        );
+        let buttons = if style == WindowButtons::Mac {
+            [close, minimize, maximize]
+        } else {
+            [close, maximize, minimize]
+        };
+        for (glyph, label, color) in buttons {
+            if !window::control(&mut controls, style, glyph, label, color).clicked() {
+                continue;
+            }
+            match glyph {
+                Icon::Close => self.exit_prompt = Some(ExitPrompt::App),
+                Icon::Minimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                _ => ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)),
+            }
+        }
+    }
 
-        if icon(ui, Icon::Close, "Fechar", false).clicked() {
-            self.exit_prompt = Some(ExitPrompt::App);
-        }
-        if icon(
-            ui,
-            if maximized {
-                Icon::WindowRestore
-            } else {
-                Icon::WindowMaximize
-            },
-            if maximized {
-                "Restaurar janela"
-            } else {
-                "Maximizar janela"
-            },
-            false,
-        )
-        .clicked()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-        }
-        if icon(ui, Icon::Minimize, "Minimizar janela", false).clicked() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        }
-        if !self.preferences.nick.is_empty() {
-            ui.add_space(7.0);
-            self.shop_actions(ui);
+    fn footer_actions(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             self.friend_actions(ui);
-        }
+            self.shop_actions(ui);
+            if self.rooms.active() {
+                self.room_files_button(ui);
+            }
+        });
+    }
+
+    fn home_footer(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("home-footer")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette(ctx).mantle)
+                    .corner_radius(bottom_corners(ctx))
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if icon(ui, Icon::Settings, "Configurações", self.settings.is_some()).clicked()
+                    {
+                        self.open_settings(SettingsTab::General);
+                    }
+                    self.footer_actions(ui);
+                });
+            });
     }
 
     fn submit(&self, ctx: &egui::Context, task: impl Future<Output = Event> + Send + 'static) {
@@ -604,12 +656,17 @@ impl Desktop {
                 }
                 Event::ReportSubmitted(result) => self.finish_diagnostic(result),
                 Event::FriendsReady(result) => self.finish_friends(ctx, result),
+                Event::AccountRegistered(result) => self.finish_account(result),
+                Event::ContactFound(result) => self.finish_contact_lookup(result),
                 Event::FriendMessageSent(peer, id, text, result) => {
                     self.finish_dm(peer, id, text, result)
                 }
-                Event::FriendFilePicked(peer, result) => self.friend_file_picked(ctx, peer, result),
-                Event::FriendFileSent(peer, id, result) => {
+                Event::FriendFilePicked(room, peer, result) => {
+                    self.friend_file_picked(ctx, room, peer, result)
+                }
+                Event::FriendFileSent(room, peer, id, result) => {
                     self.friends.finish_file(
+                        room,
                         peer,
                         id,
                         result.map(|()| "Arquivo entregue e verificado.".into()),
@@ -1175,7 +1232,12 @@ impl Desktop {
                     .corner_radius(bottom_corners(ctx))
                     .inner_margin(egui::Margin::symmetric(12, 4)),
             )
-            .show(ctx, |ui| self.profile_bar(ui));
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    self.profile_bar(ui);
+                    self.footer_actions(ui);
+                });
+            });
     }
 
     fn confirm_exit(&mut self, ctx: &egui::Context) {
@@ -1293,8 +1355,14 @@ impl Desktop {
                     .show(&ctx, |ui| {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.label(label);
+                            if !self.host.options.lan {
+                                ui.weak("Botão direito: copiar palavra-chave");
+                            }
                         });
                     });
+            }
+            if invite.secondary_clicked() {
+                self.rooms.copy_keyword(&ctx);
             }
             if invite.clicked() && self.rooms.copy_invite(&ctx) {
                 ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
@@ -1376,7 +1444,7 @@ impl Desktop {
             ui.label("• Badges com novos níveis e crachás de sala.");
             ui.label("• Moedas, mercadinho e desafios com recompensas.");
             ui.label(
-                "• Chat de sala, mensagens diretas e envio gratuito de arquivos grandes via P2P.",
+                "• Arquivos da sala, mensagens diretas e envio gratuito de arquivos grandes via P2P.",
             );
             ui.add_space(8.0);
             ui.add(primary_button(ui, "Fechar")).clicked()
@@ -1438,7 +1506,7 @@ impl eframe::App for Desktop {
         self.watch.update(ctx);
         let sample = self
             .rooms
-            .activity(self.status.broadcasts.len(), self.watch.receiving_count());
+            .activity(&self.status, self.watch.receiving_count());
         let badges = self.activity.tick(sample, &self.host.log);
         if let Err(error) = self.wallet.reward(self.activity.totals(), badges) {
             self.host.log.warn(
@@ -1463,7 +1531,8 @@ impl eframe::App for Desktop {
             self.window_header(ctx);
             if self.rooms.active() {
                 self.room_footer(ctx);
-                self.rooms.chat_panel(ctx);
+            } else {
+                self.home_footer(ctx);
             }
             if let Some(error) = self.seen_failure.as_ref().filter(|_| self.show_failure) {
                 egui::TopBottomPanel::bottom("capture-error").show(ctx, |ui| {
@@ -1481,11 +1550,7 @@ impl eframe::App for Desktop {
             .frame(
                 egui::Frame::new()
                     .fill(palette(ctx).background)
-                    .corner_radius(if self.rooms.active() {
-                        egui::CornerRadius::ZERO
-                    } else {
-                        bottom_corners(ctx)
-                    })
+                    .corner_radius(egui::CornerRadius::ZERO)
                     .inner_margin(margin),
             )
             .show(ctx, |ui| {
@@ -1497,6 +1562,7 @@ impl eframe::App for Desktop {
                     self.rooms.menu(ui, &self.preferences.nick);
                 }
             });
+        self.sync_room_files(ctx);
         self.watch.show_pip(ctx);
         if !self.watch.fullscreen() {
             self.rooms.mini_profile(ctx);
@@ -1507,6 +1573,7 @@ impl eframe::App for Desktop {
         }
         self.shop_window(ctx);
         self.friends_window(ctx);
+        self.room_files_window(ctx);
         self.settings_window(ctx);
         self.report_window(ctx);
         self.news(ctx);

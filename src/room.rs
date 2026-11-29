@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -41,18 +41,6 @@ pub const MAX_STREAMS_PER_MEMBER: usize = 24;
 const QUEUE: usize = 96;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(23);
 
-pub fn chat_text(value: &str) -> Option<String> {
-    let text: String = value
-        .trim()
-        .chars()
-        .filter(|ch| {
-            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .take(1500)
-        .collect();
-    (!text.trim().is_empty()).then_some(text)
-}
-
 pub fn is_invite(input: &str) -> bool {
     input.starts_with(LINK_PREFIX) || input.starts_with(LEGACY_LINK_PREFIX)
 }
@@ -74,6 +62,31 @@ pub struct Member {
     #[serde(default, skip_serializing_if = "RoomProfile::is_default")]
     pub profile: RoomProfile,
     pub streams: Vec<LiveStream>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_contact: Option<FileContact>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct FileContact {
+    pub address: EndpointAddr,
+    signature: iroh::Signature,
+}
+
+impl FileContact {
+    fn signed_bytes(access: Uuid, member: Uuid, address: &EndpointAddr) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&(
+            "janjinha/room-files/1",
+            access,
+            member,
+            address,
+        ))?)
+    }
+
+    fn verify(&self, access: Uuid, member: Uuid) -> bool {
+        self.address.addrs.len() <= 32
+            && Self::signed_bytes(access, member, &self.address)
+                .is_ok_and(|message| self.address.id.verify(&message, &self.signature).is_ok())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -116,13 +129,6 @@ pub enum RoomEvent {
     Welcome {
         id: Uuid,
         title: String,
-        #[serde(default)]
-        chat: bool,
-    },
-    Chat {
-        from: Uuid,
-        nick: String,
-        text: String,
     },
     State {
         members: Vec<Member>,
@@ -139,6 +145,8 @@ pub enum RoomEvent {
     Denied {
         message: String,
     },
+    #[serde(other)]
+    Ignored,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -160,8 +168,8 @@ enum Command {
     ViewProfile {
         member: Uuid,
     },
-    Chat {
-        text: String,
+    FileContact {
+        contact: FileContact,
     },
     #[serde(other)]
     Ignored,
@@ -171,8 +179,6 @@ enum Command {
 struct Join {
     access: Uuid,
     nick: String,
-    #[serde(default)]
-    chat: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -251,7 +257,7 @@ pub struct Room {
     pub id: Uuid,
     pub title: String,
     pub creator: bool,
-    pub chat: bool,
+    announced_file_address: Option<EndpointAddr>,
     pub members: Vec<Member>,
     tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<RoomEvent>,
@@ -332,6 +338,7 @@ impl Room {
             owner: true,
             profile: RoomProfile::default(),
             streams: Vec::new(),
+            file_contact: None,
         };
         let (tx, inbox) = mpsc::channel(QUEUE);
         let (outbox, rx) = mpsc::channel(QUEUE);
@@ -352,7 +359,7 @@ impl Room {
             id,
             title,
             creator: true,
-            chat: true,
+            announced_file_address: None,
             members: vec![local],
             tx,
             rx,
@@ -396,19 +403,18 @@ impl Room {
             if !lan { log_relay_status(&endpoint, &log); }
             anyhow!("Não houve resposta da sala. Confirme se o anfitrião está online e se o convite ainda é atual.")
         })??;
-        let (mut send, mut recv, id, title, chat) = timeout(Duration::from_secs(4), async {
+        let (mut send, mut recv, id, title) = timeout(Duration::from_secs(4), async {
             let (mut send, mut recv) = connection.open_bi().await?;
             write_frame(
                 &mut send,
                 &Join {
                     access: invite.access,
                     nick: nick.clone(),
-                    chat: true,
                 },
             )
             .await?;
             match read_frame(&mut recv).await? {
-                RoomEvent::Welcome { id, title, chat } => Ok((send, recv, id, title, chat)),
+                RoomEvent::Welcome { id, title } => Ok((send, recv, id, title)),
                 RoomEvent::Denied { message } => bail!("{message}"),
                 _ => bail!("A sala respondeu com um protocolo inesperado."),
             }
@@ -467,7 +473,7 @@ impl Room {
             id,
             title: signal::stream_title(&title).unwrap_or_else(|| "Sala".into()),
             creator: false,
-            chat,
+            announced_file_address: None,
             members: Vec::new(),
             tx,
             rx,
@@ -625,15 +631,37 @@ impl Room {
             .map_err(|_| anyhow::anyhow!("A conexão com a sala está indisponível."))
     }
 
-    pub fn send_chat(&self, text: &str) -> Result<()> {
-        ensure!(
-            self.chat,
-            "O anfitrião precisa atualizar o Janjinha para usar o chat."
-        );
-        let text = chat_text(text).context("Escreva uma mensagem.")?;
-        self.tx
-            .try_send(Command::Chat { text })
-            .map_err(|_| anyhow!("O chat está ocupado. Tente novamente."))
+    pub fn file_scope(&self) -> Uuid {
+        self.invite.access
+    }
+
+    pub fn publish_file_contact(&mut self, endpoint: &Endpoint) {
+        let address = endpoint.addr();
+        if self.announced_file_address.as_ref() == Some(&address) {
+            return;
+        }
+        let Ok(message) = FileContact::signed_bytes(self.file_scope(), self.id, &address) else {
+            return;
+        };
+        let contact = FileContact {
+            address: address.clone(),
+            signature: endpoint.secret_key().sign(&message),
+        };
+        if self.tx.try_send(Command::FileContact { contact }).is_ok() {
+            self.announced_file_address = Some(address);
+        }
+    }
+
+    pub fn validate_file_contacts(&self, members: &mut [Member]) {
+        for member in members {
+            if member
+                .file_contact
+                .as_ref()
+                .is_some_and(|contact| !contact.verify(self.file_scope(), member.id))
+            {
+                member.file_contact = None;
+            }
+        }
     }
 
     pub fn event(&mut self) -> Option<RoomEvent> {
@@ -822,8 +850,6 @@ async fn bind(lan: bool, owner: Option<&RoomOwner>, log: &Diagnostics) -> Result
 
 struct Participant {
     member: Member,
-    chat: bool,
-    last_chat: Option<Instant>,
     images: ProfileImages,
     outbox: mpsc::Sender<RoomEvent>,
 }
@@ -832,7 +858,6 @@ enum Remote {
     Join {
         id: Uuid,
         nick: String,
-        chat: bool,
         outbox: mpsc::Sender<RoomEvent>,
     },
     Command {
@@ -855,8 +880,6 @@ async fn serve(
         local_id,
         Participant {
             member: local,
-            chat: true,
-            last_chat: None,
             images: ProfileImages::default(),
             outbox,
         },
@@ -888,20 +911,20 @@ async fn serve(
             }
             event = remote.recv() => {
                 match event {
-                    Some(Remote::Join { id, nick, chat, outbox }) => {
-                        if outbox.try_send(RoomEvent::Welcome { id, title: title.clone(), chat: true }).is_ok() {
-                            people.insert(id, Participant { chat, last_chat: None, images: ProfileImages::default(), member: Member { id, nick, owner: false, profile: RoomProfile::default(), streams: Vec::new() }, outbox });
+                    Some(Remote::Join { id, nick, outbox }) => {
+                        if outbox.try_send(RoomEvent::Welcome { id, title: title.clone() }).is_ok() {
+                            people.insert(id, Participant { images: ProfileImages::default(), member: Member { id, nick, owner: false, profile: RoomProfile::default(), streams: Vec::new(), file_contact: None }, outbox });
                             log.info("sala", "Um participante entrou.");
                             true
                         } else { false }
                     }
-                    Some(Remote::Command { id, command }) => apply(&mut people, id, command),
+                    Some(Remote::Command { id, command }) => apply(&mut people, id, access, command),
                     None => break,
                 }
             }
             command = inbox.recv() => {
                 let Some(command) = command else { break; };
-                apply(&mut people, local_id, command)
+                apply(&mut people, local_id, access, command)
             }
         };
         if changed {
@@ -913,41 +936,35 @@ async fn serve(
     }
 }
 
-fn apply(people: &mut BTreeMap<Uuid, Participant>, sender: Uuid, command: Command) -> bool {
+fn apply(
+    people: &mut BTreeMap<Uuid, Participant>,
+    sender: Uuid,
+    access: Uuid,
+    command: Command,
+) -> bool {
     if !people.contains_key(&sender) {
         return false;
     }
     match command {
         Command::Ignored => false,
-        Command::Chat { text } => {
-            let Some(text) = chat_text(&text) else {
+        Command::FileContact { contact } => {
+            let Some(peer) = people.get_mut(&sender) else {
                 return false;
             };
-            let Some(author) = people.get_mut(&sender).filter(|peer| peer.chat) else {
-                return false;
-            };
-            if author
-                .last_chat
-                .is_some_and(|sent| sent.elapsed() < Duration::from_millis(250))
+            if !contact.verify(access, sender)
+                || peer.member.file_contact.as_ref() == Some(&contact)
             {
                 return false;
             }
-            author.last_chat = Some(Instant::now());
-            let nick = author.member.nick.clone();
-            for peer in people.values().filter(|peer| peer.chat) {
-                let _ = peer.outbox.try_send(RoomEvent::Chat {
-                    from: sender,
-                    nick: nick.clone(),
-                    text: text.clone(),
-                });
-            }
-            false
+            peer.member.file_contact = Some(contact);
+            true
         }
         Command::ViewProfile { member } => {
             if let Some(participant) = people.get(&member)
                 && let Some(version) = participant.member.profile.images
+                && let Some(viewer) = people.get(&sender)
             {
-                let _ = people[&sender].outbox.try_send(RoomEvent::ProfileImages {
+                let _ = viewer.outbox.try_send(RoomEvent::ProfileImages {
                     member,
                     version,
                     images: participant.images.clone(),
@@ -968,7 +985,9 @@ fn apply(people: &mut BTreeMap<Uuid, Participant>, sender: Uuid, command: Comman
             }
             streams.sort_unstable_by_key(|stream| stream.id);
             streams.dedup_by_key(|stream| stream.id);
-            let participant = people.get_mut(&sender).unwrap();
+            let Some(participant) = people.get_mut(&sender) else {
+                return false;
+            };
             let member = &mut participant.member;
             let mut changed = member.streams != streams;
             if let Some(nick) = nick
@@ -1067,14 +1086,7 @@ async fn serve_peer(
     }
     let nick = signal::nickname(&join.nick).unwrap_or_else(|| "Janjinha".into());
     let (outbox, mut outbound) = mpsc::channel(QUEUE);
-    events
-        .send(Remote::Join {
-            id,
-            nick,
-            chat: join.chat,
-            outbox,
-        })
-        .await?;
+    events.send(Remote::Join { id, nick, outbox }).await?;
     let write = async {
         while let Some(event) = outbound.recv().await {
             write_frame(&mut send, &event).await?;
@@ -1197,21 +1209,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_delivers_the_same_message_to_host_and_guest() -> Result<()> {
+    async fn room_members_publish_verified_file_addresses() -> Result<()> {
         let log = Diagnostics::default();
         let mut host = Room::create("Sala".into(), "Bia".into(), true, log.clone()).await?;
         let mut guest = Room::join(host.invite_link()?, "Gabi".into(), true, log).await?;
-        assert!(host.chat && guest.chat);
-        assert!(guest.send_chat("    ").is_err());
-        guest.send_chat(" Olá, sala! ")?;
+        let endpoint = bind(true, None, &Diagnostics::default()).await?;
+        guest.publish_file_contact(&endpoint);
         let id = guest.id;
-        for room in [&mut host, &mut guest] {
-            let event = next(room, |event| matches!(event, RoomEvent::Chat { .. })).await;
-            assert!(matches!(event, RoomEvent::Chat { from, nick, text }
-                if from == id && nick == "Gabi" && text == "Olá, sala!"));
-        }
+        let event = next(&mut host, |event| {
+            matches!(event, RoomEvent::State { members }
+            if members.iter().any(|member| member.id == id && member.file_contact.is_some()))
+        })
+        .await;
+        let RoomEvent::State { mut members } = event else {
+            bail!("Lista de participantes ausente.");
+        };
+        host.validate_file_contacts(&mut members);
+        let member = members
+            .iter()
+            .find(|member| member.id == id)
+            .context("Participante ausente")?;
+        assert_eq!(
+            member
+                .file_contact
+                .as_ref()
+                .map(|contact| contact.address.id),
+            Some(endpoint.id())
+        );
+        let mut impostor = member.clone();
+        impostor.id = Uuid::new_v4();
+        host.validate_file_contacts(std::slice::from_mut(&mut impostor));
+        assert!(impostor.file_contact.is_none());
         guest.close().await;
         host.close().await;
+        endpoint.close().await;
         Ok(())
     }
 

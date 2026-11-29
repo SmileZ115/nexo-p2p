@@ -1,0 +1,52 @@
+name: Publicar diretório do Janjinha
+
+on:
+  workflow_dispatch:
+    inputs:
+      database_id:
+        description: ID do banco D1
+        type: string
+        required: true
+      worker_name:
+        description: Nome do Worker
+        type: string
+        default: janjinha-directory
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      DIRECTORY_DB_ID: ${{ inputs.database_id }}
+      DIRECTORY_WORKER_NAME: ${{ inputs.worker_name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Testar diretório
+        run: node --test directory/test.mjs
+      - name: Validar configuração
+        working-directory: directory
+        run: |
+          set -euo pipefail
+          [[ "$DIRECTORY_DB_ID" =~ ^[A-Fa-f0-9-]{36}$ ]]
+          [[ "$DIRECTORY_WORKER_NAME" =~ ^[a-z0-9-]{1,63}$ ]]
+          sed \
+            -e "s/^name = \"janjinha-directory\"/name = \"$DIRECTORY_WORKER_NAME\"/" \
+            -e "s/REPLACE_WITH_D1_DATABASE_ID/$DIRECTORY_DB_ID/" \
+            wrangler.toml.example > wrangler.toml
+      - name: Publicar Worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        working-directory: directory
+        run: |
+          set -euo pipefail
+          test -n "$CLOUDFLARE_API_TOKEN" && test -n "$CLOUDFLARE_ACCOUNT_ID"
+          npx --yes wrangler@4 d1 execute DB --remote --file schema.sql
+          npx --yes wrangler@4 deploy

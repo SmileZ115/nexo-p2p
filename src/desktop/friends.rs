@@ -26,6 +26,7 @@ use crate::{
 
 const BOOK: &str = "amigos.json";
 const KEY: &str = "identidade-amigos.json";
+const ACCOUNT: &str = "conta-diretorio.json";
 const HISTORY: usize = 100;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -65,6 +66,9 @@ enum Transfer {
 
 pub(super) struct Friends {
     open: bool,
+    account: Option<(EndpointId, String)>,
+    username: String,
+    directory_busy: bool,
     book: Book,
     trusted: Trusted,
     endpoint: Option<Endpoint>,
@@ -79,7 +83,12 @@ pub(super) struct Friends {
     message_pending: bool,
     pending_id: Option<(EndpointId, String, Uuid)>,
     picking: bool,
-    files: BTreeMap<(EndpointId, Uuid), Transfer>,
+    room_trust: direct::RoomTrust,
+    room: Option<Uuid>,
+    room_peers: Vec<(String, iroh::EndpointAddr)>,
+    room_open: bool,
+    room_target: Option<EndpointId>,
+    files: BTreeMap<(Option<Uuid>, EndpointId, Uuid), Transfer>,
     error: Option<String>,
 }
 
@@ -93,6 +102,9 @@ impl Friends {
         let (inbox_tx, inbox) = mpsc::channel(32);
         Self {
             open: false,
+            account: read_config(ACCOUNT),
+            username: String::new(),
+            directory_busy: false,
             book,
             trusted,
             endpoint: None,
@@ -107,13 +119,22 @@ impl Friends {
             message_pending: false,
             pending_id: None,
             picking: false,
+            room_trust: Default::default(),
+            room: None,
+            room_peers: Vec::new(),
+            room_open: false,
+            room_target: None,
             files: BTreeMap::new(),
             error: None,
         }
     }
 
-    pub fn has_contacts(&self) -> bool {
-        !self.book.contacts.is_empty()
+    pub fn should_listen(&self) -> bool {
+        self.account.is_some() || !self.book.contacts.is_empty()
+    }
+
+    pub fn blocks_participants(&self) -> bool {
+        self.open || self.room_open
     }
 
     fn save_contact(&mut self, contact: Contact) -> Result<()> {
@@ -195,6 +216,7 @@ impl Friends {
                     }
                 }
                 direct::Event::Offer {
+                    room,
                     peer,
                     id,
                     name,
@@ -203,9 +225,15 @@ impl Friends {
                     cancel,
                     progress,
                 } => {
+                    if room.is_some() && room != self.room {
+                        continue;
+                    }
+                    if room.is_some() {
+                        self.room_open = true;
+                    }
                     self.prune_files();
                     self.files.insert(
-                        (peer, id),
+                        (room, peer, id),
                         Transfer::Incoming {
                             path: download_path(&name),
                             name,
@@ -217,17 +245,31 @@ impl Friends {
                         },
                     );
                 }
-                direct::Event::Finished { peer, id, result } => {
+                direct::Event::Finished {
+                    room,
+                    peer,
+                    id,
+                    result,
+                } => {
                     let result = result.map(|path| format!("Arquivo salvo em {}", path.display()));
-                    self.finish_file(peer, id, result);
+                    self.finish_file(room, peer, id, result);
                 }
             }
         }
     }
 
-    pub fn finish_file(&mut self, peer: EndpointId, id: Uuid, result: Result<String>) {
+    pub fn finish_file(
+        &mut self,
+        room: Option<Uuid>,
+        peer: EndpointId,
+        id: Uuid,
+        result: Result<String>,
+    ) {
+        if room.is_some() && room != self.room {
+            return;
+        }
         self.files.insert(
-            (peer, id),
+            (room, peer, id),
             match result {
                 Ok(message) => Transfer::Done(message),
                 Err(error) => Transfer::Failed(error.to_string()),
@@ -290,6 +332,7 @@ impl Desktop {
                     direct::Inbox {
                         tx: self.friends.inbox_tx.clone(),
                         ctx: ctx.clone(),
+                        room: self.friends.room_trust.clone(),
                     },
                 ));
                 self.friends.listener = Some(task.abort_handle());
@@ -364,8 +407,101 @@ impl Desktop {
         self.friends.open = open;
     }
 
+    pub(super) fn finish_account(&mut self, result: Result<(EndpointId, String)>) {
+        self.friends.directory_busy = false;
+        let result = result.and_then(|account| {
+            write_config(ACCOUNT, &account)?;
+            self.friends.username = format!("@{}", account.1);
+            self.friends.account = Some(account);
+            Ok(())
+        });
+        self.friends.error = result.err().map(|error| error.to_string());
+    }
+
+    pub(super) fn finish_contact_lookup(&mut self, result: Result<Contact>) {
+        self.friends.directory_busy = false;
+        let result = result.and_then(|contact| self.friends.save_contact(contact));
+        self.friends.error = result.err().map(|error| error.to_string());
+        if self.friends.error.is_none() {
+            self.friends.code.clear();
+        }
+    }
+
+    fn account_controls(&mut self, ui: &mut egui::Ui) {
+        if self.host.options.lan {
+            return;
+        }
+        let Some(endpoint) = self.friends.endpoint.clone() else {
+            return;
+        };
+        let account = self
+            .friends
+            .account
+            .clone()
+            .filter(|(key, _)| endpoint.id() == *key);
+        if let Some((_, username)) = &account {
+            ui.strong(format!("@{username}"));
+        }
+        ui.horizontal(|ui| {
+            let name = if let Some((_, name)) = &account {
+                name.clone()
+            } else {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.friends.username)
+                        .char_limit(25)
+                        .hint_text("@seu_username"),
+                );
+                self.friends.username.clone()
+            };
+            let label = if account.is_some() {
+                "Atualizar nick público"
+            } else {
+                "Registrar @username"
+            };
+            if ui
+                .add_enabled(
+                    !self.friends.directory_busy && !name.trim().is_empty(),
+                    egui::Button::new(label),
+                )
+                .clicked()
+            {
+                let nick = self.preferences.nick.clone();
+                let key = endpoint.secret_key().clone();
+                self.friends.directory_busy = true;
+                self.submit(ui.ctx(), async move {
+                    Event::AccountRegistered(
+                        tokio::task::spawn_blocking(move || {
+                            let username = crate::directory::register(&name, &nick, &key)?;
+                            Ok((key.public(), username))
+                        })
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result),
+                    )
+                });
+            }
+        });
+    }
+
+    fn add_contact(&mut self, ctx: &egui::Context) {
+        let input = self.friends.code.trim().to_owned();
+        if input.starts_with('@') && !self.host.options.lan {
+            self.friends.directory_busy = true;
+            self.submit(ctx, async move {
+                let result = tokio::task::spawn_blocking(move || crate::directory::lookup(&input))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result);
+                Event::ContactFound(result)
+            });
+        } else {
+            self.finish_contact_lookup(Contact::parse(&input));
+        }
+    }
+
     fn friend_contacts(&mut self, ui: &mut egui::Ui) {
-        ui.label("Troque seu código com o amigo. Os dois precisam adicioná-lo e estar online para conversar ou enviar arquivos.");
+        ui.label("Os dois precisam se adicionar e estar online para conversar ou enviar arquivos.");
+        self.account_controls(ui);
         if let Some(endpoint) = self.friends.endpoint.as_ref() {
             if ui.button("Copiar meu código de amigo").clicked() {
                 match Contact::code(endpoint.addr(), &self.preferences.nick) {
@@ -381,24 +517,28 @@ impl Desktop {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.friends.code)
-                    .hint_text("Código do amigo")
+                    .hint_text(if self.host.options.lan {
+                        "Código do amigo"
+                    } else {
+                        "@username ou código do amigo"
+                    })
                     .char_limit(12 * 1024),
             );
             if ui
                 .add_enabled(
-                    self.friends.endpoint.is_some() && !self.friends.code.trim().is_empty(),
+                    self.friends.endpoint.is_some()
+                        && !self.friends.directory_busy
+                        && !self.friends.code.trim().is_empty(),
                     egui::Button::new("Adicionar"),
                 )
                 .clicked()
             {
-                let result = Contact::parse(&self.friends.code)
-                    .and_then(|contact| self.friends.save_contact(contact));
-                self.friends.error = result.err().map(|error| error.to_string());
-                if self.friends.error.is_none() {
-                    self.friends.code.clear();
-                }
+                self.add_contact(ui.ctx());
             }
         });
+        if self.friends.directory_busy {
+            ui.spinner();
+        }
         ui.horizontal_wrapped(|ui| {
             for (&peer, friend) in &self.friends.book.contacts {
                 let response = ui
@@ -482,6 +622,7 @@ impl Desktop {
             self.friends.picking = true;
             self.submit(ui.ctx(), async move {
                 Event::FriendFilePicked(
+                    None,
                     peer,
                     avatar::choose_file("Enviar arquivo ao amigo", false).await,
                 )
@@ -496,7 +637,7 @@ impl Desktop {
         let Some(endpoint) = self.friends.endpoint.clone() else {
             return;
         };
-        let Some(text) = crate::room::chat_text(&self.friends.draft) else {
+        let Some(text) = direct::message_text(&self.friends.draft) else {
             return;
         };
         let peer = friend.address.id;
@@ -548,6 +689,7 @@ impl Desktop {
     pub(super) fn friend_file_picked(
         &mut self,
         ctx: &egui::Context,
+        room: Option<Uuid>,
         peer: EndpointId,
         selected: Result<Option<PathBuf>>,
     ) {
@@ -563,7 +705,22 @@ impl Desktop {
         let Some(endpoint) = self.friends.endpoint.clone() else {
             return;
         };
-        let Some(friend) = self.friends.book.contacts.get(&peer) else {
+        let address = match room {
+            None => self
+                .friends
+                .book
+                .contacts
+                .get(&peer)
+                .map(|friend| friend.address.clone()),
+            Some(scope) if self.friends.room == Some(scope) => self
+                .friends
+                .room_peers
+                .iter()
+                .find(|(_, address)| address.id == peer)
+                .map(|(_, address)| address.clone()),
+            _ => None,
+        };
+        let Some(address) = address else {
             return;
         };
         let active = self
@@ -577,7 +734,6 @@ impl Desktop {
                 Some("Muitos envios simultâneos. Aguarde um deles terminar.".into());
             return;
         }
-        let address = friend.address.clone();
         self.friends.prune_files();
         let progress = Progress::default();
         let size = Progress::default();
@@ -589,13 +745,13 @@ impl Desktop {
             let path = path.clone();
             let ctx = ctx.clone();
             async move {
-                let result = direct::send_file(endpoint, address, path, progress, size).await;
-                let _ = tx.send(Event::FriendFileSent(peer, id, result));
+                let result = direct::send_file(endpoint, address, path, progress, size, room).await;
+                let _ = tx.send(Event::FriendFileSent(room, peer, id, result));
                 ctx.request_repaint();
             }
         });
         self.friends.files.insert(
-            (peer, id),
+            (room, peer, id),
             Transfer::Outgoing {
                 path,
                 size,
@@ -606,13 +762,104 @@ impl Desktop {
         );
     }
 
+    pub(super) fn sync_room_files(&mut self, ctx: &egui::Context) {
+        if self.rooms.active()
+            && self.friends.endpoint.is_none()
+            && !self.friends.starting
+            && self.friends.error.is_none()
+        {
+            self.start_friends(ctx);
+        }
+        let next = self
+            .friends
+            .endpoint
+            .as_ref()
+            .and_then(|endpoint| self.rooms.file_peers(endpoint));
+        let scope = next.as_ref().map(|(scope, _)| *scope);
+        let scope_changed = self.friends.room != scope;
+        if scope_changed {
+            self.friends.files.retain(|(room, _, _), transfer| {
+                if room.is_none() {
+                    return true;
+                }
+                if let Transfer::Outgoing { task, .. } = transfer {
+                    task.abort();
+                }
+                false
+            });
+            self.friends.room = scope;
+            self.friends.room_target = None;
+            if scope.is_none() {
+                self.friends.room_open = false;
+            }
+        }
+        let peers = next.map_or_else(Vec::new, |(_, peers)| peers);
+        if self.friends.room_peers != peers || scope_changed {
+            if let Ok(mut trust) = self.friends.room_trust.write() {
+                *trust = scope
+                    .map(|scope| (scope, peers.iter().map(|(_, address)| address.id).collect()));
+            }
+            self.friends.room_peers = peers;
+        }
+    }
+
+    pub(super) fn room_files_button(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Arquivos da sala").clicked() {
+            self.rooms.close_participants();
+            self.start_friends(ui.ctx());
+            self.friends.room_open = !self.friends.room_open;
+        }
+    }
+
+    pub(super) fn room_files_window(&mut self, ctx: &egui::Context) {
+        if !self.friends.room_open || !self.rooms.active() {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Arquivos da sala").open(&mut open).collapsible(false)
+            .default_width(490.0).show(ctx, |ui| {
+                ui.label("Escolha um participante para enviar um arquivo. O destinatário precisa aceitar.");
+                if self.friends.room_peers.is_empty() {
+                    ui.weak("Aguardando participantes com suporte a arquivos da sala.");
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (nick, address) in &self.friends.room_peers {
+                        ui.selectable_value(&mut self.friends.room_target, Some(address.id), nick);
+                    }
+                });
+                if let (Some(scope), Some(peer)) = (self.friends.room, self.friends.room_target)
+                    && self.friends.room_peers.iter().any(|(_, address)| address.id == peer)
+                    && ui.add_enabled(!self.friends.picking, egui::Button::new("Escolher arquivo…")).clicked()
+                {
+                    self.friends.picking = true;
+                    self.submit(ctx, async move {
+                        Event::FriendFilePicked(Some(scope), peer, avatar::choose_file("Enviar arquivo na sala", false).await)
+                    });
+                }
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                    for ((room, peer, id), transfer) in &mut self.friends.files {
+                        if room.is_none() || *room != self.friends.room { continue; }
+                        let name = self.friends.room_peers.iter().find(|(_, address)| address.id == *peer)
+                            .map_or("Participante", |(nick, _)| nick.as_str());
+                        ui.push_id(id, |ui| transfer_card(ui, name, transfer));
+                    }
+                });
+                if let Some(error) = &self.friends.error { ui.colored_label(ui.visuals().error_fg_color, error); }
+            });
+        self.friends.room_open = open;
+    }
+
     fn friend_transfers(&mut self, ui: &mut egui::Ui) {
         if self.friends.files.is_empty() {
             return;
         }
         ui.separator();
         ui.heading("Transferências");
-        for ((peer, id), file) in &mut self.friends.files {
+        for ((room, peer, id), file) in &mut self.friends.files {
+            if room.is_some() {
+                continue;
+            }
             let name = self
                 .friends
                 .book

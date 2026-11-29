@@ -25,6 +25,7 @@ use crate::{
 #[derive(Default)]
 struct Playback {
     frame: Mutex<Option<gst::Sample>>,
+    last_video_frame: Mutex<Option<Instant>>,
     error: Mutex<Option<String>>,
     frames: AtomicU64,
     rendered: AtomicU64,
@@ -422,8 +423,13 @@ impl Viewer {
         self.rtc
             .property::<WebRTCPeerConnectionState>("connection-state")
             == WebRTCPeerConnectionState::Connected
-            && self.video_waiting_since.is_none()
-            && self.video_size() != (0, 0)
+            && self
+                .playback
+                .last_video_frame
+                .try_lock()
+                .is_ok_and(|latest| {
+                    latest.is_some_and(|frame| frame.elapsed() <= Duration::from_secs(2))
+                })
     }
 
     pub fn state(&self) -> &'static str {
@@ -551,8 +557,12 @@ impl Viewer {
             );
             bail!("A mídia não conectou em 25 segundos. Confira a rede ou configure TURN.");
         }
-        let network = *self.network.lock().unwrap();
-        if let Some(latency) = self.playout.adjust(network) {
+        let latency = self
+            .network
+            .try_lock()
+            .ok()
+            .and_then(|network| self.playout.adjust(*network));
+        if let Some(latency) = latency {
             self.rtc.set_property("latency", latency);
             self.pipeline.call_async(|pipeline| {
                 let _ = pipeline.recalculate_latency();
@@ -569,7 +579,12 @@ impl Viewer {
             let keys = self.playback.keyframes.swap(0, Relaxed);
             if count == 0 {
                 self.video_waiting_since.get_or_insert(self.last_stats);
-                let feedback = self.playback.video_feedback.lock().unwrap().clone();
+                let feedback = self
+                    .playback
+                    .video_feedback
+                    .try_lock()
+                    .ok()
+                    .and_then(|pad| pad.clone());
                 if let Some(pad) = feedback {
                     let requested = pad.push_event(
                         gst_video::UpstreamForceKeyUnitEvent::builder()
@@ -843,6 +858,9 @@ fn attach(
                                 .store(((width as u64) << 32) | (height as u64), Relaxed);
                         }
                     }
+                }
+                if let Ok(mut latest) = counters.last_video_frame.lock() {
+                    *latest = Some(Instant::now());
                 }
                 counters.frames.fetch_add(1, Relaxed);
                 gst::PadProbeReturn::Ok

@@ -180,3 +180,57 @@ impl NativeCorners {
         }
     }
 }
+
+pub(super) fn control(
+    ui: &mut egui::Ui,
+    style: crate::preferences::WindowButtons,
+    glyph: super::style::Icon,
+    label: &str,
+    color: egui::Color32,
+) -> egui::Response {
+    use super::style::{Icon, palette};
+    use crate::preferences::WindowButtons;
+    if style == WindowButtons::Janjinha {
+        return super::style::icon(ui, glyph, label, false);
+    }
+    let mac = style == WindowButtons::Mac;
+    let size = if mac {
+        egui::vec2(21.0, 29.0)
+    } else {
+        egui::vec2(42.0, 30.0)
+    };
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let colors = palette(ui.ctx());
+    if mac {
+        ui.painter().circle_filled(rect.center(), 6.8, color);
+    } else if response.hovered() {
+        let fill = if matches!(glyph, Icon::Close) {
+            egui::Color32::from_rgb(196, 43, 53)
+        } else {
+            colors.surface
+        };
+        ui.painter().rect_filled(rect, 2, fill);
+    }
+    if !mac || response.hovered() {
+        let ink = if mac {
+            egui::Color32::from_black_alpha(170)
+        } else if response.hovered() && matches!(glyph, Icon::Close) {
+            egui::Color32::WHITE
+        } else {
+            colors.text
+        };
+        super::icons::paint(
+            ui,
+            egui::Rect::from_center_size(
+                rect.center(),
+                egui::Vec2::splat(if mac { 9.0 } else { 14.0 }),
+            ),
+            glyph,
+            ink,
+        );
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    response.on_hover_text(label)
+}

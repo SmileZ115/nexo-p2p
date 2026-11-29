@@ -34,6 +34,18 @@ const FRAME: usize = 12 * 1024;
 const CHUNK: usize = 64 * 1024;
 pub const MAX_ACTIVE: usize = 8;
 
+pub fn message_text(value: &str) -> Option<String> {
+    let text: String = value
+        .trim()
+        .chars()
+        .filter(|ch| {
+            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(1500)
+        .collect();
+    (!text.trim().is_empty()).then_some(text)
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Contact {
     pub address: EndpointAddr,
@@ -73,8 +85,16 @@ impl Contact {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Request {
-    Message { id: Uuid, text: String },
-    File { name: String, bytes: u64 },
+    Message {
+        id: Uuid,
+        text: String,
+    },
+    File {
+        name: String,
+        bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room: Option<Uuid>,
+    },
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -93,6 +113,7 @@ pub enum Event {
         ack: oneshot::Sender<bool>,
     },
     Offer {
+        room: Option<Uuid>,
         peer: EndpointId,
         id: Uuid,
         name: String,
@@ -102,6 +123,7 @@ pub enum Event {
         progress: Progress,
     },
     Finished {
+        room: Option<Uuid>,
         peer: EndpointId,
         id: Uuid,
         result: Result<PathBuf>,
@@ -110,11 +132,13 @@ pub enum Event {
 
 pub type Progress = Arc<AtomicU64>;
 pub type Trusted = Arc<RwLock<HashSet<EndpointId>>>;
+pub type RoomTrust = Arc<RwLock<Option<(Uuid, HashSet<EndpointId>)>>>;
 
 #[derive(Clone)]
 pub struct Inbox {
     pub tx: mpsc::Sender<Event>,
     pub ctx: egui::Context,
+    pub room: RoomTrust,
 }
 
 impl Inbox {
@@ -176,14 +200,17 @@ pub async fn listen(endpoint: Endpoint, trusted: Trusted, inbox: Inbox) {
 
 async fn receive(connection: Connection, trusted: Trusted, inbox: Inbox) -> Result<()> {
     let peer = connection.remote_id();
-    ensure!(
-        trusted.read().is_ok_and(|friends| friends.contains(&peer)),
-        "Contato desconhecido."
-    );
+    let friend = trusted.read().is_ok_and(|friends| friends.contains(&peer));
+    let room_scope = inbox.room.read().ok().and_then(|current| {
+        let (scope, members) = current.as_ref()?;
+        members.contains(&peer).then_some(*scope)
+    });
+    ensure!(friend || room_scope.is_some(), "Contato desconhecido.");
     let (mut send, mut recv) = timeout(SETUP, connection.accept_bi()).await??;
     match read_frame(&mut recv).await? {
         Request::Message { id, text } => {
-            let text = crate::room::chat_text(&text).context("Mensagem vazia.")?;
+            ensure!(friend, "Mensagens diretas exigem um amigo.");
+            let text = message_text(&text).context("Mensagem vazia.")?;
             let (ack, accepted) = oneshot::channel();
             inbox
                 .send(Event::Message {
@@ -200,7 +227,11 @@ async fn receive(connection: Connection, trusted: Trusted, inbox: Inbox) -> Resu
             )
             .await?;
         }
-        Request::File { name, bytes } => {
+        Request::File { name, bytes, room } => {
+            ensure!(
+                room.map_or(friend, |scope| Some(scope) == room_scope),
+                "Oferta fora da sala."
+            );
             let name = safe_name(&name)?.to_owned();
             let (decision, choice) = oneshot::channel();
             let (cancel, cancelled) = oneshot::channel();
@@ -208,6 +239,7 @@ async fn receive(connection: Connection, trusted: Trusted, inbox: Inbox) -> Resu
             let progress = Progress::default();
             inbox
                 .send(Event::Offer {
+                    room,
                     peer,
                     id,
                     name,
@@ -229,7 +261,14 @@ async fn receive(connection: Connection, trusted: Trusted, inbox: Inbox) -> Resu
             if result.is_ok() {
                 let _ = write_frame(&mut send, &Reply::Saved).await;
             }
-            inbox.send(Event::Finished { peer, id, result }).await?;
+            inbox
+                .send(Event::Finished {
+                    room,
+                    peer,
+                    id,
+                    result,
+                })
+                .await?;
         }
     }
     send.finish()?;
@@ -267,6 +306,7 @@ pub async fn send_file(
     path: PathBuf,
     progress: Progress,
     size: Progress,
+    room: Option<Uuid>,
 ) -> Result<()> {
     ensure!(
         fs::metadata(&path).await?.is_file(),
@@ -288,7 +328,7 @@ pub async fn send_file(
     // Closing the connection on cancellation also releases offers awaiting a decision.
     let connection = CloseOnDrop(connection);
     let (mut send, mut recv) = connection.0.open_bi().await?;
-    write_frame(&mut send, &Request::File { name, bytes }).await?;
+    write_frame(&mut send, &Request::File { name, bytes, room }).await?;
     let answer = timeout(APPROVAL + SETUP, read_message::<Reply>(&mut recv))
         .await
         .context("O amigo não respondeu à oferta.")??;
@@ -509,6 +549,7 @@ mod tests {
             Inbox {
                 tx,
                 ctx: egui::Context::default(),
+                room: RoomTrust::default(),
             },
         ));
         let id = Uuid::new_v4();
@@ -545,6 +586,7 @@ mod tests {
             input.clone(),
             progress.clone(),
             size.clone(),
+            None,
         ));
         let Some(Event::Offer {
             peer,
@@ -580,6 +622,7 @@ mod tests {
             input,
             Progress::default(),
             Progress::default(),
+            None,
         ));
         let Some(Event::Offer {
             decision, cancel, ..
@@ -599,6 +642,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_room_member_can_send_files_without_dm_access() -> Result<()> {
+        let sender = bind(SecretKey::generate(), true).await?;
+        let receiver = bind(SecretKey::generate(), true).await?;
+        let (tx, mut events) = mpsc::channel(8);
+        let scope = Uuid::new_v4();
+        let room = Arc::new(RwLock::new(Some((scope, HashSet::from([sender.id()])))));
+        let listener = tokio::spawn(listen(
+            receiver.clone(),
+            Trusted::default(),
+            Inbox {
+                tx,
+                ctx: egui::Context::default(),
+                room,
+            },
+        ));
+        assert!(
+            send_message(
+                sender.clone(),
+                receiver.addr(),
+                Uuid::new_v4(),
+                "teste".into()
+            )
+            .await
+            .is_err()
+        );
+
+        let root = std::env::temp_dir().join(format!("janjinha-room-files-{}", Uuid::new_v4()));
+        fs::create_dir(&root).await?;
+        let input = root.join("origem.bin");
+        let output = root.join("recebido.bin");
+        fs::write(&input, b"arquivo na sala").await?;
+        let outgoing = tokio::spawn(send_file(
+            sender.clone(),
+            receiver.addr(),
+            input,
+            Progress::default(),
+            Progress::default(),
+            Some(scope),
+        ));
+        let Some(Event::Offer {
+            room,
+            decision,
+            cancel,
+            ..
+        }) = timeout(SETUP, events.recv()).await?
+        else {
+            bail!("Oferta ausente.");
+        };
+        assert_eq!(room, Some(scope));
+        assert!(decision.send(Some(output.clone())).is_ok());
+        let Some(Event::Finished { result, .. }) = timeout(SETUP, events.recv()).await? else {
+            bail!("Recebimento ausente.");
+        };
+        assert_eq!(result?, output);
+        outgoing.await??;
+        assert_eq!(fs::read(output).await?, b"arquivo na sala");
+        drop(cancel);
+        fs::remove_dir_all(root).await?;
+        listener.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_recipient_can_cancel_an_accepted_transfer() -> Result<()> {
         let sender = bind(SecretKey::generate(), true).await?;
         let receiver = bind(SecretKey::generate(), true).await?;
@@ -610,6 +716,7 @@ mod tests {
             Inbox {
                 tx,
                 ctx: egui::Context::default(),
+                room: RoomTrust::default(),
             },
         ));
         let connection = dial(sender.clone(), receiver.addr()).await?;
@@ -619,6 +726,7 @@ mod tests {
             &Request::File {
                 name: "teste.bin".into(),
                 bytes: 2,
+                room: None,
             },
         )
         .await?;
@@ -656,6 +764,7 @@ mod tests {
             Inbox {
                 tx,
                 ctx: egui::Context::default(),
+                room: RoomTrust::default(),
             },
         ));
         let connection = dial(sender.clone(), receiver.addr()).await?;
@@ -665,6 +774,7 @@ mod tests {
             &Request::File {
                 name: "teste.bin".into(),
                 bytes: 2,
+                room: None,
             },
         )
         .await?;

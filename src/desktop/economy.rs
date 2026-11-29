@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 use crate::{
-    preferences::{read_config, write_config},
+    integrity,
     profile::{AvatarFrame, BadgeLevels, Nameplate, NickEffect, NickFont, Profile},
 };
 
@@ -161,7 +161,7 @@ impl Wallet {
     const FILE: &str = "mercadinho.json";
 
     pub fn load() -> Self {
-        read_config(Self::FILE)
+        integrity::load(Self::FILE).unwrap_or_default()
     }
 
     pub fn owns(&self, item: Item) -> bool {
@@ -186,26 +186,31 @@ impl Wallet {
     }
 
     fn buy(&mut self, item: Item) -> anyhow::Result<()> {
-        if self.owns(item) {
-            return Ok(());
-        }
-        anyhow::ensure!(self.balance >= item.price(), "Saldo insuficiente.");
-        let mut next = self.clone();
-        next.balance -= item.price();
-        next.unlocked.push(item);
-        write_config(Self::FILE, &next)?;
-        *self = next;
+        *self = integrity::update(Self::FILE, |wallet: &mut Self| {
+            if wallet.owns(item) {
+                return Ok(false);
+            }
+            wallet.balance = wallet
+                .balance
+                .checked_sub(item.price())
+                .ok_or_else(|| std::io::Error::other("Saldo insuficiente."))?;
+            wallet.unlocked.push(item);
+            Ok(true)
+        })?;
         Ok(())
     }
 
     pub fn reward(&mut self, totals: &Totals, badges: BadgeLevels) -> std::io::Result<()> {
-        let mut next = self.clone();
-        next.apply_rewards(totals, badges);
-        if next.granted == self.granted {
+        let mut candidate = self.clone();
+        candidate.apply_rewards(totals, badges);
+        if candidate.granted == self.granted {
             return Ok(());
         }
-        write_config(Self::FILE, &next)?;
-        *self = next;
+        *self = integrity::update(Self::FILE, |wallet: &mut Self| {
+            let previous = wallet.granted.len();
+            wallet.apply_rewards(totals, badges);
+            Ok(previous != wallet.granted.len())
+        })?;
         Ok(())
     }
 
@@ -260,11 +265,33 @@ impl Desktop {
         if icon(ui, Icon::Shop, "Abrir mercadinho", self.shop.open).clicked() {
             self.shop.open = !self.shop.open;
         }
-        let coins = icon(ui, Icon::Coins, "Abrir mercadinho", self.shop.open);
-        let balance = ui
-            .button(self.wallet.balance.to_string())
-            .on_hover_text("Moedas · abrir mercadinho");
-        if balance.clicked() || coins.clicked() {
+        let label = format!("{} moedas · abrir mercadinho", self.wallet.balance);
+        let value = self.wallet.balance.to_string();
+        let font = egui::FontId::proportional(14.0);
+        let colors = palette(ui.ctx());
+        let text = ui.painter().layout_no_wrap(value, font, colors.text);
+        let size = Vec2::new(text.size().x + 35.0, 28.0);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        ui.painter().rect_filled(
+            rect,
+            8.0,
+            if response.hovered() {
+                colors.surface
+            } else {
+                colors.crust
+            },
+        );
+        let coin = egui::Rect::from_center_size(
+            rect.left_center() + Vec2::new(13.0, 0.0),
+            Vec2::splat(17.0),
+        );
+        super::icons::paint(ui, coin, Icon::Coins, colors.accent);
+        ui.painter().galley(
+            rect.left_center() + Vec2::new(25.0, -text.size().y / 2.0),
+            text,
+            colors.text,
+        );
+        if response.on_hover_text(label).clicked() {
             self.shop.open = !self.shop.open;
         }
     }

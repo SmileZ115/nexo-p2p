@@ -91,6 +91,27 @@ impl Theme {
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowButtons {
+    #[default]
+    Janjinha,
+    Mac,
+    System,
+}
+
+impl WindowButtons {
+    pub const ALL: [Self; 3] = [Self::Janjinha, Self::Mac, Self::System];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Janjinha => "Estilo Janjinha",
+            Self::Mac => "Estilo Mac",
+            Self::System => "Padrão do sistema",
+        }
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -106,10 +127,12 @@ pub struct Preferences {
     #[serde(skip_serializing_if = "crate::profile::recognition::Grants::is_empty")]
     pub badge_grants: crate::profile::recognition::Grants,
     pub turn: Option<String>,
+    pub directory: Option<String>,
     pub hardware: bool,
     pub opus: OpusSettings,
     pub encoder: VideoEncoder,
     pub theme: Theme,
+    pub window_buttons: WindowButtons,
     pub performance: Option<Performance>,
     pub auto_watch: bool,
     pub room_sounds: bool,
@@ -129,10 +152,12 @@ impl Default for Preferences {
             badge_identity: None,
             badge_grants: Default::default(),
             turn: None,
+            directory: None,
             hardware: true,
             opus: OpusSettings::default(),
             encoder: VideoEncoder::default(),
             theme: Theme::default(),
+            window_buttons: WindowButtons::default(),
             performance: None,
             auto_watch: true,
             room_sounds: true,
@@ -232,7 +257,7 @@ pub fn write_config(file: &str, data: &impl Serialize) -> io::Result<()> {
     result
 }
 
-fn config_file(file: &str) -> Option<PathBuf> {
+pub(crate) fn config_file(file: &str) -> Option<PathBuf> {
     #[cfg(windows)]
     let root = std::env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(not(windows))]

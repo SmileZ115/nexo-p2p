@@ -6,7 +6,9 @@ mod capture;
 mod desktop;
 mod diagnostics;
 mod direct;
+mod directory;
 mod display;
+mod integrity;
 mod media;
 mod metrics;
 mod preferences;
@@ -267,6 +269,7 @@ fn main() {
 fn run(log: Diagnostics, preferences: Preferences) -> Result<()> {
     let options = Options::parse()?;
     media::set_saved_turn(preferences.turn.clone());
+    directory::set_saved_endpoint(preferences.directory.clone());
     #[cfg(windows)]
     {
         display::enable_dpi_awareness();

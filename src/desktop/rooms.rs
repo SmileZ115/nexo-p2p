@@ -32,6 +32,24 @@ use super::{
     watch::{WatchEvent, WatchGrid},
 };
 
+async fn join_input(
+    input: String,
+    nick: String,
+    lan: bool,
+    log: crate::diagnostics::Diagnostics,
+) -> Result<Room> {
+    if crate::room::is_invite(input.trim().trim_start_matches('<')) {
+        return Room::join(input, nick, lan, log).await;
+    }
+    ensure!(
+        !lan,
+        "Em LAN, use o link completo ou abra uma sala recente."
+    );
+    let link =
+        tokio::task::spawn_blocking(move || crate::directory::resolve_invite(&input)).await??;
+    Room::join(link, nick, false, log).await
+}
+
 const WATCH_TIMEOUT: Duration = Duration::from_secs(45);
 const RECENT_LIMIT: usize = 12;
 const RECENT_FILE: &str = "salas.json";
@@ -69,6 +87,7 @@ struct Transmission {
 enum Task {
     Opened(Result<Room>, bool),
     Closed,
+    Keyword(Result<String>),
     Offered {
         to: Uuid,
         request: Uuid,
@@ -194,10 +213,7 @@ pub struct Rooms {
     generation: Uuid,
     room: Option<Room>,
     reopened: bool,
-    pub(super) chat_open: bool,
-    chat_log: std::collections::VecDeque<(String, String)>,
-    chat_draft: String,
-    chat_error: Option<String>,
+    keyword_busy: bool,
     profile: PublishedProfile,
     profile_card: ProfileCard,
     participants_open: bool,
@@ -232,10 +248,7 @@ impl Rooms {
             generation: Uuid::new_v4(),
             room: None,
             reopened: false,
-            chat_open: false,
-            chat_log: Default::default(),
-            chat_draft: String::new(),
-            chat_error: None,
+            keyword_busy: false,
 
             profile: PublishedProfile::default(),
             profile_card: ProfileCard::default(),
@@ -270,7 +283,27 @@ impl Rooms {
         self.room.is_some()
     }
 
-    pub fn activity(&self, broadcast: usize, watch: usize) -> super::activity::Sample {
+    pub fn file_peers(
+        &mut self,
+        endpoint: &iroh::Endpoint,
+    ) -> Option<(Uuid, Vec<(String, iroh::EndpointAddr)>)> {
+        let room = self.room.as_mut()?;
+        room.publish_file_contact(endpoint);
+        let peers = room
+            .members
+            .iter()
+            .filter(|member| member.id != room.id)
+            .filter_map(|member| {
+                Some((
+                    member.nick.clone(),
+                    member.file_contact.as_ref()?.address.clone(),
+                ))
+            })
+            .collect();
+        Some((room.file_scope(), peers))
+    }
+
+    pub fn activity(&self, status: &Status, watch: usize) -> super::activity::Sample {
         let Some(room) = self.room.as_ref() else {
             return super::activity::Sample::default();
         };
@@ -280,7 +313,11 @@ impl Rooms {
             hosted: room.creator && room.members.len() >= 2,
             reopened: self.reopened,
             lan: room.is_lan(),
-            broadcast,
+            broadcast: status.broadcasts.len(),
+            broadcast_with_viewers: status
+                .broadcasts
+                .iter()
+                .any(|stream| stream.peers.iter().any(|peer| peer.state == "connected")),
             watch,
         }
     }
@@ -314,7 +351,7 @@ impl Rooms {
             Task::Opened(
                 match target {
                     RoomTarget::Create(title) => Room::create(title, nick, lan, log).await,
-                    RoomTarget::Invite(link) => Room::join(link, nick, lan, log).await,
+                    RoomTarget::Invite(link) => join_input(link, nick, lan, log).await,
                     RoomTarget::Recent(room) => Room::reopen(room, nick, lan, log).await,
                 },
                 reopened,
@@ -349,10 +386,6 @@ impl Rooms {
 
     pub fn close_room(&mut self, ctx: &egui::Context, watch: &mut WatchGrid) {
         let room = self.room.take();
-        self.chat_open = false;
-        self.chat_log.clear();
-        self.chat_draft.clear();
-        self.chat_error = None;
         self.participants_open = false;
         self.profile_card = ProfileCard::default();
         self.avatars.clear();
@@ -366,6 +399,7 @@ impl Rooms {
             });
         }
         watch.sync_catalogue(ctx, &[]);
+        self.keyword_busy = false;
         self.receptions.clear();
         self.transmissions.clear();
         self.heard_viewers.clear();
@@ -477,7 +511,7 @@ impl Rooms {
         event: RoomEvent,
     ) {
         match event {
-            RoomEvent::State { members } => {
+            RoomEvent::State { mut members } => {
                 if let Some(room) = &mut self.room {
                     if room_sounds && !room.members.is_empty() {
                         if members.iter().any(|member| {
@@ -492,6 +526,7 @@ impl Rooms {
                             self.cues.play(Cue::RoomLeft);
                         }
                     }
+                    room.validate_file_contacts(&mut members);
                     room.members = members;
                 }
                 self.reconcile(ctx, status, watch);
@@ -529,12 +564,6 @@ impl Rooms {
                             .and_then(|data| decode_image(data, ASSET_BYTES)),
                     });
                 }
-            }
-            RoomEvent::Chat { nick, text, .. } => {
-                if self.chat_log.len() >= 100 {
-                    self.chat_log.pop_front();
-                }
-                self.chat_log.push_back((nick, text));
             }
             RoomEvent::Peer { from, message } => {
                 self.peer_message(ctx, from, message, watch, nick, status)
@@ -587,7 +616,7 @@ impl Rooms {
             .receptions
             .iter()
             .filter_map(|(&key, reception)| {
-                let revision = live[&key];
+                let revision = *live.get(&key)?;
                 (revision != reception.revision).then_some((key, revision))
             })
             .collect();
@@ -1034,6 +1063,16 @@ impl Rooms {
                 ctx.request_repaint();
             }
             Task::Closed if current => self.busy = false,
+            Task::Keyword(result) if current => {
+                self.keyword_busy = false;
+                match result {
+                    Ok(keyword) => {
+                        self.error = None;
+                        ctx.copy_text(keyword);
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
             Task::Offered {
                 to,
                 request,
@@ -1127,68 +1166,6 @@ impl Rooms {
         }
     }
 
-    pub fn chat_panel(&mut self, ctx: &egui::Context) {
-        let Some(room) = self.room.as_ref().filter(|_| self.chat_open) else {
-            return;
-        };
-        egui::SidePanel::right("room-chat")
-            .default_width(285.0)
-            .width_range(225.0..=420.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("Chat da sala");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon(ui, Icon::Close, "Fechar chat", false).clicked() {
-                            self.chat_open = false;
-                        }
-                    });
-                });
-                ui.separator();
-                if !room.chat {
-                    ui.label("O anfitrião precisa atualizar o Janjinha para usar o chat.");
-                    return;
-                }
-                egui::TopBottomPanel::bottom("room-chat-input").show_inside(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let input = ui.add(
-                            egui::TextEdit::singleline(&mut self.chat_draft)
-                                .desired_width((ui.available_width() - 67.0).max(40.0))
-                                .char_limit(1500)
-                                .hint_text("Mensagem"),
-                        );
-                        let enter =
-                            input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        let clicked = ui.button("Enviar").clicked();
-                        if enter || clicked {
-                            self.chat_error = room
-                                .send_chat(&self.chat_draft)
-                                .err()
-                                .map(|error| error.to_string());
-                            if self.chat_error.is_none() {
-                                self.chat_draft.clear();
-                            }
-                            input.request_focus();
-                        }
-                    });
-                    if let Some(message) = &self.chat_error {
-                        ui.colored_label(ui.visuals().error_fg_color, message);
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        if self.chat_log.is_empty() {
-                            ui.weak("Sem mensagens nesta sala.");
-                        }
-                        for (nick, text) in &self.chat_log {
-                            ui.strong(nick);
-                            ui.label(text);
-                            ui.add_space(4.0);
-                        }
-                    });
-            });
-    }
-
     pub fn header(&mut self, ui: &mut egui::Ui, participants_available: bool) -> bool {
         let Some(room) = &self.room else {
             return false;
@@ -1212,10 +1189,6 @@ impl Rooms {
                 }
                 if trigger.clicked() {
                     self.participants_open = !self.participants_open;
-                }
-                if icon(ui, Icon::Chat, "Chat da sala", self.chat_open).clicked() {
-                    self.chat_open = !self.chat_open;
-                    self.participants_open = false;
                 }
                 if self.participants_open {
                     let anchor = trigger.rect.right_bottom() + Vec2::new(0.0, 5.0);
@@ -1677,7 +1650,12 @@ impl Rooms {
                 .clicked()
                 .then(|| RoomAction::Open(RoomTarget::Create(self.title.clone())))
         } else {
-            code_edit(ui, "room-invite", &mut self.link, "Cole o link de convite");
+            code_edit(
+                ui,
+                "room-invite",
+                &mut self.link,
+                "Cole o link ou a palavra-chave",
+            );
             ui.add_enabled(
                 !self.link.trim().is_empty(),
                 primary_button(ui, "Entrar com convite"),
@@ -1750,6 +1728,39 @@ impl Rooms {
         action
     }
 
+    pub fn header_notice(&mut self, ui: &mut egui::Ui) {
+        self.show_error(ui);
+    }
+
+    pub fn copy_keyword(&mut self, ctx: &egui::Context) {
+        let Some(room) = self.room.as_ref() else {
+            return;
+        };
+        if self.keyword_busy {
+            return;
+        }
+        if room.is_lan() {
+            self.error = Some("Em LAN, use o link completo da sala.".into());
+            return;
+        }
+        let link = match room.invite_link() {
+            Ok(link) => link,
+            Err(error) => {
+                self.error = Some(error.to_string());
+                return;
+            }
+        };
+        self.keyword_busy = true;
+        self.submit(ctx, async move {
+            Task::Keyword(
+                tokio::task::spawn_blocking(move || crate::directory::create_invite(&link))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result),
+            )
+        });
+    }
+
     pub fn copy_invite(&mut self, ctx: &egui::Context) -> bool {
         let Some(room) = &self.room else {
             return false;
@@ -1798,6 +1809,7 @@ mod tests {
             id,
             nick: nick.into(),
             owner,
+            file_contact: None,
             profile: RoomProfile {
                 style: Profile {
                     nameplate: Nameplate::Aurora,
