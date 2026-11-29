@@ -8,8 +8,8 @@ Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.19.4-linux-x86_64.AppImage
-./Janjinha-0.19.4-linux-x86_64.AppImage
+chmod +x Janjinha-0.20.0-linux-x86_64.AppImage
+./Janjinha-0.20.0-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
@@ -25,17 +25,31 @@ O instalador para Windows não tem assinatura Authenticode. O SmartScreen pode m
 
 **Criar sala** lista as salas que você criou e permite reabri-las com o mesmo convite ou criar uma nova. **Entrar em uma sala** lista as salas que você visitou. Os convidados podem voltar enquanto a sala estiver aberta. Se o endereço de uma sala local mudar, copie o convite atualizado.
 
-Clique no seu avatar ou nick no canto inferior esquerdo para editar o perfil. A fonte, a cor e o efeito do nick, a bio, as imagens, a moldura e a placa ficam salvos no computador. A barra inferior, a lista de participantes e o mini perfil exibem a placa escolhida em **Molduras e placas**. Fotos e banners aceitam GIF animado, PNG, JPEG e WebP. O Janjinha redimensiona as imagens e preserva até os primeiros 48 quadros de um GIF.
+Clique no seu avatar ou nick no canto inferior esquerdo para editar o perfil. A fonte, a cor e o efeito do nick, a bio, as imagens, a moldura e a placa ficam salvos no computador. A lista de participantes exibe a placa escolhida em **Molduras e placas**. Fotos e banners aceitam GIF animado, PNG, JPEG e WebP. O Janjinha redimensiona as imagens e preserva até os primeiros 48 quadros de um GIF.
 
-No desktop, **Configurações → Perfil** reúne as abas **Identidade**, **Nick e cores**, **Molduras e placas**, **Mini perfil** e **Badges**. O mini perfil mostra uma tag de até cinco caracteres com emote opcional. A data de membro começa a ser registrada com esta versão para perfis existentes. Você pode ocultar essa data e as badges separadamente.
+No desktop, **Configurações → Perfil** reúne as abas **Identidade**, **Nick e cores**, **Molduras e placas**, **Mini perfil** e **Badges**. O mini perfil mostra uma tag de até cinco caracteres com emote opcional. A data de membro é registrada quando você cria o perfil. Você pode ocultar essa data e as badges separadamente.
 
-As badges de transmissão e audiência sobem de nível ao completar 1, 10, 50 e 100 horas. O tempo começa a ser contado com esta versão e é salvo no computador. A sala apresenta a badge de anfitrião no mini perfil do dono. A badge **Criador do Janjinha** exige um código privado de ativação em **Configurações → Perfil → Visibilidade**.
+As badges de transmissão e audiência sobem aos 30 minutos, 1 hora, 5 horas e depois em intervalos que aumentam com a progressão. Passe o mouse sobre uma badge para ver o nível, seu tempo acumulado e o próximo patamar. O perfil também pode mostrar as badges de anfitrião, sala frequente, multitelas, coruja e LAN. A badge **Criador do Janjinha** exige ativação em **Configurações → Perfil → Badges**.
+
+No **Mercadinho**, à direita no cabeçalho do desktop, use moedas para desbloquear molduras, fontes, efeitos, cores e placas. O saldo inicial de 145 moedas cobre uma escolha básica de cada categoria. A aba **Desafios** mostra o progresso e as recompensas. Níveis de badges e desafios concluídos dão moedas automaticamente uma vez no dispositivo. Equipe suas compras nas Configurações de perfil.
+
+Na primeira abertura da 0.20.0 no desktop, o Janjinha carrega configurações novas e mostra **O que há de novo**. As configurações e salas recentes anteriores ficam no diretório antigo para quem voltar à versão anterior. Logs antigos continuam na pasta de diagnóstico.
 
 No topo da sala, **Sair da sala** volta ao menu principal e o botão de participantes à direita abre a lista com os avatares. Clique em um participante para ver o mini perfil com nick, bio, foto e banner. Use **Limpar histórico** para excluir as entradas da lista aberta ou o botão ao lado de uma sala para excluir só aquela entrada. Apagar uma sala criada exclui também a chave local dessa sala. Quando o endereço salvo de uma sala pela internet parar de funcionar, o Janjinha consulta a localização publicada pelo criador no Iroh.
 
 O convite curto funciona a partir do Janjinha 0.7. Em um desktop Linux com a associação `janjinha://` registrada, o link também abre o aplicativo.
 
 **Configurações → Geral** permite desligar os avisos sonoros de entrada e saída da sala e das suas transmissões.
+
+### Chat, amigos e arquivos P2P
+
+Use o ícone **Chat da sala** no cabeçalho da sala para conversar com quem estiver conectado e usando uma versão compatível. O histórico da sala é temporário e fica disponível durante aquela sessão.
+
+Abra **Amigos** no cabeçalho, copie seu código e troque com a outra pessoa. Cada um adiciona o código do outro. O código inclui o nick e a identidade pública Iroh, usados para localizar o contato e autenticar a conexão. O histórico das últimas 100 mensagens diretas por contato fica neste dispositivo.
+
+Abra a conversa e clique em **Escolher arquivo…**. O destinatário pode aceitar, indicar o caminho de destino ou recusar. A transferência mostra progresso e velocidade e pode ser cancelada. O Janjinha lê e envia o arquivo em blocos, verifica a integridade com BLAKE3 e só publica o resultado no destino depois da conferência. Escolha uma pasta local que aceite hard links para que a publicação preserve arquivos existentes.
+
+As duas pessoas precisam estar online para mensagens diretas e arquivos. Se uma sair, reenvie quando ela voltar. O Janjinha envia os dados diretamente pelo Iroh, sem armazená-los em nuvem. Em redes restritivas pode usar os relays comunitários do Iroh, sujeitos à disponibilidade e à velocidade da rota. O TURN opcional vale para o vídeo e o áudio WebRTC. O modo `--lan` usa apenas a rede local.
 
 ### Várias capturas e a grade
 
@@ -60,7 +74,7 @@ Passe o mouse sobre o vídeo de um amigo para mostrar os controles de visualiza�
 - **Sem áudio** envia apenas vídeo e dispensa acesso à saída de áudio.
 - **Sistema inteiro** captura a mixagem da saída padrão, como o fone ou os alto-falantes em uso.
 - **Aplicativos específicos** mostra uma lista com caixas de seleção. Marque o player, o navegador, o jogo ou qualquer combinação que deve ser ouvida; deixe Discord e outros programas desmarcados.
-- **Linux**. Comece a reprodução e clique em **Atualizar aplicativos** se um programa silencioso ainda não aparecer. Os fluxos do PipeWire-Pulse são agrupados pelo aplicativo, casos genéricos como `WEBRTC VoiceEngine` usam o nome real do processo e a lista mostra o ícone instalado quando disponível. Pausar uma mídia não encerra mais a captura: o Janjinha mantém silêncio e reconecta sozinho quando o aplicativo cria um novo fluxo.
+- **Linux**. O Janjinha lista o Zen e alguns outros players ou navegadores mesmo sem reprodução ativa. Se outro programa ainda não aparecer, comece a reprodução e clique em **Atualizar agora**. Uma captura de aplicativo começa em silêncio quando necessário e se reconecta automaticamente quando o aplicativo volta a reproduzir.
 - **Windows 11**. Abra as janelas dos programas e marque-os na lista. Cada seleção captura o áudio do processo e dos seus subprocessos e todas são mixadas antes do Opus.
 
 Se o filme e o Discord estiverem misturados no mesmo fluxo de áudio ou no mesmo processo, use aplicativos separados para isolá-los.
@@ -103,7 +117,7 @@ Os arquivos ficam em `${XDG_STATE_HOME:-~/.local/state}/janjinha/` no Linux e em
 
 - `src/desktop.rs` e `src/desktop/` contêm a interface, a grade e os controles. `src/viewer.rs` apresenta vídeo e áudio de outras pessoas e `src/preview.rs` exibe a prévia local.
 - `src/capture.rs` e `src/display.rs` selecionam a fonte de vídeo. `src/audio/` contém o isolamento de áudio por plataforma.
-- `src/room.rs` conecta os participantes e distribui o catálogo de transmissões. `src/media.rs` e `src/signal.rs` controlam a codificação e a negociação WebRTC.
+- `src/room.rs` conecta os participantes e distribui o catálogo e o chat da sala. `src/direct.rs` gerencia mensagens diretas e arquivos P2P. `src/media.rs` e `src/signal.rs` controlam a codificação e a negociação WebRTC.
 - `src/diagnostics.rs` e `src/metrics.rs` registram os diagnósticos.
 
 ### Compilar e testar
@@ -132,14 +146,14 @@ Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os 
 
 ```sh
 python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-plugin /caminho/do/libgstpipewire.so
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.19.4-linux-x86_64.AppImage
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.20.0-linux-x86_64.AppImage
 ```
 
 Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O estágio usa `objdump` para incluir as dependências DLL e os plugins usados. Em seguida, gere o instalador com NSIS.
 
 ```sh
 python3 packaging/windows/stage.py target/release/janjinha.exe /caminho/do/gstreamer Janjinha
-python3 packaging/windows/installer.py Janjinha Janjinha-0.19.4-Windows-x64-Setup.exe
+python3 packaging/windows/installer.py Janjinha Janjinha-0.20.0-Windows-x64-Setup.exe
 ```
 
 ## Android

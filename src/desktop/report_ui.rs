@@ -57,6 +57,7 @@ impl Desktop {
         };
         draft.state = match result {
             Ok(issue) => {
+                self.activity.diagnostic(true, &self.host.log);
                 self.host
                     .log
                     .info("relatório", "Relatório enviado ao serviço de diagnóstico.");

@@ -43,6 +43,13 @@ pub(super) fn section<T>(
 
 const NAV_HEIGHT: f32 = 31.0;
 const NAV_WIDTH: f32 = 158.0;
+const PROFILE_TABS: [(Tab, &str); 5] = [
+    (Tab::Identity, "Identidade"),
+    (Tab::Nick, "Nick e cores"),
+    (Tab::Decorations, "Molduras e placas"),
+    (Tab::MiniProfile, "Mini perfil"),
+    (Tab::Badges, "Badges"),
+];
 
 fn sidebar(ui: &mut egui::Ui, selected: &mut SettingsTab, height: f32) {
     let colors = palette(ui.ctx());
@@ -62,17 +69,13 @@ fn sidebar(ui: &mut egui::Ui, selected: &mut SettingsTab, height: f32) {
                     .show(ui, |ui| {
                         nav_item(ui, selected, SettingsTab::General, "Geral");
                         nav_item(ui, selected, SettingsTab::Profile(Tab::Identity), "Perfil");
-                        ui.indent("profile-subsections", |ui| {
-                            for (page, label) in [
-                                (Tab::Identity, "Identidade"),
-                                (Tab::Nick, "Nick e cores"),
-                                (Tab::Decorations, "Molduras e placas"),
-                                (Tab::MiniProfile, "Mini perfil"),
-                                (Tab::Badges, "Badges"),
-                            ] {
-                                nav_item(ui, selected, SettingsTab::Profile(page), label);
-                            }
-                        });
+                        if matches!(selected, SettingsTab::Profile(_)) {
+                            ui.indent("profile-subsections", |ui| {
+                                for (page, label) in PROFILE_TABS {
+                                    nav_item(ui, selected, SettingsTab::Profile(page), label);
+                                }
+                            });
+                        }
                         for (page, label) in [
                             (SettingsTab::Audio, "Áudio"),
                             (SettingsTab::Video, "Vídeo"),
@@ -86,7 +89,11 @@ fn sidebar(ui: &mut egui::Ui, selected: &mut SettingsTab, height: f32) {
 }
 
 fn nav_item(ui: &mut egui::Ui, selected: &mut SettingsTab, page: SettingsTab, label: &str) {
-    let active = *selected == page && label != "Perfil";
+    let active = if label == "Perfil" {
+        matches!(selected, SettingsTab::Profile(_))
+    } else {
+        *selected == page
+    };
     let colors = palette(ui.ctx());
     let text = RichText::new(label).color(if active { colors.accent } else { colors.text });
     let button = egui::Button::new(text)
@@ -95,6 +102,7 @@ fn nav_item(ui: &mut egui::Ui, selected: &mut SettingsTab, page: SettingsTab, la
         .corner_radius(7_u8);
     if ui.add(button).clicked() {
         *selected = page;
+        ui.ctx().request_repaint();
     }
 }
 
@@ -158,6 +166,7 @@ impl Desktop {
                                     choose_image = settings.profile_editor.show(
                                         ui,
                                         &mut settings.preferences,
+                                        &self.wallet,
                                         self.avatar_loading,
                                         tab,
                                     );
@@ -179,7 +188,12 @@ impl Desktop {
                 }
             });
         if save {
-            match save_settings(settings, &mut self.preferences, &self.host.log) {
+            match save_settings(
+                settings,
+                &mut self.preferences,
+                &self.wallet,
+                &self.host.log,
+            ) {
                 Ok(()) => close = true,
                 Err(error) => settings.error = Some(error.to_string()),
             }
@@ -201,6 +215,7 @@ impl Desktop {
 fn save_settings(
     settings: &mut Settings,
     active: &mut Preferences,
+    wallet: &super::economy::Wallet,
     log: &Diagnostics,
 ) -> Result<()> {
     let prefs = &mut settings.preferences;
@@ -210,6 +225,10 @@ fn save_settings(
         "Informe uma cor HEX no formato #RRGGBB."
     );
     prefs.profile.normalize();
+    ensure!(
+        wallet.allows(&prefs.profile),
+        "Desbloqueie os itens no Mercadinho antes de equipar."
+    );
     if let Some(code) = &mut prefs.creator_code {
         *code = code.trim().to_owned();
         if code.is_empty() {
@@ -238,6 +257,7 @@ fn save_settings(
         log.change_directory(prefs.log_directory.as_deref())
             .context("Falha ao abrir a pasta de logs")?;
     }
+    crate::media::set_saved_turn(prefs.turn.clone());
     active.clone_from(prefs);
     active
         .save()
@@ -374,7 +394,13 @@ mod tests {
 
     #[test]
     fn both_settings_entry_points_draw_the_sidebar_in_a_horizontal_modal() {
-        for page in [SettingsTab::General, SettingsTab::Profile(Tab::Identity)] {
+        for page in [
+            SettingsTab::General,
+            SettingsTab::Profile(Tab::Identity),
+            SettingsTab::Audio,
+            SettingsTab::Video,
+            SettingsTab::Interface,
+        ] {
             let ctx = egui::Context::default();
             let mut selected = page;
             let result = ctx.run(
@@ -395,9 +421,15 @@ mod tests {
                 },
             );
             for label in ["Geral", "Identidade", "Mini perfil", "Conteúdo da seção"] {
-                assert!(result.shapes.iter().any(|shape| {
+                let visible = result.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
-                }), "seção {label} ausente ao abrir {page:?}");
+                });
+                assert_eq!(
+                    visible,
+                    !matches!(label, "Identidade" | "Mini perfil")
+                        || matches!(page, SettingsTab::Profile(_)),
+                    "visibilidade de {label} em {page:?}"
+                );
             }
             assert_eq!(selected, page);
         }

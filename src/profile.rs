@@ -109,27 +109,60 @@ pub fn account_age(created: chrono::NaiveDate, today: chrono::NaiveDate) -> u8 {
 pub struct BadgeLevels {
     pub broadcast: u8,
     pub watch: u8,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub broadcast_seconds: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub watch_seconds: u64,
+    pub multistream: bool,
+    pub regular: bool,
+    pub night_owl: bool,
+    pub lan: bool,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 impl BadgeLevels {
-    pub const HOURS: [u64; 4] = [1, 10, 50, 100];
+    pub const THRESHOLDS: [u64; 14] = [
+        1800,
+        3600,
+        5 * 3600,
+        10 * 3600,
+        15 * 3600,
+        20 * 3600,
+        25 * 3600,
+        35 * 3600,
+        50 * 3600,
+        75 * 3600,
+        115 * 3600,
+        175 * 3600,
+        265 * 3600,
+        400 * 3600,
+    ];
 
-    pub fn from_seconds(broadcast: u64, watch: u64) -> Self {
-        let level = |seconds| {
-            Self::HOURS
-                .iter()
-                .take_while(|&&hours| seconds / 3600 >= hours)
-                .count() as u8
-        };
+    pub fn from_seconds(broadcast_seconds: u64, watch_seconds: u64) -> Self {
+        let level = |seconds| Self::THRESHOLDS.partition_point(|&limit| limit <= seconds) as u8;
         Self {
-            broadcast: level(broadcast),
-            watch: level(watch),
+            broadcast: level(broadcast_seconds),
+            watch: level(watch_seconds),
+            broadcast_seconds,
+            watch_seconds,
+            ..Self::default()
         }
     }
 
     fn normalize(&mut self) {
-        self.broadcast = self.broadcast.min(Self::HOURS.len() as u8);
-        self.watch = self.watch.min(Self::HOURS.len() as u8);
+        if self.broadcast_seconds == 0 {
+            self.broadcast = self.broadcast.min(4);
+        } else {
+            self.broadcast = Self::from_seconds(self.broadcast_seconds, 0).broadcast;
+        }
+        if self.watch_seconds == 0 {
+            self.watch = self.watch.min(4);
+        } else {
+            self.watch = Self::from_seconds(0, self.watch_seconds).watch;
+        }
     }
 }
 
@@ -144,6 +177,10 @@ pub struct HiddenBadges {
     pub pioneer: bool,
     pub age: bool,
     pub faction: bool,
+    pub multistream: bool,
+    pub regular: bool,
+    pub night_owl: bool,
+    pub lan: bool,
 }
 
 impl HiddenBadges {
@@ -156,12 +193,26 @@ impl HiddenBadges {
         pioneer: true,
         age: true,
         faction: true,
+        multistream: true,
+        regular: true,
+        night_owl: true,
+        lan: true,
     };
 
     pub fn apply(self, levels: BadgeLevels) -> BadgeLevels {
         BadgeLevels {
             broadcast: if self.broadcast { 0 } else { levels.broadcast },
             watch: if self.watch { 0 } else { levels.watch },
+            broadcast_seconds: if self.broadcast {
+                0
+            } else {
+                levels.broadcast_seconds
+            },
+            watch_seconds: if self.watch { 0 } else { levels.watch_seconds },
+            multistream: !self.multistream && levels.multistream,
+            regular: !self.regular && levels.regular,
+            night_owl: !self.night_owl && levels.night_owl,
+            lan: !self.lan && levels.lan,
         }
     }
 }
@@ -410,22 +461,13 @@ mod tests {
     }
 
     #[test]
-    fn badges_upgrade_at_completed_hour_thresholds() {
-        assert_eq!(
-            BadgeLevels::from_seconds(3599, 3600),
-            BadgeLevels {
-                broadcast: 0,
-                watch: 1
-            }
-        );
-        assert_eq!(
-            BadgeLevels::from_seconds(36000, 360000),
-            BadgeLevels {
-                broadcast: 2,
-                watch: 4
-            }
-        );
-        assert_eq!(BadgeLevels::from_seconds(u64::MAX, 0).broadcast, 4);
+    fn badges_upgrade_at_each_threshold() {
+        for (index, &threshold) in BadgeLevels::THRESHOLDS.iter().enumerate() {
+            let badges = BadgeLevels::from_seconds(threshold - 1, threshold);
+            assert_eq!(usize::from(badges.broadcast), index);
+            assert_eq!(usize::from(badges.watch), index + 1);
+            assert_eq!(badges.watch_seconds, threshold);
+        }
     }
 
     #[test]

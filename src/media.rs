@@ -31,16 +31,23 @@ use crate::{
 
 pub const STUN: &str = "stun://stun.l.google.com:19302";
 
+static SAVED_TURN: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+pub fn set_saved_turn(value: Option<String>) {
+    if let Ok(mut saved) = SAVED_TURN.write() {
+        *saved = value;
+    }
+}
+
 pub fn configure_ice(rtc: &gst::Element, lan: bool, log: &Diagnostics) {
     if lan {
         return;
     }
     rtc.set_property("stun-server", STUN);
-    let settings: crate::preferences::Preferences = crate::preferences::read_config("config.json");
     let turn = std::env::var("JANJINHA_TURN_SERVER")
         .ok()
         .filter(|value| !value.trim().is_empty())
-        .or(settings.turn);
+        .or_else(|| SAVED_TURN.read().ok().and_then(|saved| saved.clone()));
     if let Some(turn) = turn {
         let turn = turn.trim();
         if crate::preferences::valid_turn(turn)

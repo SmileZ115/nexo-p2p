@@ -67,7 +67,7 @@ struct Transmission {
 }
 
 enum Task {
-    Opened(Result<Room>),
+    Opened(Result<Room>, bool),
     Closed,
     Offered {
         to: Uuid,
@@ -193,6 +193,11 @@ pub struct Rooms {
     rx: mpsc::Receiver<(Uuid, Task)>,
     generation: Uuid,
     room: Option<Room>,
+    reopened: bool,
+    pub(super) chat_open: bool,
+    chat_log: std::collections::VecDeque<(String, String)>,
+    chat_draft: String,
+    chat_error: Option<String>,
     profile: PublishedProfile,
     profile_card: ProfileCard,
     participants_open: bool,
@@ -226,6 +231,12 @@ impl Rooms {
             rx,
             generation: Uuid::new_v4(),
             room: None,
+            reopened: false,
+            chat_open: false,
+            chat_log: Default::default(),
+            chat_draft: String::new(),
+            chat_error: None,
+
             profile: PublishedProfile::default(),
             profile_card: ProfileCard::default(),
             participants_open: false,
@@ -247,8 +258,31 @@ impl Rooms {
         }
     }
 
+    pub fn close_participants(&mut self) {
+        self.participants_open = false;
+    }
+
+    pub fn needs_poll(&self) -> bool {
+        self.room.is_some() || self.busy
+    }
+
     pub fn active(&self) -> bool {
         self.room.is_some()
+    }
+
+    pub fn activity(&self, broadcast: usize, watch: usize) -> super::activity::Sample {
+        let Some(room) = self.room.as_ref() else {
+            return super::activity::Sample::default();
+        };
+        super::activity::Sample {
+            room: Some(room.id),
+            alone: room.members.len() < 2,
+            hosted: room.creator && room.members.len() >= 2,
+            reopened: self.reopened,
+            lan: room.is_lan(),
+            broadcast,
+            watch,
+        }
     }
 
     fn submit(
@@ -276,11 +310,15 @@ impl Rooms {
         let lan = self.host.options.lan;
         let log = self.host.log.clone();
         self.opening = Some(self.submit(ctx, async move {
-            Task::Opened(match target {
-                RoomTarget::Create(title) => Room::create(title, nick, lan, log).await,
-                RoomTarget::Invite(link) => Room::join(link, nick, lan, log).await,
-                RoomTarget::Recent(room) => Room::reopen(room, nick, lan, log).await,
-            })
+            let reopened = matches!(target, RoomTarget::Recent(_));
+            Task::Opened(
+                match target {
+                    RoomTarget::Create(title) => Room::create(title, nick, lan, log).await,
+                    RoomTarget::Invite(link) => Room::join(link, nick, lan, log).await,
+                    RoomTarget::Recent(room) => Room::reopen(room, nick, lan, log).await,
+                },
+                reopened,
+            )
         }));
     }
 
@@ -293,12 +331,10 @@ impl Rooms {
         }
     }
 
-    fn save_recent(&mut self, recent: Vec<RecentRoom>) {
-        match write_config(RECENT_FILE, &recent) {
-            Ok(()) => {
-                self.recent = recent;
-                self.error = None;
-            }
+    fn update_recent(&mut self, update: impl FnOnce(&mut Vec<RecentRoom>)) {
+        update(&mut self.recent);
+        match write_config(RECENT_FILE, &self.recent) {
+            Ok(()) => self.error = None,
             Err(error) => {
                 let message = format!("Não foi possível salvar as salas recentes · {error}");
                 self.host.log.warn("sala", &message);
@@ -313,17 +349,21 @@ impl Rooms {
 
     pub fn close_room(&mut self, ctx: &egui::Context, watch: &mut WatchGrid) {
         let room = self.room.take();
+        self.chat_open = false;
+        self.chat_log.clear();
+        self.chat_draft.clear();
+        self.chat_error = None;
         self.participants_open = false;
         self.profile_card = ProfileCard::default();
         self.avatars.clear();
         self.animated_avatars.clear();
         if let Some(room) = room.as_ref().filter(|room| room.creator) {
             let bookmark = room.bookmark();
-            let mut recent = self.recent.clone();
-            if let Some(saved) = recent.iter_mut().find(|saved| saved.same_room(&bookmark)) {
-                *saved = bookmark;
-                self.save_recent(recent);
-            }
+            self.update_recent(|recent| {
+                if let Some(saved) = recent.iter_mut().find(|saved| saved.same_room(&bookmark)) {
+                    *saved = bookmark;
+                }
+            });
         }
         watch.sync_catalogue(ctx, &[]);
         self.receptions.clear();
@@ -381,71 +421,8 @@ impl Rooms {
             &self.profile.profile,
             &self.profile.images,
         );
-        let mut events = Vec::new();
-        while let Some(event) = room.event() {
-            events.push(event);
-        }
-        for event in events {
-            match event {
-                RoomEvent::State { members } => {
-                    if let Some(room) = &mut self.room {
-                        if room_sounds && !room.members.is_empty() {
-                            if members.iter().any(|member| {
-                                member.id != room.id
-                                    && room.members.iter().all(|previous| previous.id != member.id)
-                            }) {
-                                self.cues.play(Cue::RoomJoined);
-                            }
-                            if room.members.iter().any(|member| {
-                                member.id != room.id
-                                    && members.iter().all(|next| next.id != member.id)
-                            }) {
-                                self.cues.play(Cue::RoomLeft);
-                            }
-                        }
-                        room.members = members;
-                    }
-                    self.reconcile(ctx, status, watch);
-                }
-                RoomEvent::ProfileImages {
-                    member,
-                    version,
-                    images,
-                } => {
-                    if let Some(avatar) = self
-                        .animated_avatars
-                        .get_mut(&member)
-                        .filter(|avatar| avatar.version == version)
-                    {
-                        avatar.bytes = images
-                            .avatar
-                            .as_deref()
-                            .and_then(|data| decode_image(data, FULL_AVATAR_BYTES));
-                    }
-                    if self.profile_card.member == Some(member)
-                        && self
-                            .profile_card
-                            .requested
-                            .is_some_and(|(expected, _)| expected == version)
-                    {
-                        self.profile_card.assets = Some(CardImages {
-                            version,
-                            avatar: images
-                                .avatar
-                                .as_deref()
-                                .and_then(|data| decode_image(data, FULL_AVATAR_BYTES)),
-                            banner: images
-                                .banner
-                                .as_deref()
-                                .and_then(|data| decode_image(data, ASSET_BYTES)),
-                        });
-                    }
-                }
-                RoomEvent::Peer { from, message } => {
-                    self.peer_message(ctx, from, message, watch, nick, status)
-                }
-                _ => {}
-            }
+        while let Some(event) = self.room.as_mut().and_then(Room::event) {
+            self.room_event(ctx, status, watch, nick, room_sounds, event);
         }
         if self.room.as_ref().is_some_and(Room::disconnected) {
             self.close_room(ctx, watch);
@@ -487,6 +464,82 @@ impl Rooms {
                     }
                 }
             }
+        }
+    }
+
+    fn room_event(
+        &mut self,
+        ctx: &egui::Context,
+        status: &Status,
+        watch: &mut WatchGrid,
+        nick: &str,
+        room_sounds: bool,
+        event: RoomEvent,
+    ) {
+        match event {
+            RoomEvent::State { members } => {
+                if let Some(room) = &mut self.room {
+                    if room_sounds && !room.members.is_empty() {
+                        if members.iter().any(|member| {
+                            member.id != room.id
+                                && room.members.iter().all(|previous| previous.id != member.id)
+                        }) {
+                            self.cues.play(Cue::RoomJoined);
+                        }
+                        if room.members.iter().any(|member| {
+                            member.id != room.id && members.iter().all(|next| next.id != member.id)
+                        }) {
+                            self.cues.play(Cue::RoomLeft);
+                        }
+                    }
+                    room.members = members;
+                }
+                self.reconcile(ctx, status, watch);
+            }
+            RoomEvent::ProfileImages {
+                member,
+                version,
+                images,
+            } => {
+                if let Some(avatar) = self
+                    .animated_avatars
+                    .get_mut(&member)
+                    .filter(|avatar| avatar.version == version)
+                {
+                    avatar.bytes = images
+                        .avatar
+                        .as_deref()
+                        .and_then(|data| decode_image(data, FULL_AVATAR_BYTES));
+                }
+                if self.profile_card.member == Some(member)
+                    && self
+                        .profile_card
+                        .requested
+                        .is_some_and(|(expected, _)| expected == version)
+                {
+                    self.profile_card.assets = Some(CardImages {
+                        version,
+                        avatar: images
+                            .avatar
+                            .as_deref()
+                            .and_then(|data| decode_image(data, FULL_AVATAR_BYTES)),
+                        banner: images
+                            .banner
+                            .as_deref()
+                            .and_then(|data| decode_image(data, ASSET_BYTES)),
+                    });
+                }
+            }
+            RoomEvent::Chat { nick, text, .. } => {
+                if self.chat_log.len() >= 100 {
+                    self.chat_log.pop_front();
+                }
+                self.chat_log.push_back((nick, text));
+            }
+            RoomEvent::Peer { from, message } => {
+                self.peer_message(ctx, from, message, watch, nick, status)
+            }
+            _ => {}
         }
     }
 
@@ -705,7 +758,11 @@ impl Rooms {
                         code,
                     },
                 ) {
-                    Ok(()) => self.receptions.get_mut(&key).unwrap().phase = WatchPhase::Watching,
+                    Ok(()) => {
+                        if let Some(reception) = self.receptions.get_mut(&key) {
+                            reception.phase = WatchPhase::Watching;
+                        }
+                    }
                     Err(error) => self.fail_watch(ctx, watch, key, error.to_string()),
                 }
             }
@@ -721,7 +778,9 @@ impl Rooms {
                 }
             }
             WatchEvent::Failed(_) => {
-                self.receptions.get_mut(&key).unwrap().phase = WatchPhase::Failed;
+                if let Some(reception) = self.receptions.get_mut(&key) {
+                    reception.phase = WatchPhase::Failed;
+                }
                 self.unwatch(key, tile);
             }
             WatchEvent::Join { .. } => unreachable!(),
@@ -754,6 +813,12 @@ impl Rooms {
                 .warn("recepção", &message);
             watch.fail_remote(ctx, request, message);
             self.unwatch(key, request);
+        }
+    }
+
+    fn drop_transmission(&mut self, member: Uuid, request: Uuid) {
+        if let Some(transmission) = self.transmissions.remove(&(member, request)) {
+            self.remove_peer(transmission);
         }
     }
 
@@ -915,8 +980,7 @@ impl Rooms {
                     .get(&(from, request))
                     .is_some_and(|item| item.stream == stream)
                 {
-                    let transmission = self.transmissions.remove(&(from, request)).unwrap();
-                    self.remove_peer(transmission);
+                    self.drop_transmission(from, request);
                 }
             }
             PeerMessage::Failed {
@@ -946,18 +1010,19 @@ impl Rooms {
 
     fn task(&mut self, ctx: &egui::Context, current: bool, task: Task) {
         match task {
-            Task::Opened(result) if current => {
+            Task::Opened(result, reopened) if current => {
                 self.busy = false;
                 self.opening = None;
                 match result {
                     Ok(room) => {
                         let bookmark = room.bookmark();
-                        let mut recent = self.recent.clone();
-                        recent.retain(|item| !item.same_room(&bookmark));
-                        recent.insert(0, bookmark);
-                        recent.truncate(RECENT_LIMIT);
-                        self.save_recent(recent);
+                        self.update_recent(|recent| {
+                            recent.retain(|item| !item.same_room(&bookmark));
+                            recent.insert(0, bookmark);
+                            recent.truncate(RECENT_LIMIT);
+                        });
                         self.room = Some(room);
+                        self.reopened = reopened;
                         self.menu = None;
                         self.link.clear();
                     }
@@ -1001,8 +1066,9 @@ impl Rooms {
                             },
                         );
                         if sent.is_ok() {
-                            self.transmissions.get_mut(&(to, request)).unwrap().peer =
-                                Some(invitation.id);
+                            if let Some(transmission) = self.transmissions.get_mut(&(to, request)) {
+                                transmission.peer = Some(invitation.id);
+                            }
                         } else {
                             self.transmissions.remove(&(to, request));
                             self.remove_peer(Transmission {
@@ -1046,12 +1112,7 @@ impl Rooms {
                         "sala",
                         format_args!("Falha ao conectar o espectador · {error:#}"),
                     );
-                    self.transmissions.remove(&(to, request));
-                    self.remove_peer(Transmission {
-                        stream,
-                        revision: 0,
-                        peer: Some(peer),
-                    });
+                    self.drop_transmission(to, request);
                     let _ = self.relay(
                         to,
                         PeerMessage::Failed {
@@ -1066,7 +1127,69 @@ impl Rooms {
         }
     }
 
-    pub fn header(&mut self, ui: &mut egui::Ui) -> bool {
+    pub fn chat_panel(&mut self, ctx: &egui::Context) {
+        let Some(room) = self.room.as_ref().filter(|_| self.chat_open) else {
+            return;
+        };
+        egui::SidePanel::right("room-chat")
+            .default_width(285.0)
+            .width_range(225.0..=420.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("Chat da sala");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon(ui, Icon::Close, "Fechar chat", false).clicked() {
+                            self.chat_open = false;
+                        }
+                    });
+                });
+                ui.separator();
+                if !room.chat {
+                    ui.label("O anfitrião precisa atualizar o Janjinha para usar o chat.");
+                    return;
+                }
+                egui::TopBottomPanel::bottom("room-chat-input").show_inside(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let input = ui.add(
+                            egui::TextEdit::singleline(&mut self.chat_draft)
+                                .desired_width((ui.available_width() - 67.0).max(40.0))
+                                .char_limit(1500)
+                                .hint_text("Mensagem"),
+                        );
+                        let enter =
+                            input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let clicked = ui.button("Enviar").clicked();
+                        if enter || clicked {
+                            self.chat_error = room
+                                .send_chat(&self.chat_draft)
+                                .err()
+                                .map(|error| error.to_string());
+                            if self.chat_error.is_none() {
+                                self.chat_draft.clear();
+                            }
+                            input.request_focus();
+                        }
+                    });
+                    if let Some(message) = &self.chat_error {
+                        ui.colored_label(ui.visuals().error_fg_color, message);
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        if self.chat_log.is_empty() {
+                            ui.weak("Sem mensagens nesta sala.");
+                        }
+                        for (nick, text) in &self.chat_log {
+                            ui.strong(nick);
+                            ui.label(text);
+                            ui.add_space(4.0);
+                        }
+                    });
+            });
+    }
+
+    pub fn header(&mut self, ui: &mut egui::Ui, participants_available: bool) -> bool {
         let Some(room) = &self.room else {
             return false;
         };
@@ -1074,14 +1197,25 @@ impl Rooms {
         ui.horizontal(|ui| {
             leave = icon(ui, Icon::Back, "Sair da sala", false).clicked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let trigger = icon(
-                    ui,
-                    Icon::Participants,
-                    "Participantes da sala",
-                    self.participants_open,
-                );
+                let trigger = ui
+                    .add_enabled_ui(participants_available, |ui| {
+                        icon(
+                            ui,
+                            Icon::Participants,
+                            "Participantes da sala",
+                            self.participants_open,
+                        )
+                    })
+                    .inner;
+                if !participants_available {
+                    self.participants_open = false;
+                }
                 if trigger.clicked() {
                     self.participants_open = !self.participants_open;
+                }
+                if icon(ui, Icon::Chat, "Chat da sala", self.chat_open).clicked() {
+                    self.chat_open = !self.chat_open;
+                    self.participants_open = false;
                 }
                 if self.participants_open {
                     let anchor = trigger.rect.right_bottom() + Vec2::new(0.0, 5.0);
@@ -1554,19 +1688,13 @@ impl Rooms {
         match action.or_else(|| self.recent_list(ui, owned)) {
             Some(RoomAction::Open(target)) => self.open_room(ctx, nick, target),
             Some(RoomAction::Forget(index)) => {
-                let mut recent = self.recent.clone();
-                recent.remove(index);
-                self.save_recent(recent);
+                self.update_recent(|recent| {
+                    recent.remove(index);
+                });
                 self.confirm_clear = false;
             }
             Some(RoomAction::Clear(owned)) => {
-                let recent = self
-                    .recent
-                    .iter()
-                    .filter(|entry| entry.owned() != owned)
-                    .cloned()
-                    .collect();
-                self.save_recent(recent);
+                self.update_recent(|recent| recent.retain(|entry| entry.owned() != owned));
                 self.confirm_clear = false;
             }
             None => {}
@@ -1656,6 +1784,7 @@ mod tests {
                 room_invite: None,
             },
             String::new(),
+            Default::default(),
             log.clone(),
         );
         let mut rooms = Rooms::new(host, Handle::current());
@@ -1695,7 +1824,7 @@ mod tests {
         for _ in 0..3 {
             output = ctx.run(input(), |ctx| {
                 egui::TopBottomPanel::top("room-header").show(ctx, |ui| {
-                    rooms.header(ui);
+                    rooms.header(ui, true);
                 });
                 egui::CentralPanel::default().show(ctx, |ui| {
                     ui.painter()

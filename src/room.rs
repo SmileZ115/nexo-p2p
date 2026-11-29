@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -40,6 +40,18 @@ const MAX_MEMBERS: usize = 24;
 pub const MAX_STREAMS_PER_MEMBER: usize = 24;
 const QUEUE: usize = 96;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(23);
+
+pub fn chat_text(value: &str) -> Option<String> {
+    let text: String = value
+        .trim()
+        .chars()
+        .filter(|ch| {
+            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(1500)
+        .collect();
+    (!text.trim().is_empty()).then_some(text)
+}
 
 pub fn is_invite(input: &str) -> bool {
     input.starts_with(LINK_PREFIX) || input.starts_with(LEGACY_LINK_PREFIX)
@@ -104,6 +116,13 @@ pub enum RoomEvent {
     Welcome {
         id: Uuid,
         title: String,
+        #[serde(default)]
+        chat: bool,
+    },
+    Chat {
+        from: Uuid,
+        nick: String,
+        text: String,
     },
     State {
         members: Vec<Member>,
@@ -141,6 +160,9 @@ enum Command {
     ViewProfile {
         member: Uuid,
     },
+    Chat {
+        text: String,
+    },
     #[serde(other)]
     Ignored,
 }
@@ -149,6 +171,8 @@ enum Command {
 struct Join {
     access: Uuid,
     nick: String,
+    #[serde(default)]
+    chat: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -227,6 +251,7 @@ pub struct Room {
     pub id: Uuid,
     pub title: String,
     pub creator: bool,
+    pub chat: bool,
     pub members: Vec<Member>,
     tx: mpsc::Sender<Command>,
     rx: mpsc::Receiver<RoomEvent>,
@@ -327,6 +352,7 @@ impl Room {
             id,
             title,
             creator: true,
+            chat: true,
             members: vec![local],
             tx,
             rx,
@@ -370,18 +396,19 @@ impl Room {
             if !lan { log_relay_status(&endpoint, &log); }
             anyhow!("Não houve resposta da sala. Confirme se o anfitrião está online e se o convite ainda é atual.")
         })??;
-        let (mut send, mut recv, id, title) = timeout(Duration::from_secs(4), async {
+        let (mut send, mut recv, id, title, chat) = timeout(Duration::from_secs(4), async {
             let (mut send, mut recv) = connection.open_bi().await?;
             write_frame(
                 &mut send,
                 &Join {
                     access: invite.access,
                     nick: nick.clone(),
+                    chat: true,
                 },
             )
             .await?;
             match read_frame(&mut recv).await? {
-                RoomEvent::Welcome { id, title } => Ok((send, recv, id, title)),
+                RoomEvent::Welcome { id, title, chat } => Ok((send, recv, id, title, chat)),
                 RoomEvent::Denied { message } => bail!("{message}"),
                 _ => bail!("A sala respondeu com um protocolo inesperado."),
             }
@@ -440,6 +467,7 @@ impl Room {
             id,
             title: signal::stream_title(&title).unwrap_or_else(|| "Sala".into()),
             creator: false,
+            chat,
             members: Vec::new(),
             tx,
             rx,
@@ -465,7 +493,6 @@ impl Room {
         }
     }
 
-    #[cfg(target_os = "android")]
     pub fn is_lan(&self) -> bool {
         self.invite.lan
     }
@@ -596,6 +623,17 @@ impl Room {
         self.tx
             .try_send(Command::Route { to, message })
             .map_err(|_| anyhow::anyhow!("A conexão com a sala está indisponível."))
+    }
+
+    pub fn send_chat(&self, text: &str) -> Result<()> {
+        ensure!(
+            self.chat,
+            "O anfitrião precisa atualizar o Janjinha para usar o chat."
+        );
+        let text = chat_text(text).context("Escreva uma mensagem.")?;
+        self.tx
+            .try_send(Command::Chat { text })
+            .map_err(|_| anyhow!("O chat está ocupado. Tente novamente."))
     }
 
     pub fn event(&mut self) -> Option<RoomEvent> {
@@ -784,6 +822,8 @@ async fn bind(lan: bool, owner: Option<&RoomOwner>, log: &Diagnostics) -> Result
 
 struct Participant {
     member: Member,
+    chat: bool,
+    last_chat: Option<Instant>,
     images: ProfileImages,
     outbox: mpsc::Sender<RoomEvent>,
 }
@@ -792,6 +832,7 @@ enum Remote {
     Join {
         id: Uuid,
         nick: String,
+        chat: bool,
         outbox: mpsc::Sender<RoomEvent>,
     },
     Command {
@@ -814,6 +855,8 @@ async fn serve(
         local_id,
         Participant {
             member: local,
+            chat: true,
+            last_chat: None,
             images: ProfileImages::default(),
             outbox,
         },
@@ -845,9 +888,9 @@ async fn serve(
             }
             event = remote.recv() => {
                 match event {
-                    Some(Remote::Join { id, nick, outbox }) => {
-                        if outbox.try_send(RoomEvent::Welcome { id, title: title.clone() }).is_ok() {
-                            people.insert(id, Participant { images: ProfileImages::default(), member: Member { id, nick, owner: false, profile: RoomProfile::default(), streams: Vec::new() }, outbox });
+                    Some(Remote::Join { id, nick, chat, outbox }) => {
+                        if outbox.try_send(RoomEvent::Welcome { id, title: title.clone(), chat: true }).is_ok() {
+                            people.insert(id, Participant { chat, last_chat: None, images: ProfileImages::default(), member: Member { id, nick, owner: false, profile: RoomProfile::default(), streams: Vec::new() }, outbox });
                             log.info("sala", "Um participante entrou.");
                             true
                         } else { false }
@@ -876,6 +919,30 @@ fn apply(people: &mut BTreeMap<Uuid, Participant>, sender: Uuid, command: Comman
     }
     match command {
         Command::Ignored => false,
+        Command::Chat { text } => {
+            let Some(text) = chat_text(&text) else {
+                return false;
+            };
+            let Some(author) = people.get_mut(&sender).filter(|peer| peer.chat) else {
+                return false;
+            };
+            if author
+                .last_chat
+                .is_some_and(|sent| sent.elapsed() < Duration::from_millis(250))
+            {
+                return false;
+            }
+            author.last_chat = Some(Instant::now());
+            let nick = author.member.nick.clone();
+            for peer in people.values().filter(|peer| peer.chat) {
+                let _ = peer.outbox.try_send(RoomEvent::Chat {
+                    from: sender,
+                    nick: nick.clone(),
+                    text: text.clone(),
+                });
+            }
+            false
+        }
         Command::ViewProfile { member } => {
             if let Some(participant) = people.get(&member)
                 && let Some(version) = participant.member.profile.images
@@ -1000,7 +1067,14 @@ async fn serve_peer(
     }
     let nick = signal::nickname(&join.nick).unwrap_or_else(|| "Janjinha".into());
     let (outbox, mut outbound) = mpsc::channel(QUEUE);
-    events.send(Remote::Join { id, nick, outbox }).await?;
+    events
+        .send(Remote::Join {
+            id,
+            nick,
+            chat: join.chat,
+            outbox,
+        })
+        .await?;
     let write = async {
         while let Some(event) = outbound.recv().await {
             write_frame(&mut send, &event).await?;
@@ -1120,6 +1194,25 @@ mod tests {
         })
         .await
         .expect("expected room event")
+    }
+
+    #[tokio::test]
+    async fn chat_delivers_the_same_message_to_host_and_guest() -> Result<()> {
+        let log = Diagnostics::default();
+        let mut host = Room::create("Sala".into(), "Bia".into(), true, log.clone()).await?;
+        let mut guest = Room::join(host.invite_link()?, "Gabi".into(), true, log).await?;
+        assert!(host.chat && guest.chat);
+        assert!(guest.send_chat("    ").is_err());
+        guest.send_chat(" Olá, sala! ")?;
+        let id = guest.id;
+        for room in [&mut host, &mut guest] {
+            let event = next(room, |event| matches!(event, RoomEvent::Chat { .. })).await;
+            assert!(matches!(event, RoomEvent::Chat { from, nick, text }
+                if from == id && nick == "Gabi" && text == "Olá, sala!"));
+        }
+        guest.close().await;
+        host.close().await;
+        Ok(())
     }
 
     #[tokio::test]

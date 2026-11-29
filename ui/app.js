@@ -78,8 +78,10 @@ async function perform(task, progress, modal = false) {
   }
 }
 
+let audioKbps = 0;
+
 function bandText(preset) {
-  return ((preset.kbps + 128) / 1000).toLocaleString("pt-BR", {
+  return ((preset.kbps + audioKbps) / 1000).toLocaleString("pt-BR", {
     maximumFractionDigits: 1,
   }) + " Mb/s por amigo";
 }
@@ -253,6 +255,7 @@ async function init() {
   try {
     const config = await api("config");
     presets = config.presets;
+    audioKbps = config.audio_kbps;
     displays = config.displays;
     ui["audio-source"].textContent = config.audio_source;
     ui.display.replaceChildren(...displays.map((screen) =>

@@ -23,7 +23,6 @@ a:hover { text-decoration: underline; }
 .bar-inner { min-height: 68px; display: flex; justify-content: space-between; align-items: center; gap: 16px; }
 .brand, nav { display: flex; align-items: center; gap: 12px; }
 .brand { font-size: 19px; font-weight: 700; letter-spacing: -.025em; white-space: nowrap; }
-.brand > span:last-child { color: var(--muted); font-weight: 500; margin-left: -6px; }
 .brand-icon { display: grid; width: 32px; height: 32px; place-items: center; border-radius: 9px; background: var(--accent); color: #173429; }
 .brand-icon::before { content: ""; width: 11px; height: 11px; border: 2px solid currentColor; border-radius: 3px; transform: rotate(45deg); }
 nav { gap: 20px; font-size: 14px; }

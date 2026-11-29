@@ -175,6 +175,33 @@ pub fn valid_turn(value: &str) -> bool {
             .is_ok_and(|url| matches!(url.scheme(), "turn" | "turns") && url.host_str().is_some())
 }
 
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ReleaseState {
+    active_version: String,
+    pub saw_news: bool,
+}
+
+impl ReleaseState {
+    const FILE: &str = "versao.json";
+
+    pub fn activate() -> Self {
+        let mut state: Self = read_config(Self::FILE);
+        let version = env!("CARGO_PKG_VERSION");
+        if state.active_version != version {
+            state.active_version = version.to_owned();
+            state.saw_news = false;
+            let _ = write_config(Self::FILE, &state);
+        }
+        state
+    }
+
+    pub fn dismiss(&mut self) -> io::Result<()> {
+        self.saw_news = true;
+        write_config(Self::FILE, self)
+    }
+}
+
 pub fn read_config<T: serde::de::DeserializeOwned + Default>(file: &str) -> T {
     config_file(file)
         .and_then(|path| fs::read(path).ok())
@@ -213,5 +240,7 @@ fn config_file(file: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|root| root.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-    root.map(|root| root.join("janjinha").join(file))
+    // A new storage generation starts with defaults while retaining the old
+    // files for anyone who rolls back. Diagnostics use their own directory.
+    root.map(|root| root.join("janjinha").join("estado-v2").join(file))
 }

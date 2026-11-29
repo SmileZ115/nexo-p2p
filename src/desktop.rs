@@ -1,7 +1,9 @@
 mod activity;
 mod avatar;
 mod cues;
+mod economy;
 mod emotes;
+mod friends;
 mod icons;
 mod identity_art;
 mod profile_decor;
@@ -51,6 +53,10 @@ enum Event {
     Upload(Result<u32>),
     Report(Result<PathBuf>),
     ReportSubmitted(Result<crate::report::Submitted>),
+    FriendsReady(Result<iroh::Endpoint>),
+    FriendMessageSent(iroh::EndpointId, Uuid, String, Result<()>),
+    FriendFilePicked(iroh::EndpointId, Result<Option<PathBuf>>),
+    FriendFileSent(iroh::EndpointId, Uuid, Result<()>),
 }
 
 struct Desktop {
@@ -77,6 +83,10 @@ struct Desktop {
     avatar_error: Option<String>,
     avatar_texture: avatar::ImageCache,
     activity: activity::Activity,
+    wallet: economy::Wallet,
+    shop: economy::Shop,
+    release: crate::preferences::ReleaseState,
+    friends: friends::Friends,
     #[cfg(any(windows, target_os = "linux"))]
     window_corners: window::NativeCorners,
     sound: AudioChoice,
@@ -173,7 +183,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
             let watch = watch::WatchGrid::new(runtime.clone(), host.log.clone());
             let rooms = rooms::Rooms::new(host.clone(), runtime.clone());
             let startup_invite = host.options.room_invite.clone();
-            let app = Desktop {
+            let mut app = Desktop {
                 host,
                 runtime,
                 tx,
@@ -199,6 +209,10 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 avatar_error: None,
                 avatar_texture: avatar::ImageCache::default(),
                 activity: activity::Activity::load(),
+                wallet: economy::Wallet::load(),
+                shop: economy::Shop::default(),
+                release: crate::preferences::ReleaseState::activate(),
+                friends: friends::Friends::load(),
                 #[cfg(any(windows, target_os = "linux"))]
                 window_corners: window::NativeCorners::default(),
                 sound: AudioChoice::System,
@@ -221,6 +235,9 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 exit_prompt: None,
                 closing: false,
             };
+            if !app.preferences.nick.is_empty() && app.friends.has_contacts() {
+                app.start_friends(&cc.egui_ctx);
+            }
             app.test_performance(&cc.egui_ctx);
             app.monitor_cameras(&cc.egui_ctx);
             Ok(Box::new(app))
@@ -250,7 +267,8 @@ impl Desktop {
                 self.title_controls(ui);
                 if self.rooms.active() {
                     ui.separator();
-                    if self.rooms.header(ui) {
+                    let participants_available = self.settings.is_none() && self.report.is_none();
+                    if self.rooms.header(ui, participants_available) {
                         self.exit_prompt = Some(ExitPrompt::Room);
                     }
                 }
@@ -262,7 +280,15 @@ impl Desktop {
         let p = palette(&ctx);
         let (bar, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::hover());
-        let drag = egui::Rect::from_min_max(bar.min, egui::pos2(bar.right() - 102.0, bar.bottom()));
+        let controls_width = if self.preferences.nick.is_empty() {
+            102.0
+        } else {
+            210.0
+        };
+        let drag = egui::Rect::from_min_max(
+            bar.min,
+            egui::pos2(bar.right() - controls_width, bar.bottom()),
+        );
         let response = ui.interact(
             drag,
             ui.id().with("window-drag"),
@@ -313,6 +339,11 @@ impl Desktop {
         }
         if icon(ui, Icon::Minimize, "Minimizar janela", false).clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        if !self.preferences.nick.is_empty() {
+            ui.add_space(7.0);
+            self.shop_actions(ui);
+            self.friend_actions(ui);
         }
     }
 
@@ -468,6 +499,20 @@ impl Desktop {
                     self.loading_sources = false;
                     match result {
                         Ok(sources) => {
+                            #[cfg(target_os = "linux")]
+                            let sources = {
+                                let mut sources = sources;
+                                for (app, selected) in
+                                    self.sources.iter().zip(&self.selected_sources)
+                                {
+                                    if *selected
+                                        && !sources.iter().any(|source| source.key == app.key)
+                                    {
+                                        sources.push(app.clone());
+                                    }
+                                }
+                                sources
+                            };
                             let unchanged = self.sources.len() == sources.len()
                                 && self.sources.iter().zip(&sources).all(|(old, new)| {
                                     old.key == new.key
@@ -544,7 +589,10 @@ impl Desktop {
                 Event::Report(result) => {
                     self.preparing_report = false;
                     match result {
-                        Ok(path) => self.report = Some(report_ui::Draft::new(path)),
+                        Ok(path) => {
+                            self.activity.diagnostic(false, &self.host.log);
+                            self.report = Some(report_ui::Draft::new(path));
+                        }
                         Err(error) => {
                             let message = format!("Falha ao preparar o relatório · {error:#}");
                             self.host.log.warn("relatório", &message);
@@ -555,6 +603,18 @@ impl Desktop {
                     }
                 }
                 Event::ReportSubmitted(result) => self.finish_diagnostic(result),
+                Event::FriendsReady(result) => self.finish_friends(ctx, result),
+                Event::FriendMessageSent(peer, id, text, result) => {
+                    self.finish_dm(peer, id, text, result)
+                }
+                Event::FriendFilePicked(peer, result) => self.friend_file_picked(ctx, peer, result),
+                Event::FriendFileSent(peer, id, result) => {
+                    self.friends.finish_file(
+                        peer,
+                        id,
+                        result.map(|()| "Arquivo entregue e verificado.".into()),
+                    );
+                }
                 Event::Capture(result) => {
                     self.capture_busy = false;
                     match result {
@@ -787,7 +847,7 @@ impl Desktop {
                 custom: None,
                 adaptive: false,
                 encoder: self.preferences.encoder,
-                opus: self.preferences.opus,
+                opus: Some(self.preferences.opus),
                 change: self.change,
                 sound: self.sound != AudioChoice::Off,
                 audio,
@@ -1243,6 +1303,7 @@ impl Desktop {
     }
 
     fn open_settings(&mut self, tab: SettingsTab) {
+        self.rooms.close_participants();
         self.settings
             .get_or_insert_with(|| Settings {
                 id: Uuid::new_v4(),
@@ -1303,6 +1364,33 @@ impl Desktop {
         });
     }
 
+    fn news(&mut self, ctx: &egui::Context) {
+        if self.release.saw_news {
+            return;
+        }
+        let response = egui::Modal::new(egui::Id::new("release-news")).show(ctx, |ui| {
+            ui.set_width(400.0);
+            ui.heading("O que há de novo");
+            ui.weak(format!("Janjinha {}", env!("CARGO_PKG_VERSION")));
+            ui.separator();
+            ui.label("• Badges com novos níveis e crachás de sala.");
+            ui.label("• Moedas, mercadinho e desafios com recompensas.");
+            ui.label(
+                "• Chat de sala, mensagens diretas e envio gratuito de arquivos grandes via P2P.",
+            );
+            ui.add_space(8.0);
+            ui.add(primary_button(ui, "Fechar")).clicked()
+        });
+        if response.inner || response.should_close() {
+            if let Err(error) = self.release.dismiss() {
+                self.host.log.warn(
+                    "app",
+                    format_args!("Falha ao salvar aviso de versão · {error}"),
+                );
+            }
+        }
+    }
+
     fn close_settings(&mut self, ctx: &egui::Context) {
         if self.settings.take().is_some() {
             style::install(ctx, self.preferences.theme);
@@ -1335,9 +1423,11 @@ impl eframe::App for Desktop {
             self.exit_prompt = Some(ExitPrompt::App);
         }
         self.events(ctx);
+        self.friends.poll();
         if self.preferences.nick.is_empty() {
             self.window_header(ctx);
             self.identity(ctx);
+            self.news(ctx);
             self.confirm_exit(ctx);
             return;
         }
@@ -1346,11 +1436,16 @@ impl eframe::App for Desktop {
         }
         self.poll(ctx);
         self.watch.update(ctx);
-        let badges = self.activity.tick(
-            self.rooms.active() && !self.status.broadcasts.is_empty(),
-            self.watch.receiving_video(),
-            &self.host.log,
-        );
+        let sample = self
+            .rooms
+            .activity(self.status.broadcasts.len(), self.watch.receiving_count());
+        let badges = self.activity.tick(sample, &self.host.log);
+        if let Err(error) = self.wallet.reward(self.activity.totals(), badges) {
+            self.host.log.warn(
+                "mercadinho",
+                format_args!("Falha ao salvar recompensas · {error}"),
+            );
+        }
         self.rooms.sync(
             ctx,
             &self.status,
@@ -1368,6 +1463,7 @@ impl eframe::App for Desktop {
             self.window_header(ctx);
             if self.rooms.active() {
                 self.room_footer(ctx);
+                self.rooms.chat_panel(ctx);
             }
             if let Some(error) = self.seen_failure.as_ref().filter(|_| self.show_failure) {
                 egui::TopBottomPanel::bottom("capture-error").show(ctx, |ui| {
@@ -1409,10 +1505,20 @@ impl eframe::App for Desktop {
         if self.transmit_open {
             self.transmit_window(ctx);
         }
+        self.shop_window(ctx);
+        self.friends_window(ctx);
         self.settings_window(ctx);
         self.report_window(ctx);
+        self.news(ctx);
         self.confirm_exit(ctx);
-        ctx.request_repaint_after(Duration::from_millis(300));
+        if self.rooms.needs_poll()
+            || self.capture_busy
+            || self.host_busy
+            || self.transmit_open
+            || !self.status.broadcasts.is_empty()
+        {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
     }
 }
 

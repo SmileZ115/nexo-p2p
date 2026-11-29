@@ -7,7 +7,6 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering::Relaxed},
-        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -44,23 +43,25 @@ pub(super) struct Target {
     key: String,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct StreamTarget {
+#[derive(Clone, Copy)]
+struct SinkInput {
     index: u32,
     sink: u32,
-    client: Option<u32>,
-    process: Option<String>,
 }
 
-impl From<&SinkInputInfo<'_>> for StreamTarget {
-    fn from(input: &SinkInputInfo<'_>) -> Self {
-        Self {
-            index: input.index,
-            sink: input.sink,
-            client: input.client,
-            process: input.proplist.get_str(properties::APPLICATION_PROCESS_ID),
-        }
-    }
+fn sink_input_identity(input: &SinkInputInfo<'_>) -> (String, String, Option<String>) {
+    let application = input.proplist.get_str(properties::APPLICATION_NAME);
+    let binary = input
+        .proplist
+        .get_str(properties::APPLICATION_PROCESS_BINARY);
+    let process = input.proplist.get_str(properties::APPLICATION_PROCESS_ID);
+    let (key, label) = application_identity(
+        application.as_deref(),
+        binary.as_deref(),
+        process.as_deref(),
+        input.name.as_deref(),
+    );
+    (key, label, binary)
 }
 
 pub fn record_environment(log: &Diagnostics) {
@@ -99,18 +100,7 @@ pub(super) fn applications() -> Result<Vec<App>> {
     let streams = pulse.query(&stop, |context, result| {
         context.introspect().get_sink_input_info_list(move |item| {
             result.read(item, |input| {
-                let application = input.proplist.get_str(properties::APPLICATION_NAME);
-                let binary = input
-                    .proplist
-                    .get_str(properties::APPLICATION_PROCESS_BINARY);
-                let process = input.proplist.get_str(properties::APPLICATION_PROCESS_ID);
-                let fallback = input.name.as_deref().map(str::to_owned);
-                let (key, label) = application_identity(
-                    application.as_deref(),
-                    binary.as_deref(),
-                    process.as_deref(),
-                    fallback.as_deref(),
-                );
+                let (key, label, binary) = sink_input_identity(input);
                 Candidate {
                     key,
                     label,
@@ -118,8 +108,6 @@ pub(super) fn applications() -> Result<Vec<App>> {
                         .proplist
                         .get_str(properties::APPLICATION_ICON_NAME)
                         .or(binary),
-                    target: StreamTarget::from(input),
-                    score: (!input.corked, !input.mute, input.index),
                 }
             })
         })
@@ -129,15 +117,20 @@ pub(super) fn applications() -> Result<Vec<App>> {
         applications
             .entry(candidate.key.clone())
             .and_modify(|current| {
-                if candidate.score > current.score {
-                    current.target = candidate.target.clone();
-                    current.score = candidate.score;
-                }
                 if current.icon_name.is_none() {
                     current.icon_name = candidate.icon_name.clone();
                 }
             })
             .or_insert(candidate);
+    }
+    for key in running_audio_apps() {
+        applications
+            .entry(key.clone())
+            .or_insert_with(|| Candidate {
+                label: pretty_application_name(&key),
+                key,
+                icon_name: None,
+            });
     }
     Ok(applications
         .into_values()
@@ -158,8 +151,6 @@ struct Candidate {
     key: String,
     label: String,
     icon_name: Option<String>,
-    target: StreamTarget,
-    score: (bool, bool, u32),
 }
 
 fn application_identity(
@@ -191,17 +182,50 @@ fn application_identity(
     (key, label)
 }
 
+// Pulse may only create the first sink-input when playback begins.
+fn running_audio_apps() -> impl Iterator<Item = String> {
+    // SAFETY: geteuid has no parameters and just reads the process credentials.
+    let uid = unsafe { libc::geteuid() };
+    fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(move |entry| {
+            use std::os::unix::fs::MetadataExt;
+            entry.file_name().to_str()?.parse::<u32>().ok()?;
+            if entry.metadata().ok()?.uid() != uid {
+                return None;
+            }
+            let name = fs::read_to_string(entry.path().join("comm")).ok()?;
+            let key = clean_binary(name.trim());
+            matches!(
+                key.as_str(),
+                "zen" | "zen-browser" | "firefox" | "chromium" | "chrome" | "brave" | "spotify"
+            )
+            .then(|| canonical_binary(&key).to_owned())
+        })
+}
+
+fn canonical_binary(binary: &str) -> &str {
+    match binary {
+        "zen-browser" => "zen",
+        name => name,
+    }
+}
+
 fn clean_binary(binary: &str) -> String {
     let binary = Path::new(binary)
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .to_lowercase();
-    binary
-        .strip_suffix(".exe")
-        .or_else(|| binary.strip_suffix("-bin"))
-        .unwrap_or(&binary)
-        .to_owned()
+    canonical_binary(
+        binary
+            .strip_suffix(".exe")
+            .or_else(|| binary.strip_suffix("-bin"))
+            .unwrap_or(&binary),
+    )
+    .to_owned()
 }
 
 fn generic_stream_name(name: &str) -> bool {
@@ -411,9 +435,10 @@ impl AppCapture {
                     .join(", ")
             ),
         );
-        let stop = Arc::new(AtomicBool::new(false));
-        let (send, receive) = mpsc::sync_channel(apps.len());
-        let mut workers = Vec::with_capacity(apps.len());
+        let mut capture = Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            workers: Vec::with_capacity(apps.len()),
+        };
         for (index, app) in apps.iter().enumerate() {
             let source = pipeline
                 .by_name(&format!("capture_audio_{index}"))
@@ -421,39 +446,13 @@ impl AppCapture {
                 .context("Entrada de áudio do aplicativo indisponível.")?;
             let target = app.target.clone();
             let label = app.label.clone();
-            let worker_stop = stop.clone();
-            let send = send.clone();
+            let stop = capture.stop.clone();
             let log = log.clone();
-            workers.push(
+            capture.workers.push(
                 thread::Builder::new()
                     .name(format!("janjinha-pulse-{index}"))
-                    .spawn(move || {
-                        let result = record(&target, &label, &source, &worker_stop, &send, &log);
-                        if let Err(error) = result {
-                            let message = format!("{error:#}");
-                            let _ = send.try_send(Err(message.clone()));
-                            if !worker_stop.load(Relaxed) {
-                                log.warn("áudio", &message);
-                                let _ = source.post_message(
-                                    gst::message::Error::builder(
-                                        gst::ResourceError::Read,
-                                        &message,
-                                    )
-                                    .src(&source)
-                                    .build(),
-                                );
-                            }
-                        }
-                    })?,
+                    .spawn(move || record(&target, &label, &source, &stop, &log))?,
             );
-        }
-        drop(send);
-        let capture = Self { stop, workers };
-        for _ in apps {
-            receive
-                .recv_timeout(PULSE_TIMEOUT * 4)
-                .context("O servidor de áudio demorou para iniciar um dos aplicativos.")?
-                .map_err(anyhow::Error::msg)?;
         }
         Ok(Some(capture))
     }
@@ -566,88 +565,65 @@ fn record(
     label: &str,
     source: &gst_app::AppSrc,
     stop: &AtomicBool,
-    ready: &mpsc::SyncSender<Result<(), String>>,
     log: &Diagnostics,
-) -> Result<()> {
-    let mut started = false;
+) {
     let mut waiting = false;
     let mut received_audio = false;
     while !stop.load(Relaxed) {
-        match record_once(
+        let result = record_once(
             target,
             label,
             source,
             stop,
-            ready,
-            &mut started,
+            &mut waiting,
             &mut received_audio,
             log,
-        ) {
-            Ok(true) => {
-                waiting = false;
+        );
+        if stop.load(Relaxed) {
+            return;
+        }
+        if !waiting {
+            match result {
+                Ok(()) => log.info(
+                    "áudio",
+                    format_args!("{label} sem fluxo ativo · aguardando reprodução"),
+                ),
+                Err(error) => log.warn(
+                    "áudio",
+                    format_args!("{label} · aguardando reconexão do áudio · {error:#}"),
+                ),
             }
-            Ok(false) => {
-                if !started {
-                    ready.send(Ok(()))?;
-                    started = true;
-                }
-                if !waiting {
-                    log.info(
-                        "áudio",
-                        format_args!("{label} pausou ou trocou de fluxo · aguardando retorno"),
-                    );
-                    waiting = true;
-                }
-            }
-            Err(error) if started => {
-                log.warn("áudio", format_args!("Reconexão de {label} · {error:#}"));
-                waiting = true;
-            }
-            Err(error) => return Err(error),
+            waiting = true;
         }
         for _ in 0..10 {
-            if stop.load(Relaxed) {
-                return Ok(());
+            if stop.load(Relaxed) || push(source, vec![0; FRAGMENT as usize * 2]).is_err() {
+                return;
             }
-            push(source, vec![0; FRAGMENT as usize * 2])?;
             thread::sleep(Duration::from_millis(20));
         }
     }
-    Ok(())
 }
 
-/// Captures the current Pulse sink-input for an application. Returning false
-/// means that the stable application still exists but its transient audio
-/// stream is absent (for example while a browser video is paused).
 fn record_once(
     target: &Target,
     label: &str,
     source: &gst_app::AppSrc,
     stop: &AtomicBool,
-    ready: &mpsc::SyncSender<Result<(), String>>,
-    started: &mut bool,
+    waiting: &mut bool,
     received_audio: &mut bool,
     log: &Diagnostics,
-) -> Result<bool> {
+) -> Result<()> {
     let mut pulse = Pulse::connect(stop)?;
     let current = pulse.query(stop, |context, result| {
         context.introspect().get_sink_input_info_list(move |item| {
             result.read(item, |input| {
-                let application = input.proplist.get_str(properties::APPLICATION_NAME);
-                let binary = input
-                    .proplist
-                    .get_str(properties::APPLICATION_PROCESS_BINARY);
-                let process = input.proplist.get_str(properties::APPLICATION_PROCESS_ID);
-                let fallback = input.name.as_deref().map(str::to_owned);
-                let (key, _) = application_identity(
-                    application.as_deref(),
-                    binary.as_deref(),
-                    process.as_deref(),
-                    fallback.as_deref(),
-                );
+                let (key, _, _) = sink_input_identity(input);
                 (
                     key,
-                    StreamTarget::from(input),
+                    SinkInput {
+                        index: input.index,
+                        sink: input.sink,
+                    },
                     (!input.corked, !input.mute, input.index),
                 )
             })
@@ -658,7 +634,7 @@ fn record_once(
         .filter(|(key, _, _)| key == &target.key)
         .max_by_key(|(_, _, score)| *score)
     else {
-        return Ok(false);
+        return Ok(());
     };
     let removed = Rc::new(Cell::new(false));
     let changed = removed.clone();
@@ -758,15 +734,7 @@ fn record_once(
             "{label} · monitor conectado · fluxo={index} · saída={sink} · fonte={monitor}"
         ),
     );
-    if !*started {
-        ready.send(Ok(()))?;
-    } else {
-        log.info(
-            "áudio",
-            format_args!("{label} voltou a reproduzir · captura reconectada"),
-        );
-    }
-    *started = true;
+    *waiting = false;
 
     let mut last_buffer = Instant::now();
     let connected_at = Instant::now();
@@ -774,7 +742,7 @@ fn record_once(
     while !stop.load(Relaxed) {
         pulse.iterate()?;
         if removed.get() || stream.get_state() != stream::State::Ready {
-            return Ok(false);
+            return Ok(());
         }
         match stream
             .peek()
@@ -817,7 +785,7 @@ fn record_once(
             .discard()
             .context("Falha ao liberar o áudio do aplicativo.")?;
     }
-    Ok(true)
+    Ok(())
 }
 
 fn push(source: &gst_app::AppSrc, samples: Vec<u8>) -> Result<()> {
@@ -834,7 +802,67 @@ fn push(source: &gst_app::AppSrc, samples: Vec<u8>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::application_identity;
+    use super::*;
+
+    #[test]
+    fn isolated_audio_starts_silently_and_mixes_later_samples() -> Result<()> {
+        gst::init()?;
+        let source = Source::Applications(vec![App {
+            label: "Aplicativo de teste".into(),
+            key: "janjinha-test-no-audio-stream".into(),
+            icon: None,
+            target: Target {
+                key: "janjinha-test-no-audio-stream".into(),
+            },
+        }]);
+        let description = format!("{} ! appsink name=output sync=false", pipeline(&source)?);
+        let pipeline = gst::parse::launch(&description)?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow::anyhow!("Pipeline de teste inválido"))?;
+        let output = pipeline
+            .by_name("output")
+            .and_downcast::<gst_app::AppSink>()
+            .context("Saída de teste ausente")?;
+        let input = pipeline
+            .by_name("capture_audio_0")
+            .and_downcast::<gst_app::AppSrc>()
+            .context("Entrada de teste ausente")?;
+        pipeline.set_state(gst::State::Playing)?;
+        let exercise = || -> Result<()> {
+            let capture = AppCapture::start(&source, &pipeline, Diagnostics::default())?;
+            let sample = output
+                .try_pull_sample(gst::ClockTime::from_seconds(2))
+                .context("O mixer esperou pelo primeiro áudio do aplicativo")?;
+            let buffer = sample.buffer().context("Amostra de silêncio ausente")?;
+            let data = buffer.map_readable()?;
+            ensure!(
+                !data.is_empty() && data.as_slice().iter().all(|&byte| byte == 0),
+                "O mixer deveria iniciar em silêncio"
+            );
+            drop(capture);
+
+            // Model the first buffers when the application begins playback.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                push(&input, vec![10; FRAGMENT as usize * 2])?;
+                let sample = output.try_pull_sample(gst::ClockTime::from_mseconds(30));
+                if let Some(buffer) = sample.as_ref().and_then(|sample| sample.buffer())
+                    && buffer
+                        .map_readable()?
+                        .as_slice()
+                        .iter()
+                        .any(|&byte| byte != 0)
+                {
+                    return Ok(());
+                }
+            }
+            bail!("O mixer não incorporou o áudio após o início da transmissão.")
+        };
+        let result = exercise();
+        pipeline.set_state(gst::State::Null)?;
+        result?;
+        Ok(())
+    }
 
     #[test]
     fn browser_streams_share_one_application_identity() {
@@ -847,6 +875,10 @@ mod tests {
         let tab = application_identity(Some("Zen"), Some("zen-bin"), Some("200"), None);
         assert_eq!(browser, ("zen".into(), "Zen".into()));
         assert_eq!(tab, ("zen".into(), "Zen".into()));
+        assert_eq!(
+            application_identity(None, Some("zen-browser"), None, None),
+            tab
+        );
     }
 
     #[test]

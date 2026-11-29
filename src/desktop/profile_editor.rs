@@ -102,9 +102,11 @@ impl Editor {
         &mut self,
         ui: &mut egui::Ui,
         prefs: &mut Preferences,
+        wallet: &super::economy::Wallet,
         loading: bool,
         tab: Tab,
     ) -> Option<avatar::ImageKind> {
+        use super::economy::Item;
         let mut image = None;
         match tab {
             Tab::Identity => section(ui, "Identidade", |ui| {
@@ -194,71 +196,79 @@ impl Editor {
                     }
                 }
             }),
-            Tab::Nick => section(ui, "Aparência do nick", |ui| {
-                ui.label(RichText::new("Fonte").strong());
-                ui.horizontal_wrapped(|ui| {
-                    for &font in NickFont::ALL {
-                        let preview = Profile {
-                            font,
-                            color: prefs.profile.color,
-                            ..Default::default()
-                        };
-                        if tile(
-                            ui,
-                            Vec2::new(105.0, 64.0),
-                            prefs.profile.font == font,
-                            |ui| {
-                                profile_ui::nick(ui, &preview, "Gg", "", 23.0, Sense::hover());
-                                ui.weak(font.label());
-                            },
-                        ) {
-                            prefs.profile.font = font;
+            Tab::Nick => {
+                section(ui, "Aparência do nick", |ui| {
+                    ui.label(RichText::new("Fonte").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        for &font in NickFont::ALL {
+                            let preview = Profile {
+                                font,
+                                color: prefs.profile.color,
+                                ..Default::default()
+                            };
+                            if tile(
+                                ui,
+                                Vec2::new(105.0, 64.0),
+                                prefs.profile.font == font,
+                                wallet.owns(Item::Font(font)),
+                                |ui| {
+                                    profile_ui::nick(ui, &preview, "Gg", "", 23.0, Sense::hover());
+                                    ui.weak(font.label());
+                                },
+                            ) {
+                                prefs.profile.font = font;
+                            }
                         }
-                    }
-                });
-                ui.add_space(8.0);
-                ui.label(RichText::new("Efeito").strong());
-                ui.horizontal_wrapped(|ui| {
-                    for &effect in NickEffect::ALL {
-                        let preview = Profile {
-                            color: prefs.profile.color,
-                            effect,
-                            ..Default::default()
-                        };
-                        let label = if effect == NickEffect::Default {
-                            "Sólido"
-                        } else {
-                            effect.label()
-                        };
-                        if tile(
-                            ui,
-                            Vec2::new(105.0, 44.0),
-                            prefs.profile.effect == effect,
-                            |ui| {
-                                ui.add_space(8.0);
-                                profile_ui::nick(ui, &preview, label, "", 14.0, Sense::hover());
-                            },
-                        ) {
-                            prefs.profile.effect = effect;
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                self.colors(ui, &mut prefs.profile.color);
-                if prefs.profile.effect == NickEffect::Prismatic {
+                    });
                     ui.add_space(8.0);
-                    prism_colors(ui, &mut prefs.profile);
-                }
-                ui.add_space(8.0);
-                profile_ui::nick(
-                    ui,
-                    &prefs.profile,
-                    sample_nick(&prefs.nick),
-                    "",
-                    23.0,
-                    Sense::hover(),
-                );
-            }),
+                    ui.label(RichText::new("Efeito").strong());
+                    ui.horizontal_wrapped(|ui| {
+                        for &effect in NickEffect::ALL {
+                            let preview = Profile {
+                                color: prefs.profile.color,
+                                effect,
+                                ..Default::default()
+                            };
+                            let label = if effect == NickEffect::Default {
+                                "Sólido"
+                            } else {
+                                effect.label()
+                            };
+                            if tile(
+                                ui,
+                                Vec2::new(105.0, 44.0),
+                                prefs.profile.effect == effect,
+                                wallet.owns(Item::Effect(effect)),
+                                |ui| {
+                                    ui.add_space(8.0);
+                                    profile_ui::nick(ui, &preview, label, "", 14.0, Sense::hover());
+                                },
+                            ) {
+                                prefs.profile.effect = effect;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    self.colors(ui, &mut prefs.profile.color, wallet);
+                    if prefs.profile.effect == NickEffect::Prismatic {
+                        ui.add_space(8.0);
+                        if wallet.owns(Item::CustomColor) {
+                            prism_colors(ui, &mut prefs.profile);
+                        } else {
+                            ui.weak("Desbloqueie Cor HEX personalizada para escolher as cores do prisma.");
+                        }
+                    }
+                    ui.add_space(8.0);
+                    profile_ui::nick(
+                        ui,
+                        &prefs.profile,
+                        sample_nick(&prefs.nick),
+                        "",
+                        23.0,
+                        Sense::hover(),
+                    );
+                })
+            }
             Tab::Decorations => section(ui, "Molduras e placas", |ui| {
                 ui.label(RichText::new("Moldura de avatar").strong());
                 ui.horizontal_wrapped(|ui| {
@@ -267,6 +277,7 @@ impl Editor {
                             ui,
                             Vec2::new(105.0, 74.0),
                             prefs.profile.avatar_frame == frame,
+                            wallet.owns(Item::Frame(frame)),
                             |ui| {
                                 avatar::show(
                                     ui,
@@ -342,7 +353,16 @@ impl Editor {
                                 Sense::hover(),
                             );
                         });
-                        if response.on_hover_text(plate.label()).clicked() {
+                        let unlocked = wallet.owns(Item::Plate(plate));
+                        if response
+                            .on_hover_text(if unlocked {
+                                plate.label()
+                            } else {
+                                "Desbloqueie no Mercadinho"
+                            })
+                            .clicked()
+                            && unlocked
+                        {
                             prefs.profile.nameplate = plate;
                         }
                     }
@@ -429,6 +449,10 @@ impl Editor {
                     (&mut badges.pioneer, "Pioneiro"),
                     (&mut badges.age, "Tempo de Janjinha"),
                     (&mut badges.faction, "Facção"),
+                    (&mut badges.multistream, "Multitelas"),
+                    (&mut badges.regular, "Frequente em Salas"),
+                    (&mut badges.night_owl, "Coruja"),
+                    (&mut badges.lan, "Rede LAN"),
                 ] {
                     let mut shown = !*hidden;
                     ui.checkbox(&mut shown, name);
@@ -602,19 +626,13 @@ impl Editor {
         });
     }
 
-    fn colors(&mut self, ui: &mut egui::Ui, current: &mut Option<[u8; 3]>) {
-        const COLORS: [([u8; 3], &str); 10] = [
-            ([143, 92, 255], "Violeta"),
-            ([58, 233, 141], "Verde"),
-            ([51, 173, 248], "Azul"),
-            ([226, 71, 235], "Magenta"),
-            ([248, 68, 128], "Rosa"),
-            ([255, 101, 91], "Coral"),
-            ([255, 201, 86], "Dourado"),
-            ([88, 225, 219], "Turquesa"),
-            ([250, 245, 255], "Branco"),
-            ([177, 186, 211], "Cinza"),
-        ];
+    fn colors(
+        &mut self,
+        ui: &mut egui::Ui,
+        current: &mut Option<[u8; 3]>,
+        wallet: &super::economy::Wallet,
+    ) {
+        use super::economy::{COLORS, Item};
         ui.label(RichText::new("Cor do nick").strong());
         ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(current.is_none(), "Tema").clicked() {
@@ -636,12 +654,25 @@ impl Editor {
                         egui::StrokeKind::Outside,
                     );
                 }
-                if response.on_hover_text(label).clicked() {
+                let unlocked = wallet.allows_color(color);
+                if response
+                    .on_hover_text(if unlocked {
+                        label
+                    } else {
+                        "Desbloqueie no Mercadinho"
+                    })
+                    .clicked()
+                    && unlocked
+                {
                     *current = Some(color);
                     self.hex = format_hex(color);
                 }
             }
         });
+        if !wallet.owns(Item::CustomColor) {
+            ui.weak("Desbloqueie Cor HEX personalizada no Mercadinho.");
+            return;
+        }
         ui.horizontal(|ui| {
             let default = palette(ui.ctx()).text.to_array();
             let mut color = current.unwrap_or([default[0], default[1], default[2]]);
@@ -715,6 +746,7 @@ fn tile(
     ui: &mut egui::Ui,
     size: Vec2,
     selected: bool,
+    unlocked: bool,
     contents: impl FnOnce(&mut egui::Ui),
 ) -> bool {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -744,7 +776,12 @@ fn tile(
     );
     child.set_clip_rect(ui.clip_rect().intersect(rect));
     contents(&mut child);
-    response.clicked()
+    if unlocked {
+        response.clicked()
+    } else {
+        response.on_hover_text("Desbloqueie no Mercadinho");
+        false
+    }
 }
 
 fn sample_nick(nick: &str) -> &str {

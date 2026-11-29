@@ -47,7 +47,7 @@ impl ImageKind {
 }
 
 pub(super) async fn choose(kind: ImageKind) -> Result<Option<Vec<u8>>> {
-    let Some(path) = choose_file(kind).await? else {
+    let Some(path) = choose_file(kind.title(), true).await? else {
         return Ok(None);
     };
     tokio::task::spawn_blocking(move || {
@@ -423,9 +423,12 @@ pub(super) fn show(
 }
 
 #[cfg(target_os = "linux")]
-pub(super) async fn choose_file(kind: ImageKind) -> Result<Option<PathBuf>> {
+pub(super) async fn choose_file(
+    title: &'static str,
+    _images_only: bool,
+) -> Result<Option<PathBuf>> {
     let request = ashpd::desktop::file_chooser::SelectedFiles::open_file()
-        .title(kind.title())
+        .title(title)
         .modal(true)
         .multiple(false)
         .send()
@@ -439,7 +442,7 @@ pub(super) async fn choose_file(kind: ImageKind) -> Result<Option<PathBuf>> {
 }
 
 #[cfg(windows)]
-pub(super) async fn choose_file(kind: ImageKind) -> Result<Option<PathBuf>> {
+pub(super) async fn choose_file(title: &'static str, images_only: bool) -> Result<Option<PathBuf>> {
     tokio::task::spawn_blocking(move || {
         use std::{ffi::OsString, mem::size_of, os::windows::ffi::OsStringExt};
         use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -447,10 +450,14 @@ pub(super) async fn choose_file(kind: ImageKind) -> Result<Option<PathBuf>> {
             OFN_PATHMUSTEXIST, OPENFILENAMEW,
         };
         let mut path = vec![0_u16; 32_768];
-        let filter: Vec<_> = "Imagens\0*.gif;*.png;*.jpg;*.jpeg;*.webp\0\0"
-            .encode_utf16()
-            .collect();
-        let title: Vec<_> = kind.title().encode_utf16().chain([0]).collect();
+        let filter: Vec<_> = if images_only {
+            "Imagens\0*.gif;*.png;*.jpg;*.jpeg;*.webp\0\0"
+        } else {
+            "Todos os arquivos\0*.*\0\0"
+        }
+        .encode_utf16()
+        .collect();
+        let title: Vec<_> = title.encode_utf16().chain([0]).collect();
         let mut options = OPENFILENAMEW {
             lStructSize: size_of::<OPENFILENAMEW>() as u32,
             lpstrFilter: filter.as_ptr(),

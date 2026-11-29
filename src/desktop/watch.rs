@@ -223,20 +223,22 @@ impl WatchGrid {
     }
 
     fn check_layout(&mut self, ctx: &egui::Context) {
-        if self
-            .focused
-            .is_some_and(|id| self.streams.iter().all(|stream| stream.id != id))
-        {
+        for id in [self.focused, self.pip].into_iter().flatten() {
+            if self.streams.iter().all(|stream| stream.id != id) {
+                self.clear_tile_layout(ctx, id);
+            }
+        }
+    }
+
+    fn clear_tile_layout(&mut self, ctx: &egui::Context, id: Uuid) {
+        if self.pip == Some(id) {
+            self.pip = None;
+        }
+        if self.focused == Some(id) {
             self.focused = None;
             if self.fullscreen {
                 self.set_fullscreen(ctx, false);
             }
-        }
-        if self
-            .pip
-            .is_some_and(|id| self.streams.iter().all(|stream| stream.id != id))
-        {
-            self.pip = None;
         }
     }
 
@@ -338,11 +340,14 @@ impl WatchGrid {
         self.camera_available = available;
     }
 
-    pub fn receiving_video(&self) -> bool {
-        self.streams.iter().any(|stream| match &stream.connection {
-            State::Watching { viewer } => viewer.receiving_video(),
-            _ => false,
-        })
+    pub fn receiving_count(&self) -> usize {
+        self.streams
+            .iter()
+            .filter(|stream| match &stream.connection {
+                State::Watching { viewer } => viewer.receiving_video(),
+                _ => false,
+            })
+            .count()
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<egui::Response> {
@@ -592,15 +597,7 @@ impl WatchGrid {
                     stream.collapsed = collapsed;
                 }
                 if collapsed {
-                    if self.pip == Some(id) {
-                        self.pip = None;
-                    }
-                    if self.focused == Some(id) {
-                        self.focused = None;
-                        if self.fullscreen {
-                            self.set_fullscreen(ctx, false);
-                        }
-                    }
+                    self.clear_tile_layout(ctx, id);
                 }
             }
             Action::Maximize(id) => {
@@ -659,15 +656,7 @@ impl WatchGrid {
         let Some(index) = self.streams.iter().position(|stream| stream.id == id) else {
             return;
         };
-        if self.pip == Some(id) {
-            self.pip = None;
-        }
-        if self.focused == Some(id) {
-            self.focused = None;
-            if self.fullscreen {
-                self.set_fullscreen(ctx, false);
-            }
-        }
+        self.clear_tile_layout(ctx, id);
         let stream = &mut self.streams[index];
         if let Some(remote) = &mut stream.remote {
             if let Some(request) = remote.request.take() {
@@ -1237,17 +1226,7 @@ impl Stream {
                 items.push(format!("Recebendo {width} × {height} · {} fps", viewer.fps));
                 items.push(format!("Na interface · {} fps", viewer.render_fps));
             }
-            let network = *viewer.network.lock().unwrap();
-            items.push(format!("Taxa recebida · {}", bandwidth(network.kbps)));
-            for (media, link) in [("Vídeo", network.video), ("Áudio", network.audio)] {
-                let jitter = link
-                    .jitter_ms
-                    .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"));
-                let loss = link
-                    .fraction_lost
-                    .map_or_else(|| "—".into(), |part| format!("{:.1}%", part * 100.0));
-                items.push(format!("{media} · jitter {jitter} · perda {loss}"));
-            }
+            append_network_stats(&mut items, viewer);
             items.push(format!("Buffer de reprodução · {} ms", viewer.buffer_ms()));
             if viewer.has_audio {
                 let peak = viewer
@@ -1262,6 +1241,21 @@ impl Stream {
         stats_header(ui, &self.name, &report);
         for item in items {
             ui.label(item);
+        }
+    }
+}
+
+fn append_network_stats(items: &mut Vec<String>, viewer: &Viewer) {
+    if let Ok(network) = viewer.network.try_lock() {
+        items.push(format!("Taxa recebida · {}", bandwidth(network.kbps)));
+        for (media, link) in [("Vídeo", network.video), ("Áudio", network.audio)] {
+            let jitter = link
+                .jitter_ms
+                .map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"));
+            let loss = link
+                .fraction_lost
+                .map_or_else(|| "—".into(), |part| format!("{:.1}%", part * 100.0));
+            items.push(format!("{media} · jitter {jitter} · perda {loss}"));
         }
     }
 }

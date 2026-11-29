@@ -185,6 +185,10 @@ enum Crest {
     Ambassador,
     Pioneer,
     Age,
+    Multistream,
+    Regular,
+    NightOwl,
+    Lan,
     Faction(Faction),
 }
 
@@ -268,35 +272,82 @@ pub(super) fn badges(ui: &mut egui::Ui, badges: BadgeLevels, special: SpecialBad
             None,
         );
     }
-    for (level, crest, label, activity) in [
+    for (active, crest, label, detail, color) in [
+        (
+            badges.multistream,
+            Crest::Multistream,
+            "Multitelas",
+            "5 min com duas ou mais transmissões",
+            rgb(156, 161, 255),
+        ),
+        (
+            badges.regular,
+            Crest::Regular,
+            "Frequente em Salas",
+            "10 visitas a salas",
+            rgb(113, 224, 171),
+        ),
+        (
+            badges.night_owl,
+            Crest::NightOwl,
+            "Coruja",
+            "30 min em salas entre meia-noite e 6 h",
+            rgb(237, 164, 255),
+        ),
+        (
+            badges.lan,
+            Crest::Lan,
+            "Rede LAN",
+            "Sala usada em modo LAN",
+            rgb(119, 214, 240),
+        ),
+    ] {
+        if active {
+            badge(ui, crest, label, detail.into(), color, None);
+        }
+    }
+    for (level, seconds, crest, label) in [
         (
             badges.broadcast,
+            badges.broadcast_seconds,
             Crest::Studio,
             "Transmissão",
-            "de transmissão",
         ),
-        (badges.watch, Crest::Audience, "Audiência", "assistidas"),
+        (
+            badges.watch,
+            badges.watch_seconds,
+            Crest::Audience,
+            "Audiência",
+        ),
     ] {
         let Some(index) = level.checked_sub(1).map(usize::from) else {
             continue;
         };
-        let Some(hours) = BadgeLevels::HOURS.get(index) else {
-            continue;
+        let detail = if seconds == 0 {
+            "Tempo acumulado indisponível nesta versão".into()
+        } else {
+            let next = BadgeLevels::THRESHOLDS.get(usize::from(level)).map_or_else(
+                || "Nível máximo".to_owned(),
+                |&threshold| format!("Próximo nível em {}", duration_label(threshold)),
+            );
+            format!("{} acumulados · {next}", duration_label(seconds))
         };
         let color = [
             rgb(232, 157, 130),
             rgb(171, 211, 244),
             rgb(255, 198, 87),
             rgb(126, 239, 221),
-        ][index];
-        badge(
-            ui,
-            crest,
-            label,
-            format!("{hours} h {activity}"),
-            color,
-            Some(level),
-        );
+        ][index.min(3)];
+        badge(ui, crest, label, detail, color, Some(level));
+    }
+}
+
+fn duration_label(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours} h {minutes:02} min {seconds:02} s")
+    } else {
+        format!("{minutes} min {seconds:02} s")
     }
 }
 
@@ -520,6 +571,58 @@ fn crest(p: &Painter, rect: Rect, mark: Crest, color: Color32, level: Option<u8>
             p.circle_filled(at(20.0, 18.0), 7.3 * k, ink);
             line(p, [at(20.0, 12.5), at(20.0, 18.0)], 1.5 * k, bright);
             line(p, [at(20.0, 18.0), at(24.5, 20.0)], 1.5 * k, color);
+        }
+        Crest::Multistream => {
+            p.rect_filled(
+                Rect::from_min_max(at(9.0, 11.0), at(24.0, 22.0)),
+                2.5 * k,
+                color,
+            );
+            p.rect_filled(
+                Rect::from_min_max(at(16.0, 16.0), at(31.0, 27.0)),
+                2.5 * k,
+                bright,
+            );
+            poly(p, &[at(22.0, 18.5), at(22.0, 24.5), at(27.0, 21.5)], ink);
+        }
+        Crest::Regular => {
+            for (x, y, radius) in [(20.0, 13.2, 3.8), (11.5, 16.5, 2.6), (28.5, 16.5, 2.6)] {
+                p.circle_filled(at(x, y), radius * k, bright);
+                p.circle_filled(at(x, y + radius * 2.25), radius * 1.23 * k, color);
+            }
+        }
+        Crest::NightOwl => {
+            poly(
+                p,
+                &[
+                    at(10.0, 11.0),
+                    at(20.0, 14.0),
+                    at(30.0, 11.0),
+                    at(28.5, 24.5),
+                    at(20.0, 29.0),
+                    at(11.5, 24.5),
+                ],
+                color,
+            );
+            for x in [15.8, 24.2] {
+                p.circle_filled(at(x, 19.0), 4.0 * k, bright);
+                p.circle_filled(at(x, 19.0), 1.8 * k, ink);
+            }
+            diamond(p, at(20.0, 24.0), 2.4 * k, bright);
+        }
+        Crest::Lan => {
+            line(p, [at(20.0, 12.0), at(20.0, 21.0)], 1.8 * k, bright);
+            line(p, [at(12.0, 21.0), at(28.0, 21.0)], 1.8 * k, bright);
+            for x in [12.0, 28.0] {
+                line(p, [at(x, 21.0), at(x, 24.0)], 1.8 * k, bright);
+            }
+            for (x, y) in [(20.0, 11.0), (12.0, 25.0), (28.0, 25.0)] {
+                p.rect_filled(
+                    Rect::from_center_size(at(x, y), Vec2::splat(6.0 * k)),
+                    1.4 * k,
+                    color,
+                );
+            }
         }
         Crest::Faction(faction) => match faction {
             Faction::Aurora => {
