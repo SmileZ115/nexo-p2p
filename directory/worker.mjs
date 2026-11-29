@@ -1,19 +1,23 @@
-const TTL = 15 * 60;
-const DOMAIN = new TextEncoder().encode("janjinha/account/v1\n");
 const MAX_BODY = 18 * 1024;
-const USERNAME = /^[a-z][a-z0-9_]{2,23}$/;
-const TOKEN = /^[A-Za-z0-9_-]{43}$/;
+const USERNAME = /^[a-z0-9_.]{3,24}$/;
+const KEYWORD = /^[a-z0-9_-]{3,40}$/;
+const PUBLIC_KEY = /^[a-fA-F0-9]{64}$/;
+const SIGNATURE = /^[a-fA-F0-9]{128}$/;
 
 function reply(value, status = 200) {
   return Response.json(value, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-function decode(value, size) {
-  if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error();
-  const bytes = Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
-  const canonical = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  if (value !== canonical || (size !== undefined && bytes.length !== size)) throw new Error();
-  return bytes;
+function error(code, status) {
+  return reply({ error: code }, status);
+}
+
+function matches(pattern, value) {
+  return typeof value === "string" && pattern.test(value);
+}
+
+function hex(value) {
+  return Uint8Array.from(value.match(/../g), byte => Number.parseInt(byte, 16));
 }
 
 async function body(request) {
@@ -38,92 +42,107 @@ async function body(request) {
   }
 }
 
-async function verify(value, now) {
+async function verifiesRegistration(value, now) {
+  if (Math.abs(now - value.timestamp) > 300_000) return false;
   try {
-    const bytes = decode(value.payload);
-    const account = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    if (typeof account.username !== "string" || !USERNAME.test(account.username)
-        || typeof account.nick !== "string" || account.nick.length < 1 || account.nick.length > 96
-        || !Number.isSafeInteger(account.issued) || Math.abs(now - account.issued) > 300) return null;
-    const publicKey = await crypto.subtle.importKey("raw", decode(account.key, 32), "Ed25519", false, ["verify"]);
-    const message = new Uint8Array(DOMAIN.length + bytes.length);
-    message.set(DOMAIN);
-    message.set(bytes, DOMAIN.length);
-    if (!await crypto.subtle.verify("Ed25519", publicKey, decode(value.signature, 64), message)) return null;
-    return account;
+    const key = await crypto.subtle.importKey("raw", hex(value.publicKey), "Ed25519", false, ["verify"]);
+    const message = new TextEncoder().encode(`register_user:${value.username}:${value.publicKey}:${value.timestamp}`);
+    return await crypto.subtle.verify("Ed25519", key, hex(value.signature), message);
   } catch {
-    return null;
+    return false;
   }
 }
 
 async function register(request, db, now) {
-  const claim = await body(request);
-  const account = await verify(claim, now);
-  if (!account) return reply({}, 400);
-  try {
-    const row = await db.prepare(`
-      INSERT INTO accounts(username, key, issued, payload, signature) VALUES(?, ?, ?, ?, ?)
-      ON CONFLICT(username) DO UPDATE SET issued = excluded.issued, payload = excluded.payload, signature = excluded.signature
-      WHERE accounts.key = excluded.key AND excluded.issued > accounts.issued
-      RETURNING payload, signature
-    `).bind(account.username, account.key, account.issued, claim.payload, claim.signature).first();
-    if (row) return reply(row, 201);
-    const existing = await db.prepare("SELECT payload, signature FROM accounts WHERE username = ? AND key = ?")
-      .bind(account.username, account.key).first();
-    return existing ? reply(existing) : reply({}, 409);
-  } catch (error) {
-    if (String(error).includes("UNIQUE constraint failed")) return reply({}, 409);
-    throw error;
+  const value = await body(request);
+  if (!value || !matches(USERNAME, value.username) || !matches(PUBLIC_KEY, value.publicKey)
+      || !matches(SIGNATURE, value.signature) || !Number.isSafeInteger(value.timestamp)
+      || !(value.endpointHint === null || (typeof value.endpointHint === "string" && value.endpointHint.length <= 12_288))) {
+    return error("invalid_payload", 400);
   }
+  if (!await verifiesRegistration(value, now)) return error("invalid_signature_or_timestamp", 401);
+  const key = value.publicKey.toLowerCase();
+  const row = await db.prepare(`
+    INSERT INTO directory_users(username, publicKey, endpointHint, updatedAt, signedAt)
+    VALUES(?, ?, ?, ?, ?)
+    ON CONFLICT(username) DO UPDATE SET
+      endpointHint = excluded.endpointHint, updatedAt = excluded.updatedAt, signedAt = excluded.signedAt
+    WHERE directory_users.publicKey = excluded.publicKey AND directory_users.signedAt < excluded.signedAt
+    RETURNING username, publicKey, endpointHint, updatedAt
+  `).bind(value.username, key, value.endpointHint, now, value.timestamp).first();
+  if (row) return reply({ ok: true, user: row });
+  const existing = await db.prepare(`
+    SELECT username, publicKey, endpointHint, updatedAt
+    FROM directory_users WHERE username = ? AND publicKey = ?
+  `).bind(value.username, key).first();
+  return existing ? reply({ ok: true, user: existing }) : error("username_taken", 409);
 }
 
-async function storeRoom(request, db, now) {
+async function storeInvite(request, db, now) {
   const value = await body(request);
-  try {
-    if (typeof value.token !== "string" || !TOKEN.test(value.token)) return reply({}, 400);
-    decode(value.token, 32);
-    const bytes = decode(value.ciphertext);
-    if (bytes.length < 29 || bytes.length > 8500) return reply({}, 400);
-  } catch {
-    return reply({}, 400);
+  if (!value || !matches(KEYWORD, value.keyword)
+      || typeof value.roomTag !== "string" || value.roomTag.length < 1 || value.roomTag.length > 128
+      || typeof value.encryptedInvite !== "string" || value.encryptedInvite.length < 1 || value.encryptedInvite.length > 12_288
+      || !Number.isSafeInteger(value.ttlSeconds) || value.ttlSeconds < 60 || value.ttlSeconds > 86_400) {
+    return error("invalid_payload", 400);
   }
-  const expires = now + TTL;
   const row = await db.prepare(`
-    INSERT INTO rooms(token, ciphertext, expires) VALUES(?, ?, ?)
-    ON CONFLICT(token) DO NOTHING RETURNING expires
-  `).bind(value.token, value.ciphertext, expires).first();
-  return row ? reply(row, 201) : reply({}, 409);
+    INSERT INTO directory_invites(keyword, roomTag, encryptedInvite, createdAt, expiresAt)
+    VALUES(?, ?, ?, ?, ?)
+    ON CONFLICT(keyword) DO UPDATE SET
+      roomTag = excluded.roomTag, encryptedInvite = excluded.encryptedInvite,
+      createdAt = excluded.createdAt, expiresAt = excluded.expiresAt
+    WHERE directory_invites.expiresAt <= excluded.createdAt
+    RETURNING keyword
+  `).bind(value.keyword, value.roomTag, value.encryptedInvite, now, now + value.ttlSeconds * 1000).first();
+  return row
+    ? reply({ ok: true, keyword: row.keyword, ttlSeconds: value.ttlSeconds }, 201)
+    : error("keyword_in_use", 409);
+}
+
+async function lookupUser(url, db) {
+  const username = url.searchParams.get("username");
+  if (!matches(USERNAME, username)) return error("invalid_username", 400);
+  const row = await db.prepare(`
+    SELECT username, publicKey, endpointHint, updatedAt FROM directory_users WHERE username = ?
+  `).bind(username).first();
+  return row ? reply(row) : error("not_found", 404);
+}
+
+async function lookupInvite(url, db, now) {
+  const keyword = url.searchParams.get("keyword");
+  if (!matches(KEYWORD, keyword)) return error("invalid_keyword", 400);
+  const row = await db.prepare(`
+    SELECT keyword, roomTag, encryptedInvite, createdAt
+    FROM directory_invites WHERE keyword = ? AND expiresAt > ?
+  `).bind(keyword, now).first();
+  return row ? reply(row) : error("not_found_or_expired", 404);
 }
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    const now = Math.floor(Date.now() / 1000);
-    const ip = request.headers.get("CF-Connecting-IP");
-    if (ip && env.DIRECTORY_LIMIT && !(await env.DIRECTORY_LIMIT.limit({ key: ip })).success) {
-      return reply({}, 429);
-    }
+    const now = Date.now();
+    const route = `${request.method} ${url.pathname}`;
+    if (route === "GET /health") return reply({ ok: true, service: "janjinha-directory" });
     try {
-      if (request.method === "POST" && url.pathname === "/accounts") return await register(request, env.DB, now);
-      if (request.method === "POST" && url.pathname === "/rooms") return await storeRoom(request, env.DB, now);
-      if (request.method !== "GET") return reply({}, 405);
-      const [, route, name, extra] = url.pathname.split("/");
-      if (name === undefined || extra !== undefined) return reply({}, 404);
-      if (route === "accounts" && USERNAME.test(name)) {
-        const row = await env.DB.prepare("SELECT payload, signature FROM accounts WHERE username = ?").bind(name).first();
-        return row ? reply(row) : reply({}, 404);
+      const ip = request.headers.get("CF-Connecting-IP");
+      if (ip && env.DIRECTORY_LIMIT && !(await env.DIRECTORY_LIMIT.limit({ key: ip })).success) {
+        return error("rate_limited", 429);
       }
-      if (route === "rooms" && TOKEN.test(name)) {
-        const row = await env.DB.prepare("SELECT token, ciphertext FROM rooms WHERE token = ? AND expires > ?").bind(name, now).first();
-        return row ? reply(row) : reply({}, 404);
+      switch (route) {
+        case "POST /v1/users/register": return await register(request, env.DB, now);
+        case "GET /v1/users/lookup": return await lookupUser(url, env.DB);
+        case "POST /v1/invites": return await storeInvite(request, env.DB, now);
+        case "GET /v1/invites/lookup": return await lookupInvite(url, env.DB, now);
+        default: return error("not_found", 404);
       }
-      return reply({}, 404);
     } catch {
-      return reply({}, 503);
+      return error("unavailable", 503);
     }
   },
 
   async scheduled(_controller, env) {
-    await env.DB.prepare("DELETE FROM rooms WHERE expires <= ?").bind(Math.floor(Date.now() / 1000)).run();
+    await env.DB.prepare("DELETE FROM directory_invites WHERE expiresAt <= ?").bind(Date.now()).run();
   },
 };

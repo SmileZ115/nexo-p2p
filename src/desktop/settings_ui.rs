@@ -299,7 +299,7 @@ fn general(
                         .get_or_insert_with(String::new),
                 )
                 .desired_width(290.0)
-                .hint_text("https://diretorio.exemplo.com"),
+                .hint_text("https://janjinha-directory.arthuuu.workers.dev"),
             );
             ui.weak("Usado para nomes de usuário e palavras-chave de convite.");
             ui.label("Servidor TURN opcional");

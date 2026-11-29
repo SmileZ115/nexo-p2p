@@ -4,8 +4,6 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import worker from './worker.mjs';
 
-const encode = value => Buffer.from(value).toString('base64url');
-
 function fixture() {
   const db = new DatabaseSync(':memory:');
   db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
@@ -20,37 +18,42 @@ function fixture() {
   return { db, env, http };
 }
 
-async function claim(username, keys) {
-  const account = { username, nick: 'Bia', key: encode(await crypto.subtle.exportKey('raw', keys.publicKey)),
-    issued: Math.floor(Date.now() / 1000) };
-  const payload = Buffer.from(JSON.stringify(account));
-  const signature = await crypto.subtle.sign('Ed25519', keys.privateKey, Buffer.concat([Buffer.from('janjinha/account/v1\n'), payload]));
-  return { payload: encode(payload), signature: encode(signature) };
+async function claim(username, keys, timestamp = Date.now()) {
+  const publicKey = Buffer.from(await crypto.subtle.exportKey('raw', keys.publicKey)).toString('hex');
+  const message = Buffer.from(`register_user:${username}:${publicKey}:${timestamp}`);
+  const signature = Buffer.from(await crypto.subtle.sign('Ed25519', keys.privateKey, message)).toString('hex');
+  return { username, publicKey, timestamp, signature, endpointHint: null };
 }
 
-test('reserves usernames for a verified Ed25519 key', async () => {
+test('exposes identity lookup and reserves usernames by a valid Ed25519 signature', async () => {
   const { http } = fixture();
   const owner = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
   const other = await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify']);
-  const signed = await claim('bia', owner);
-  assert.equal((await http('/accounts', { ...signed, signature: encode(new Uint8Array(64)) })).status, 400);
-  assert.equal((await http('/accounts', signed)).status, 201);
-  assert.equal((await http('/accounts', await claim('bia', other))).status, 409);
-  assert.equal((await http('/accounts', await claim('terceira', owner))).status, 409);
-  assert.deepEqual(await (await http('/accounts/bia')).json(), signed);
+  const route = '/v1/users/register';
+  const signed = await claim('0.bia_1', owner);
+  assert.equal((await http(route, { ...signed, signature: '0'.repeat(128) })).status, 401);
+  assert.equal((await http(route, await claim('0.bia_1', owner, Date.now() - 301_000))).status, 401);
+  assert.equal((await http(route, signed)).status, 200);
+  assert.equal((await http(route, await claim('0.bia_1', other))).status, 409);
+  const located = await (await http('/v1/users/lookup?username=0.bia_1')).json();
+  assert.equal(located.publicKey, signed.publicKey);
+  assert.equal(located.username, signed.username);
+  assert.equal(located.endpointHint, null);
 });
 
-test('stores only opaque invitations and expires them', async () => {
+test('validates invite TTL, returns encrypted payload and expires it', async () => {
   const { http, db, env } = fixture();
-  const value = { token: encode(crypto.getRandomValues(new Uint8Array(32))),
-    ciphertext: encode(crypto.getRandomValues(new Uint8Array(50))) };
-  const created = await http('/rooms', value);
+  const value = { keyword: 'keyword-test', roomTag: 'test', encryptedInvite: 'encrypted', ttlSeconds: 60 };
+  const route = '/v1/invites';
+  assert.equal((await http(route, { ...value, ttlSeconds: 59 })).status, 400);
+  const created = await http(route, value);
   assert.equal(created.status, 201);
-  assert.ok((await created.json()).expires > Date.now() / 1000 + 890);
-  assert.equal((await http('/rooms', value)).status, 409);
-  assert.deepEqual(await (await http('/rooms/' + value.token)).json(), value);
-  db.exec('UPDATE rooms SET expires = 1');
-  assert.equal((await http('/rooms/' + value.token)).status, 404);
+  assert.deepEqual(await created.json(), { ok: true, keyword: value.keyword, ttlSeconds: 60 });
+  assert.equal((await http(route, value)).status, 409);
+  const located = await (await http('/v1/invites/lookup?keyword=keyword-test')).json();
+  assert.equal(located.encryptedInvite, value.encryptedInvite);
+  db.exec('UPDATE directory_invites SET expiresAt = 1');
+  assert.equal((await http('/v1/invites/lookup?keyword=keyword-test')).status, 404);
   await worker.scheduled(null, env);
-  assert.equal(db.prepare('SELECT COUNT(*) AS size FROM rooms').get().size, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) AS size FROM directory_invites').get().size, 0);
 });

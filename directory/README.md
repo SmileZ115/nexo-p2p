@@ -1,8 +1,16 @@
 # Diretório do Janjinha
 
-O Cloudflare Worker reserva nomes de usuário no D1 após validar a assinatura Ed25519 da identidade Iroh. Cada nome pertence a uma chave, e cada chave pode reservar um nome. A identidade privada fica no Janjinha.
+O Cloudflare Worker reserva nomes de usuário no D1 após validar a assinatura Ed25519 da identidade Iroh. Cada nome pertence a uma chave. A identidade privada fica no Janjinha.
 
-Os convites são cifrados no desktop com AES-256-GCM e expiram após 15 minutos. O D1 recebe apenas um token de consulta e o conteúdo cifrado. O Worker não transporta mensagens diretas, arquivos ou mídia.
+Os convites são cifrados no desktop com AES-256-GCM e expiram após 15 minutos. O D1 recebe um identificador de consulta derivado da palavra-chave, uma etiqueta opaca e o conteúdo cifrado. A palavra-chave compartilhada fica com os participantes. O Worker não transporta mensagens diretas, arquivos ou mídia.
+
+## Rotas
+
+- `GET /health` verifica a disponibilidade.
+- `POST /v1/users/register` valida a assinatura de `register_user:<username>:<publicKey>:<timestamp>`. A chave e a assinatura usam hexadecimal, e o timestamp usa milissegundos.
+- `GET /v1/users/lookup?username=<username>` consulta a chave pública.
+- `POST /v1/invites` armazena o convite cifrado com o prazo informado em `ttlSeconds`.
+- `GET /v1/invites/lookup?keyword=<keyword>` retorna o convite enquanto estiver válido.
 
 ## Publicar
 

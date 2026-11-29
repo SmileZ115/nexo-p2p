@@ -1,66 +1,85 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as BASE64};
-use iroh::{EndpointAddr, PublicKey, SecretKey, Signature};
+use iroh::{EndpointAddr, PublicKey, SecretKey};
 use ring::{
     aead,
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{sync::RwLock, time::Duration};
+use std::{fmt::Write, sync::RwLock, time::Duration};
 
 use crate::direct::Contact;
 
-const ACCOUNT_DOMAIN: &[u8] = b"janjinha/account/v1\n";
+const DEFAULT_ENDPOINT: &str = "https://janjinha-directory.arthuuu.workers.dev";
 const INVITE_DOMAIN: &[u8] = b"janjinha/encrypted-room/v1";
 const KEYWORD_ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
 const KEYWORD_LENGTH: usize = 24;
 const INVITE_TTL_SECONDS: i64 = 15 * 60;
+const REGISTER_ROUTE: &str = "v1/users/register";
+const USER_LOOKUP_ROUTE: &str = "v1/users/lookup";
+const INVITES_ROUTE: &str = "v1/invites";
+const INVITE_LOOKUP_ROUTE: &str = "v1/invites/lookup";
 
-#[derive(Serialize, Deserialize)]
-struct Account {
-    username: String,
-    nick: String,
-    key: String,
-    issued: i64,
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Registration<'a> {
+    username: &'a str,
+    public_key: String,
+    timestamp: i64,
+    signature: String,
+    endpoint_hint: Option<&'a str>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Claim {
-    payload: String,
-    signature: String,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Account {
+    username: String,
+    public_key: String,
+    endpoint_hint: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Registered {
+    ok: bool,
 }
 
 pub fn username(value: &str) -> Result<String> {
-    let value = value.trim().trim_start_matches('@').to_ascii_lowercase();
+    let value = value
+        .trim()
+        .strip_prefix('@')
+        .unwrap_or(value.trim())
+        .to_ascii_lowercase();
     ensure!(
         (3..=24).contains(&value.len())
-            && value.as_bytes()[0].is_ascii_lowercase()
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
-        "Use de 3 a 24 caracteres: comece com uma letra e use letras sem acento, números ou sublinhado."
+            && value.bytes().all(|byte| byte.is_ascii_lowercase()
+                || byte.is_ascii_digit()
+                || matches!(byte, b'_' | b'.')),
+        "Use de 3 a 24 caracteres. Letras sem acento, números, pontos e sublinhados são aceitos."
     );
     Ok(value)
 }
 
-pub fn register(input: &str, nick: &str, secret: &SecretKey) -> Result<String> {
+fn registration<'a>(username: &'a str, secret: &SecretKey, timestamp: i64) -> Registration<'a> {
+    let public_key = hex(secret.public().as_bytes());
+    let message = format!("register_user:{username}:{public_key}:{timestamp}");
+    Registration {
+        username,
+        public_key,
+        timestamp,
+        signature: hex(&secret.sign(message.as_bytes()).to_bytes()),
+        endpoint_hint: None,
+    }
+}
+
+pub fn register(input: &str, secret: &SecretKey) -> Result<String> {
     let username = username(input)?;
-    let account = Account {
-        username: username.clone(),
-        nick: crate::signal::nickname(nick).context("Escolha um nick antes de criar a conta.")?,
-        key: BASE64.encode(secret.public().as_bytes()),
-        issued: chrono::Utc::now().timestamp(),
-    };
-    let payload = serde_json::to_vec(&account)?;
-    let message = [ACCOUNT_DOMAIN, payload.as_slice()].concat();
-    let claim = Claim {
-        payload: BASE64.encode(payload),
-        signature: BASE64.encode(secret.sign(&message).to_bytes()),
-    };
-    let stored: Claim = request("accounts", Some(&claim))?;
-    let contact = verify_claim(&username, stored)?;
+    let claim = registration(&username, secret, chrono::Utc::now().timestamp_millis());
+    let stored: Registered = request(REGISTER_ROUTE, &[], Some(&claim))?;
+    ensure!(stored.ok, "O diretório não confirmou o registro.");
+    let account = fetch_account(&username)?;
+    let public = public_key(&account.public_key)?;
     ensure!(
-        contact.address.id == secret.public(),
+        account.username == username && public == secret.public(),
         "O diretório retornou outra identidade."
     );
     Ok(username)
@@ -68,50 +87,80 @@ pub fn register(input: &str, nick: &str, secret: &SecretKey) -> Result<String> {
 
 pub fn lookup(input: &str) -> Result<Contact> {
     let username = username(input)?;
-    let claim = request::<(), Claim>(&format!("accounts/{username}"), None)?;
-    verify_claim(&username, claim)
-}
-
-fn verify_claim(expected: &str, claim: Claim) -> Result<Contact> {
-    let payload = BASE64.decode(&claim.payload)?;
-    let account: Account = serde_json::from_slice(&payload)?;
-    let key = decode_fixed::<32>(&account.key)?;
-    let signature = Signature::from_bytes(&decode_fixed::<64>(&claim.signature)?);
-    let public = PublicKey::from_bytes(&key)?;
-    let message = [ACCOUNT_DOMAIN, payload.as_slice()].concat();
+    let user = fetch_account(&username)?;
     ensure!(
-        account.username == expected && public.verify(&message, &signature).is_ok(),
-        "A assinatura da conta retornada é inválida."
+        user.username == username,
+        "O diretório retornou outro nome de usuário."
     );
-    let nick =
-        crate::signal::nickname(&account.nick).context("A conta retornou um nick inválido.")?;
+    let public = public_key(&user.public_key)?;
+    if let Some(hint) = user.endpoint_hint
+        && let Ok(contact) = Contact::parse(&hint)
+        && contact.address.id == public
+    {
+        return Ok(contact);
+    }
     Ok(Contact {
         address: EndpointAddr::new(public),
-        nick,
+        nick: format!("@{username}"),
     })
 }
 
-fn decode_fixed<const N: usize>(value: &str) -> Result<[u8; N]> {
-    BASE64
-        .decode(value)?
-        .try_into()
-        .map_err(|_| anyhow!("Valor criptográfico inválido."))
+fn fetch_account(username: &str) -> Result<Account> {
+    request::<(), Account>(USER_LOOKUP_ROUTE, &[("username", username)], None)
 }
 
-#[derive(Serialize, Deserialize)]
-struct EncryptedInvite {
-    token: String,
-    ciphertext: String,
+fn hex(bytes: &[u8]) -> String {
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(result, "{byte:02x}");
+    }
+    result
+}
+
+fn decode_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
+    ensure!(
+        value.len() == N * 2 && value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "O diretório retornou um valor hexadecimal inválido."
+    );
+    let mut result = [0; N];
+    for (index, byte) in result.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16)?;
+    }
+    Ok(result)
+}
+
+fn public_key(value: &str) -> Result<PublicKey> {
+    Ok(PublicKey::from_bytes(&decode_hex::<32>(value)?)?)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InviteRegistration<'a> {
+    keyword: &'a str,
+    room_tag: String,
+    encrypted_invite: String,
+    ttl_seconds: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredInvite {
+    ok: bool,
+    keyword: String,
+    ttl_seconds: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocatedInvite {
+    keyword: String,
+    room_tag: String,
+    encrypted_invite: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct InvitePayload {
     link: String,
-    expires: i64,
-}
-
-#[derive(Deserialize)]
-struct StoredInvite {
     expires: i64,
 }
 
@@ -126,11 +175,19 @@ pub fn create_invite(link: &str) -> Result<String> {
         link: link.to_owned(),
         expires: chrono::Utc::now().timestamp() + INVITE_TTL_SECONDS,
     };
-    let encrypted = encrypt_invite(&keyword, &payload)?;
-    let confirmation: StoredInvite = request("rooms", Some(&encrypted))?;
+    let token = invite_token(&keyword);
+    let publication = InviteRegistration {
+        keyword: &token,
+        room_tag: room_tag(&keyword),
+        encrypted_invite: encrypt_invite(&keyword, &payload)?,
+        ttl_seconds: INVITE_TTL_SECONDS,
+    };
+    let confirmation: StoredInvite = request(INVITES_ROUTE, &[], Some(&publication))?;
     ensure!(
-        confirmation.expires > chrono::Utc::now().timestamp(),
-        "O diretório retornou um convite já expirado."
+        confirmation.ok
+            && confirmation.keyword == token
+            && confirmation.ttl_seconds == INVITE_TTL_SECONDS,
+        "O diretório não confirmou a validade do convite."
     );
     Ok(keyword
         .as_bytes()
@@ -153,15 +210,20 @@ pub fn resolve_invite(input: &str) -> Result<String> {
         "Cole uma palavra-chave, um link completo do Janjinha ou abra uma sala recente."
     );
     let token = invite_token(&keyword);
-    let response: EncryptedInvite = request::<(), _>(&format!("rooms/{token}"), None)?;
+    let response: LocatedInvite =
+        request::<(), _>(INVITE_LOOKUP_ROUTE, &[("keyword", &token)], None)?;
     ensure!(
-        response.token == token,
+        response.keyword == token && response.room_tag == room_tag(&keyword),
         "O diretório retornou outro convite."
     );
-    decrypt_invite(&keyword, response, chrono::Utc::now().timestamp())
+    decrypt_invite(
+        &keyword,
+        &response.encrypted_invite,
+        chrono::Utc::now().timestamp(),
+    )
 }
 
-fn encrypt_invite(keyword: &str, payload: &InvitePayload) -> Result<EncryptedInvite> {
+fn encrypt_invite(keyword: &str, payload: &InvitePayload) -> Result<String> {
     let mut nonce = [0; 12];
     random_bytes(&mut nonce)?;
     let key = invite_key(keyword)?;
@@ -172,14 +234,11 @@ fn encrypt_invite(keyword: &str, payload: &InvitePayload) -> Result<EncryptedInv
         &mut ciphertext,
     )
     .map_err(|_| anyhow!("Não foi possível criptografar o convite."))?;
-    Ok(EncryptedInvite {
-        token: invite_token(keyword),
-        ciphertext: BASE64.encode([nonce.as_slice(), &ciphertext].concat()),
-    })
+    Ok(BASE64.encode([nonce.as_slice(), &ciphertext].concat()))
 }
 
-fn decrypt_invite(keyword: &str, response: EncryptedInvite, now: i64) -> Result<String> {
-    let sealed = BASE64.decode(response.ciphertext)?;
+fn decrypt_invite(keyword: &str, encrypted: &str, now: i64) -> Result<String> {
+    let sealed = BASE64.decode(encrypted)?;
     let (nonce, ciphertext) = sealed
         .split_at_checked(12)
         .context("Convite criptografado incompleto.")?;
@@ -212,10 +271,11 @@ fn invite_key(keyword: &str) -> Result<aead::LessSafeKey> {
 }
 
 fn invite_token(keyword: &str) -> String {
-    BASE64.encode(blake3::derive_key(
-        "Janjinha room invite lookup v1",
-        keyword.as_bytes(),
-    ))
+    hex(&blake3::derive_key("Janjinha room invite lookup v1", keyword.as_bytes())[..20])
+}
+
+fn room_tag(keyword: &str) -> String {
+    hex(&blake3::derive_key("Janjinha room invite tag v1", keyword.as_bytes())[..16])
 }
 
 static SAVED_ENDPOINT: RwLock<Option<String>> = RwLock::new(None);
@@ -253,20 +313,26 @@ fn endpoint() -> Result<url::Url> {
         .or(saved.as_deref())
         .or(option_env!("JANJINHA_DIRECTORY_URL"))
         .filter(|value| !value.trim().is_empty())
-        .context(
-            "O diretório online não está configurado. Use o código completo ou uma sala recente.",
-        )?;
+        .unwrap_or(DEFAULT_ENDPOINT);
     validate_endpoint(value)
 }
 
-fn request<B: Serialize, T: DeserializeOwned>(path: &str, body: Option<&B>) -> Result<T> {
-    let url = endpoint()?.join(path)?;
+fn request<B: Serialize, T: DeserializeOwned>(
+    path: &str,
+    query: &[(&str, &str)],
+    body: Option<&B>,
+) -> Result<T> {
+    let mut url = endpoint()?.join(path)?;
+    if !query.is_empty() {
+        url.query_pairs_mut().extend_pairs(query.iter().copied());
+    }
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
         .max_redirects(0)
+        .user_agent(concat!("Janjinha/", env!("CARGO_PKG_VERSION")))
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(10)))
         .build()
@@ -282,7 +348,13 @@ fn request<B: Serialize, T: DeserializeOwned>(path: &str, body: Option<&B>) -> R
     let status = response.status().as_u16();
     match status {
         200 | 201 => {}
+        404 if body.is_some() => bail!(
+            "A rota de gravação do diretório está indisponível. Use o link ou o código completo."
+        ),
         404 => bail!("Conta ou convite não encontrado. O convite pode ter expirado."),
+        409 if path == INVITES_ROUTE => {
+            bail!("A palavra-chave já está em uso. Gere outra ou use o link completo.")
+        }
         409 => bail!(
             "Este nome de usuário já pertence a uma identidade, ou sua conta já usa outro nome."
         ),
@@ -302,6 +374,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_registration_uses_the_official_signature_and_milliseconds() -> Result<()> {
+        let key = SecretKey::generate();
+        let timestamp = 1_700_000_000_000;
+        let registration = registration("bia.02", &key, timestamp);
+        let data = serde_json::to_value(&registration)?;
+        assert_eq!(data["timestamp"], timestamp);
+        assert!(data["endpointHint"].is_null());
+        let message = format!(
+            "register_user:bia.02:{}:{timestamp}",
+            registration.public_key
+        );
+        let signature = iroh::Signature::from_bytes(&decode_hex::<64>(&registration.signature)?);
+        public_key(&registration.public_key)?.verify(message.as_bytes(), &signature)?;
+        assert_eq!(username("@0.Bia")?, "0.bia");
+        assert_eq!(invite_token("segredo").len(), 40);
+        Ok(())
+    }
+
+    #[test]
     fn a_keyword_authenticates_invite_and_expiration() -> Result<()> {
         let keyword = "abcdefghijkmnpqrstuvwxyz";
         let payload = InvitePayload {
@@ -309,11 +400,11 @@ mod tests {
             expires: 940,
         };
         let encrypted = encrypt_invite(keyword, &payload)?;
-        assert_eq!(decrypt_invite(keyword, encrypted, 939)?, payload.link);
+        assert_eq!(decrypt_invite(keyword, &encrypted, 939)?, payload.link);
         let encrypted = encrypt_invite(keyword, &payload)?;
-        assert!(decrypt_invite(keyword, encrypted, 940).is_err());
+        assert!(decrypt_invite(keyword, &encrypted, 940).is_err());
         let encrypted = encrypt_invite(keyword, &payload)?;
-        assert!(decrypt_invite("senha-errada", encrypted, 1).is_err());
+        assert!(decrypt_invite("senha-errada", &encrypted, 1).is_err());
         Ok(())
     }
 }

@@ -8,8 +8,8 @@ Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop
 - **Linux**. O AppImage inclui GStreamer e requer glibc 2.36 ou posterior. Em Wayland, a sessão precisa de PipeWire e de um backend do `xdg-desktop-portal` com ScreenCast. Para o som, use PulseAudio ou PipeWire com `pipewire-pulse`.
 
 ```sh
-chmod +x Janjinha-0.21.0-linux-x86_64.AppImage
-./Janjinha-0.21.0-linux-x86_64.AppImage
+chmod +x Janjinha-0.21.1-linux-x86_64.AppImage
+./Janjinha-0.21.1-linux-x86_64.AppImage
 ```
 
 Se a distribuição estiver sem FUSE, acrescente `--appimage-extract-and-run` ao comando.
@@ -53,7 +53,7 @@ As duas pessoas precisam estar online ao mesmo tempo. Se uma sair, reenvie quand
 
 Use o botão direito em **Copiar convite** para copiar uma palavra-chave que expira após 15 minutos. Cole-a em **Entrar em uma sala**. O diretório guarda o convite criptografado. A palavra-chave contém o material para abrir o convite e deve ser compartilhada só com quem você quer convidar. Um clique normal copia o link completo. **Salas recentes** usa o histórico local e continua disponível sem o diretório.
 
-Configure o endereço HTTPS do Worker em **Configurações → Geral → Configurações avançadas → Diretório de contas e convites** ou com `JANJINHA_DIRECTORY_URL`. [Configuração do Worker](directory/README.md)
+O endereço padrão do Worker é `https://janjinha-directory.arthuuu.workers.dev`. Para trocar o diretório, defina o endereço HTTPS em **Configurações → Geral → Configurações avançadas → Diretório de contas e convites** ou com `JANJINHA_DIRECTORY_URL`. [Configuração do Worker](directory/README.md)
 
 Na tela inicial, abra **Configurações** no canto inferior esquerdo. Em **Interface**, você pode trocar o desenho dos botões da barra de título entre **Estilo Janjinha**, **Estilo Mac** e **Padrão do sistema**.
 
@@ -152,14 +152,14 @@ Para o AppImage, compile com o sysroot Debian 12 e forneça as bibliotecas e os 
 
 ```sh
 python3 packaging/linux/stage.py target/release/janjinha /caminho/do/sysroot Janjinha.AppDir --pipewire-plugin /caminho/do/libgstpipewire.so
-ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.21.0-linux-x86_64.AppImage
+ARCH=x86_64 appimagetool --no-appstream Janjinha.AppDir Janjinha-0.21.1-linux-x86_64.AppImage
 ```
 
 Para o Windows, forneça o executável compilado e a pasta da distribuição GStreamer MSVC x86-64. O estágio usa `objdump` para incluir as dependências DLL e os plugins usados. Em seguida, gere o instalador com NSIS.
 
 ```sh
 python3 packaging/windows/stage.py target/release/janjinha.exe /caminho/do/gstreamer Janjinha
-python3 packaging/windows/installer.py Janjinha Janjinha-0.21.0-Windows-x64-Setup.exe
+python3 packaging/windows/installer.py Janjinha Janjinha-0.21.1-Windows-x64-Setup.exe
 ```
 
 ## Android

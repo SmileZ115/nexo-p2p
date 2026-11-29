@@ -454,7 +454,7 @@ impl Desktop {
                 self.friends.username.clone()
             };
             let label = if account.is_some() {
-                "Atualizar nick público"
+                "Revalidar conta"
             } else {
                 "Registrar @username"
             };
@@ -465,13 +465,12 @@ impl Desktop {
                 )
                 .clicked()
             {
-                let nick = self.preferences.nick.clone();
                 let key = endpoint.secret_key().clone();
                 self.friends.directory_busy = true;
                 self.submit(ui.ctx(), async move {
                     Event::AccountRegistered(
                         tokio::task::spawn_blocking(move || {
-                            let username = crate::directory::register(&name, &nick, &key)?;
+                            let username = crate::directory::register(&name, &key)?;
                             Ok((key.public(), username))
                         })
                         .await
