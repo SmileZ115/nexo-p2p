@@ -127,6 +127,9 @@ jobs:
           }
           "GST_ROOT=$gstRoot" >> $env:GITHUB_ENV
 
+      - name: Configurar ambiente MSVC (rc.exe / link.exe)
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Garantir Rust MSVC, pkg-config, objdump e NSIS no PATH
         shell: pwsh
         run: |
@@ -138,6 +141,14 @@ jobs:
             if (Test-Path "$dir\objdump.exe") {
               $dir >> $env:GITHUB_PATH
               break
+            }
+          }
+          $rc = Get-Command rc.exe -ErrorAction SilentlyContinue
+          if (-not $rc) {
+            $rcPath = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+            if ($rcPath) {
+              $rcPath.DirectoryName >> $env:GITHUB_PATH
+              "RC=$($rcPath.FullName)" >> $env:GITHUB_ENV
             }
           }
           "PKG_CONFIG_PATH=$env:GST_ROOT\lib\pkgconfig" >> $env:GITHUB_ENV

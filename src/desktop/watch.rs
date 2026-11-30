@@ -1,10 +1,12 @@
 use std::{
+    collections::BTreeMap,
     sync::mpsc,
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, Align, Color32, Key, Layout, Rect, RichText, Vec2};
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
@@ -12,6 +14,7 @@ use crate::{
     diagnostics::Diagnostics,
     display::Kind as CaptureKind,
     media::BroadcastStatus,
+    preferences::{read_config, write_config},
     profile::Profile,
     quality::{Resolution, VideoProfile},
     room::StreamKey,
@@ -26,6 +29,17 @@ use super::{
 };
 
 const MAX_STREAMS: usize = 8;
+const VOLUMES_FILE: &str = "volumes.json";
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct StreamAudio {
+    volume: u32,
+    muted: bool,
+}
+
+fn audio_key(nick: &str) -> String {
+    nick.trim().to_lowercase()
+}
 
 struct Connection {
     tile: Uuid,
@@ -60,6 +74,8 @@ pub struct WatchGrid {
     events: Vec<WatchEvent>,
     local_actions: Vec<LocalAction>,
     camera_available: bool,
+    saved_audio: BTreeMap<String, StreamAudio>,
+    saved_audio_dirty: Option<Instant>,
 }
 
 struct Stream {
@@ -72,6 +88,7 @@ struct Stream {
     texture: Option<egui::TextureHandle>,
     volume: u32,
     muted: bool,
+    volume_dirty: bool,
     collapsed: bool,
     volume_open: bool,
 }
@@ -127,6 +144,8 @@ impl WatchGrid {
             events: Vec::new(),
             local_actions: Vec::new(),
             camera_available: false,
+            saved_audio: read_config(VOLUMES_FILE),
+            saved_audio_dirty: None,
         }
     }
 
@@ -167,6 +186,7 @@ impl WatchGrid {
                     texture: None,
                     volume: 0,
                     muted: true,
+                    volume_dirty: false,
                     collapsed: false,
                     volume_open: false,
                 });
@@ -202,6 +222,18 @@ impl WatchGrid {
             }) {
                 continue;
             }
+            let audio = self
+                .saved_audio
+                .get(&audio_key(&live.nick))
+                .copied()
+                .map(|saved| StreamAudio {
+                    volume: saved.volume.min(150),
+                    muted: saved.muted,
+                })
+                .unwrap_or(StreamAudio {
+                    volume: 100,
+                    muted: false,
+                });
             self.streams.push(Stream {
                 id: Uuid::new_v4(),
                 remote: Some(Remote {
@@ -213,8 +245,9 @@ impl WatchGrid {
                 profile: live.profile.clone(),
                 connection: State::Idle,
                 texture: None,
-                volume: 100,
-                muted: false,
+                volume: audio.volume,
+                muted: audio.muted,
+                volume_dirty: false,
                 collapsed: false,
                 volume_open: false,
             });
@@ -247,6 +280,7 @@ impl WatchGrid {
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
+        self.sync_saved_audio(false);
         while let Ok(message) = self.rx.try_recv() {
             match message.result {
                 Ok((viewer, answer)) => {
@@ -788,6 +822,38 @@ impl WatchGrid {
         Ok(())
     }
 
+    fn sync_saved_audio(&mut self, force: bool) {
+        let mut changed = false;
+        for stream in &mut self.streams {
+            if stream.volume_dirty {
+                stream.volume_dirty = false;
+                if stream.remote.is_some() {
+                    let key = audio_key(&stream.name[..stream.nick_len]);
+                    if !key.is_empty() {
+                        self.saved_audio.insert(
+                            key,
+                            StreamAudio {
+                                volume: stream.volume.min(150),
+                                muted: stream.muted,
+                            },
+                        );
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.saved_audio_dirty = Some(Instant::now());
+        }
+        let should_flush = self
+            .saved_audio_dirty
+            .is_some_and(|since| force || since.elapsed() >= Duration::from_millis(400));
+        if should_flush {
+            self.saved_audio_dirty = None;
+            let _ = write_config(VOLUMES_FILE, &self.saved_audio);
+        }
+    }
+
     pub fn fail_remote(&mut self, ctx: &egui::Context, tile: Uuid, message: String) {
         if let Some(stream) = self
             .streams
@@ -1175,6 +1241,7 @@ impl Stream {
         );
         if button.clicked() {
             self.muted = !self.muted;
+            self.volume_dirty = true;
             self.apply_volume();
         }
 
@@ -1210,6 +1277,7 @@ impl Stream {
                     .on_hover_text("Volume da transmissão")
                     .changed()
                 {
+                    self.volume_dirty = true;
                     self.apply_volume();
                 }
             });
@@ -1261,6 +1329,12 @@ fn append_network_stats(items: &mut Vec<String>, viewer: &Viewer) {
                 .map_or_else(|| "—".into(), |part| format!("{:.1}%", part * 100.0));
             items.push(format!("{media} · jitter {jitter} · perda {loss}"));
         }
+    }
+}
+
+impl Drop for WatchGrid {
+    fn drop(&mut self) {
+        self.sync_saved_audio(true);
     }
 }
 
