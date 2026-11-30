@@ -1350,8 +1350,10 @@ impl Desktop {
                 .is_some_and(|time| time.elapsed() < Duration::from_secs(2));
             let label = if recent {
                 "Convite copiado"
-            } else {
+            } else if self.host.options.lan {
                 "Copiar convite"
+            } else {
+                "Copiar palavra-chave"
             };
             let invite = style::control_icon(
                 ui,
@@ -1369,16 +1371,23 @@ impl Desktop {
                         egui::Frame::popup(ui.style()).show(ui, |ui| {
                             ui.label(label);
                             if !self.host.options.lan {
-                                ui.weak("Botão direito: copiar palavra-chave");
+                                ui.weak("Botão direito: copiar link completo");
                             }
                         });
                     });
             }
-            if invite.secondary_clicked() {
-                self.rooms.copy_keyword(&ctx);
-            }
-            if invite.clicked() && self.rooms.copy_invite(&ctx) {
-                ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
+            if self.host.options.lan {
+                if invite.clicked() && self.rooms.copy_invite(&ctx) {
+                    ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
+                }
+            } else {
+                if invite.clicked() {
+                    self.rooms.copy_keyword(&ctx);
+                    ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
+                }
+                if invite.secondary_clicked() && self.rooms.copy_invite(&ctx) {
+                    ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
+                }
             }
         });
     }

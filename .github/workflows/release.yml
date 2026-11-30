@@ -18,6 +18,9 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: debian:bookworm
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Instalar dependências de build e runtime GStreamer
         run: |
@@ -89,8 +92,7 @@ jobs:
     name: Windows Setup.exe (x64)
     runs-on: windows-latest
     env:
-      GST_VERSION: '1.26.0'
-      GST_ROOT: 'C:\gstreamer\1.0\msvc_x86_64'
+      GST_VERSION: '1.26.11'
     steps:
       - uses: actions/checkout@v5
 
@@ -109,12 +111,21 @@ jobs:
           $runtime = "gstreamer-1.0-msvc-x86_64-$env:GST_VERSION.msi"
           $devel = "gstreamer-1.0-devel-msvc-x86_64-$env:GST_VERSION.msi"
           curl.exe -fSL "$base/$runtime" -o "$env:TEMP\$runtime"
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao baixar $runtime" }
           curl.exe -fSL "$base/$devel" -o "$env:TEMP\$devel"
-          Start-Process msiexec.exe -Wait -ArgumentList "/i `"$env:TEMP\$runtime`" /qn ADDLOCAL=ALL"
-          Start-Process msiexec.exe -Wait -ArgumentList "/i `"$env:TEMP\$devel`" /qn ADDLOCAL=ALL"
-          if (-not (Test-Path "$env:GST_ROOT\bin")) {
-            throw "GStreamer não encontrado em $env:GST_ROOT"
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao baixar $devel" }
+          $p1 = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$env:TEMP\$runtime`" /qn INSTALLDIR=`"C:\gstreamer`" ADDLOCAL=ALL"
+          if ($p1.ExitCode -ne 0) { throw "msiexec runtime falhou com código $($p1.ExitCode)" }
+          $p2 = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$env:TEMP\$devel`" /qn INSTALLDIR=`"C:\gstreamer`" ADDLOCAL=ALL"
+          if ($p2.ExitCode -ne 0) { throw "msiexec devel falhou com código $($p2.ExitCode)" }
+          $gstRoot = @(
+            "C:\gstreamer\1.0\msvc_x86_64",
+            "C:\Program Files\gstreamer\1.0\msvc_x86_64"
+          ) | Where-Object { Test-Path "$_\bin" } | Select-Object -First 1
+          if (-not $gstRoot) {
+            throw "GStreamer não encontrado após instalação"
           }
+          "GST_ROOT=$gstRoot" >> $env:GITHUB_ENV
 
       - name: Garantir Rust MSVC, pkg-config, objdump e NSIS no PATH
         shell: pwsh
