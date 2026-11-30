@@ -1,0 +1,37 @@
+# Changelog
+
+## Janjinha 0.21.4
+
+- **Ignorar áudio do Discord:** nova opção em **Configurações → Áudio** (ativa por padrão) que exclui automaticamente o som do Discord/Vesktop ao transmitir o áudio do sistema inteiro no Windows, evitando retorno em chamadas.
+- **Conexão de relay mais confiável:** corrigida a causa raiz do aviso *Relay indisponível* com um resolvedor DNS híbrido (DNS nativo do sistema em paralelo com fallback público concorrente) para salas e mensagens diretas, além de sondagem de diagnóstico caso o relay falhe.
+- **Relatórios de erro em tabela:** os relatos enviados passam a organizar os dados técnicos do sistema em tabela e destacar avisos/erros recentes, além de agrupar adaptadores de vídeo repetidos.
+- **Informações da versão no menu principal:** novo botão **i** ao lado de **Configurações** com versão atual, verificação manual de atualizações e acesso rápido a **O que há de novo**.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
+## Janjinha 0.21.3
+
+- **Aceleração de vídeo por GPU (Windows):** corrigida a negociação de H.264 em placas AMD/Windows (`amfh264enc` / `mfh264enc`) que fazia a transmissão cair para VP8 na CPU.
+- **Feedback ao copiar convite:** o botão de convite agora só confirma a cópia quando a rota está pronta, e avisos de sala/relay são exibidos diretamente dentro da sala.
+- **O que há de novo:** resumo atualizado exibido automaticamente após atualizar o aplicativo.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
+## Janjinha 0.21.2
+
+- **Atualização automática:** o Janjinha verifica novas releases no GitHub e atualiza automaticamente no **Windows** (instalação silenciosa) e no **Linux AppImage** (substituição atômica com verificação SHA-256).
+- **Volume salvo por pessoa:** o volume e o mudo ajustados em cada transmissão ficam salvos entre sessões.
+- **Estabilidade de vídeo, áudio e salas:** correções para tela preta em perda de pacotes, áudio picotando, crash ao redimensionar janela/PiP e queda da sala quando a janela fica minimizada.
+- **Convites e interface:** botão esquerdo agora copia a palavra-chave curta (botão direito copia o link completo), limpeza automática de logs antigos, alinhamento do gorro de Natal, novos desafios diários/semanais com badge de desafios e ajustes visuais no Mercadinho e no editor de perfil.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
+## Janjinha 0.21.1
+
+- Escolha entre **Estilo Janjinha**, **Estilo Mac** e **Padrão do sistema** em **Configurações → Interface**. Os três estilos aparecem na barra desenhada pelo aplicativo.
+- **Amigos**, saldo e mercadinho agora ficam no canto inferior direito. Abra **Configurações** no canto inferior esquerdo da tela inicial.
+- **Arquivos da sala** permite transferências P2P entre participantes. As conversas individuais continuam em Amigos. As transferências incluem aceite, recusa, progresso, cancelamento e verificação BLAKE3.
+- O tempo de transmissão exige pelo menos um espectador conectado. O tempo de audiência conta enquanto chegam quadros. O armazenamento local de atividade e recompensas tem verificação de integridade.
+- Contas **@username** assinadas e convites por palavra-chave de 15 minutos usam o Worker do diretório configurado no app. O link completo, o código de amigo e as salas recentes continuam disponíveis, inclusive em LAN.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
