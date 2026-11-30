@@ -1,0 +1,184 @@
+name: Build e Release (Linux + Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux AppImage (x86_64)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+    steps:
+      - name: Instalar dependências de build e runtime GStreamer
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            binutils \
+            build-essential \
+            ca-certificates \
+            curl \
+            file \
+            git \
+            glib-networking \
+            gstreamer1.0-nice \
+            gstreamer1.0-pipewire \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            libegl-dev \
+            libgl-dev \
+            libgstreamer-plugins-bad1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libgstreamer1.0-dev \
+            libpulse-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            pkg-config \
+            python3 \
+            xz-utils
+
+      - uses: actions/checkout@v5
+
+      - name: Instalar Rust estável
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Ler versão do Cargo.toml
+        id: meta
+        run: |
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Compilar Janjinha (release)
+        run: cargo build --release --locked
+
+      - name: Montar AppDir e gerar AppImage
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.version }}"
+          OUT="dist/Janjinha-${VERSION}-linux-x86_64.AppImage"
+          mkdir -p dist
+          python3 packaging/linux/stage.py target/release/janjinha / Janjinha.AppDir
+          curl -fSL -o appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run --no-appstream Janjinha.AppDir "$OUT"
+          sha256sum "$OUT" | sed 's|dist/||' > dist/SHA256SUMS-linux.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: janjinha-linux
+          path: dist/
+
+  windows:
+    name: Windows Setup.exe (x64)
+    runs-on: windows-latest
+    env:
+      GST_VERSION: '1.26.0'
+      GST_ROOT: 'C:\gstreamer\1.0\msvc_x86_64'
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Ler versão do Cargo.toml
+        id: meta
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Instalar GStreamer MSVC x86_64 (${{ env.GST_VERSION }})
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST_VERSION/msvc"
+          $runtime = "gstreamer-1.0-msvc-x86_64-$env:GST_VERSION.msi"
+          $devel = "gstreamer-1.0-devel-msvc-x86_64-$env:GST_VERSION.msi"
+          curl.exe -fSL "$base/$runtime" -o "$env:TEMP\$runtime"
+          curl.exe -fSL "$base/$devel" -o "$env:TEMP\$devel"
+          Start-Process msiexec.exe -Wait -ArgumentList "/i `"$env:TEMP\$runtime`" /qn ADDLOCAL=ALL"
+          Start-Process msiexec.exe -Wait -ArgumentList "/i `"$env:TEMP\$devel`" /qn ADDLOCAL=ALL"
+          if (-not (Test-Path "$env:GST_ROOT\bin")) {
+            throw "GStreamer não encontrado em $env:GST_ROOT"
+          }
+
+      - name: Garantir Rust MSVC, pkg-config, objdump e NSIS no PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup default stable-x86_64-pc-windows-msvc
+          "$env:GST_ROOT\bin" >> $env:GITHUB_PATH
+          "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+          foreach ($dir in @("C:\ProgramData\mingw64\mingw64\bin", "C:\msys64\mingw64\bin", "C:\msys64\usr\bin", "C:\Program Files\Git\mingw64\bin")) {
+            if (Test-Path "$dir\objdump.exe") {
+              $dir >> $env:GITHUB_PATH
+              break
+            }
+          }
+          "PKG_CONFIG_PATH=$env:GST_ROOT\lib\pkgconfig" >> $env:GITHUB_ENV
+
+      - name: Compilar Janjinha (release)
+        shell: pwsh
+        run: cargo build --release --locked
+
+      - name: Empacotar runtime e gerar Setup.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ steps.meta.outputs.version }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $out = "dist\Janjinha-$version-Windows-x64-Setup.exe"
+          python packaging/windows/stage.py target/release/janjinha.exe "$env:GST_ROOT" Janjinha
+          python packaging/windows/installer.py Janjinha "$out"
+          $hash = (Get-FileHash -Algorithm SHA256 $out).Hash.ToLower()
+          "$hash  Janjinha-$version-Windows-x64-Setup.exe" | Out-File -Encoding ascii -NoNewline dist\SHA256SUMS-windows.txt
+          Add-Content -Encoding ascii dist\SHA256SUMS-windows.txt ""
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: janjinha-windows
+          path: dist/
+
+  release:
+    name: Publicar GitHub Release
+    needs: [linux, windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Consolidar arquivos e SHA-256
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          cp artifacts/janjinha-linux/*.AppImage release-files/
+          cp artifacts/janjinha-windows/*.exe release-files/
+          cat artifacts/janjinha-linux/SHA256SUMS-linux.txt artifacts/janjinha-windows/SHA256SUMS-windows.txt > release-files/SHA256SUMS.txt
+
+      - name: Publicar Release no GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-files/* --clobber
+          else
+            gh release create "$TAG" release-files/* --title "Janjinha ${TAG}" --generate-notes
+          fi
