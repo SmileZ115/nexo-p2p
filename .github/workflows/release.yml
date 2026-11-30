@@ -136,11 +136,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           rustup default stable-x86_64-pc-windows-msvc
           "$env:GST_ROOT\bin" >> $env:GITHUB_PATH
-          if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
-            choco install nsis -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar NSIS via Chocolatey" }
+          & "C:\msys64\usr\bin\pacman.exe" -Sy --noconfirm --needed mingw-w64-x86_64-nsis
+          if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar mingw-w64-x86_64-nsis via MSYS2" }
+          if (-not (Test-Path "C:\msys64\mingw64\share\nsis\Stubs\lzma_solid-amd64-unicode")) {
+            throw "Stub amd64-unicode do NSIS não encontrado em C:\msys64\mingw64\share\nsis\Stubs"
           }
-          "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
+          & "C:\msys64\mingw64\bin\makensis.exe" -VERSION
+          if ($LASTEXITCODE -ne 0) { throw "makensis.exe (MSYS2) falhou ao executar" }
           foreach ($dir in @("C:\ProgramData\mingw64\mingw64\bin", "C:\msys64\mingw64\bin", "C:\msys64\usr\bin", "C:\Program Files\Git\mingw64\bin")) {
             if (Test-Path "$dir\objdump.exe") {
               $dir >> $env:GITHUB_PATH
@@ -171,7 +173,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $out = "dist\Janjinha-$version-Windows-x64-Setup.exe"
           python packaging/windows/stage.py target/release/janjinha.exe "$env:GST_ROOT" Janjinha
-          python packaging/windows/installer.py Janjinha "$out"
+          python packaging/windows/installer.py --makensis "C:\msys64\mingw64\bin\makensis.exe" Janjinha "$out"
           $hash = (Get-FileHash -Algorithm SHA256 $out).Hash.ToLower()
           "$hash  Janjinha-$version-Windows-x64-Setup.exe" | Out-File -Encoding ascii -NoNewline dist\SHA256SUMS-windows.txt
           Add-Content -Encoding ascii dist\SHA256SUMS-windows.txt ""
