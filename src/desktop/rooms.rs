@@ -440,7 +440,10 @@ impl Rooms {
         let auto_watch = preferences.auto_watch;
         let room_sounds = preferences.room_sounds;
         self.profile.update(preferences, room);
-        self.profile.profile.badges = preferences.profile.hidden_badges.apply(badges);
+        let mut published_badges = preferences.profile.hidden_badges.apply(badges);
+        published_badges.broadcast_seconds = (published_badges.broadcast_seconds / 60) * 60;
+        published_badges.watch_seconds = (published_badges.watch_seconds / 60) * 60;
+        self.profile.profile.badges = published_badges;
         room.publish(
             status
                 .broadcasts

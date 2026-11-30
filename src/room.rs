@@ -38,7 +38,7 @@ const MAX_LINK: usize = 8192;
 const MAX_FRAME: usize = 192 * 1024;
 const MAX_MEMBERS: usize = 24;
 pub const MAX_STREAMS_PER_MEMBER: usize = 24;
-const QUEUE: usize = 96;
+const QUEUE: usize = 256;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(23);
 
 pub fn is_invite(input: &str) -> bool {
@@ -1020,14 +1020,13 @@ fn apply(
             let Some(destination) = people.get(&to) else {
                 return false;
             };
-            if destination
-                .outbox
-                .try_send(RoomEvent::Peer {
+            if matches!(
+                destination.outbox.try_send(RoomEvent::Peer {
                     from: sender,
                     message,
-                })
-                .is_err()
-            {
+                }),
+                Err(mpsc::error::TrySendError::Closed(_))
+            ) {
                 people.remove(&to);
                 return true;
             }
@@ -1050,11 +1049,12 @@ fn publish_members(people: &mut BTreeMap<Uuid, Participant>) -> bool {
         }
     }
     people.retain(|_, peer| {
-        peer.outbox
-            .try_send(RoomEvent::State {
+        !matches!(
+            peer.outbox.try_send(RoomEvent::State {
                 members: members.clone(),
-            })
-            .is_ok()
+            }),
+            Err(mpsc::error::TrySendError::Closed(_))
+        )
     });
     people.len() == members.len()
 }
