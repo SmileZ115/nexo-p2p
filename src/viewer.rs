@@ -46,6 +46,7 @@ struct Playback {
 
 struct VideoOutput {
     width: i32,
+    pending_width: Option<(i32, Instant)>,
     elements: Option<(gst::Element, gst::Element)>,
 }
 
@@ -53,6 +54,7 @@ impl Default for VideoOutput {
     fn default() -> Self {
         Self {
             width: 1920,
+            pending_width: None,
             elements: None,
         }
     }
@@ -390,16 +392,37 @@ impl Viewer {
     }
 
     pub fn set_render_width(&self, pixels: f32) {
+        if !pixels.is_finite() || pixels < 1.0 {
+            return;
+        }
         // Limit the RGBA conversion and texture upload to the size of the tile.
-        // Coarse steps avoid renegotiation for each pixel when resizing the window.
+        // Coarse steps and a short debounce avoid rapid live GStreamer caps
+        // renegotiation while dragging/resizing windows or PiP.
         let width = [384, 640, 960, 1280, 1920, 2560, 3840]
             .into_iter()
             .find(|&width| width as f32 >= pixels)
             .unwrap_or(3840);
-        let mut video = self.playback.video_output.lock().unwrap();
-        if video.width != width {
-            video.width = width;
-            video.resize();
+        let mut video = self
+            .playback
+            .video_output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if video.width == width {
+            video.pending_width = None;
+            return;
+        }
+        let now = Instant::now();
+        match video.pending_width {
+            Some((target, since)) if target == width => {
+                if now.duration_since(since) >= Duration::from_millis(350) {
+                    video.width = width;
+                    video.pending_width = None;
+                    video.resize();
+                }
+            }
+            _ => {
+                video.pending_width = Some((width, now));
+            }
         }
     }
 
@@ -881,10 +904,17 @@ fn attach(
                 .new_sample(move |sink| {
                     let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
                     if output.visible.load(Relaxed) {
-                        if output.frame.lock().unwrap().replace(sample).is_some() {
+                        if output
+                            .frame
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .replace(sample)
+                            .is_some()
+                        {
                             output.replaced.fetch_add(1, Relaxed);
                         }
-                        ui.request_repaint_of(*output.viewport.lock().unwrap());
+                        let viewport = *output.viewport.lock().unwrap_or_else(|e| e.into_inner());
+                        ui.request_repaint_of(viewport);
                     }
                     Ok(gst::FlowSuccess::Ok)
                 })

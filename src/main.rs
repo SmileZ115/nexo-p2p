@@ -235,6 +235,23 @@ impl Options {
 fn main() {
     let preferences = Preferences::load();
     let log = Diagnostics::open(preferences.log_directory.as_deref());
+    let panic_log = log.clone();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map_or_else(|| "desconhecido".to_owned(), |loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("pânico sem mensagem");
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("sem-nome");
+        panic_log.panic(format_args!("thread={name} · local={location} · {message}"));
+        default_hook(info);
+    }));
     if let Err(error) = run(log.clone(), preferences) {
         log.warn(
             "app",

@@ -14,6 +14,9 @@ mod system;
 
 const FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const RECENT_LIMIT: usize = 512;
+const MAX_LOG_FILES: usize = 15;
+const MAX_REPORT_FILES: usize = 10;
+const MAX_LOG_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 
 #[derive(Clone, Default)]
 pub struct Diagnostics(Arc<Mutex<Log>>, Option<Arc<str>>);
@@ -90,7 +93,8 @@ impl Diagnostics {
             std::process::id()
         );
         let mut disk = DiskLog::open(&path, &name)?;
-        let mut log = self.0.lock().unwrap();
+        prune_old_logs(&path, &name);
+        let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
         for entry in &log.environment {
             disk.write(entry)?;
         }
@@ -101,25 +105,36 @@ impl Diagnostics {
     }
 
     pub fn environment(&self, event: &'static str, detail: impl std::fmt::Display) {
-        self.write("INFO", event, detail, true);
+        self.write("INFO", event, detail, true, false);
     }
 
     pub fn info(&self, event: &'static str, detail: impl std::fmt::Display) {
-        self.write("INFO", event, detail, false);
+        self.write("INFO", event, detail, false, false);
     }
 
     pub fn warn(&self, event: &'static str, detail: impl std::fmt::Display) {
-        self.write("AVISO", event, detail, false);
+        self.write("AVISO", event, detail, false, true);
     }
 
-    fn write(&self, level: &str, event: &str, detail: impl std::fmt::Display, environment: bool) {
+    pub fn panic(&self, detail: impl std::fmt::Display) {
+        self.write("ERRO", "crash", detail, false, true);
+    }
+
+    fn write(
+        &self,
+        level: &str,
+        event: &str,
+        detail: impl std::fmt::Display,
+        environment: bool,
+        flush: bool,
+    ) {
         let time =
             DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true);
         let entry = match &self.1 {
             Some(scope) => format!("{time} {level} [{event}] {scope} · {detail}"),
             None => format!("{time} {level} [{event}] {detail}"),
         };
-        let mut log = self.0.lock().unwrap();
+        let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if environment {
             log.environment.push(entry.clone());
         }
@@ -127,7 +142,7 @@ impl Diagnostics {
             log.recent.pop_front();
         }
         if let Some(disk) = &mut log.disk {
-            if disk.write(&entry).is_err() {
+            if disk.write(&entry).is_err() || (flush && disk.file.flush().is_err()) {
                 log.disk = None;
             }
         }
@@ -266,4 +281,73 @@ fn state_dir() -> Option<PathBuf> {
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
         })
         .map(|dir| dir.join("janjinha"))
+}
+
+fn prune_old_logs(dir: &Path, current_name: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let cutoff = SystemTime::now().checked_sub(std::time::Duration::from_secs(MAX_LOG_AGE_SECS));
+    let mut logs: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut reports: Vec<(SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == current_name || !path.is_file() {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if name.starts_with("janjinha-") && (name.ends_with(".log") || name.ends_with(".log.1")) {
+            logs.push((modified, path));
+        } else if name.starts_with("relatorio-janjinha-") && name.ends_with(".txt") {
+            reports.push((modified, path));
+        }
+    }
+    for (files, keep) in [
+        (&mut logs, MAX_LOG_FILES.saturating_sub(1)),
+        (&mut reports, MAX_REPORT_FILES),
+    ] {
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (index, (modified, path)) in files.iter().enumerate() {
+            let expired = cutoff.is_some_and(|limit| *modified < limit);
+            if index >= keep || expired {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_old_logs_keeps_newest_and_ignores_unrelated_files() {
+        let dir = std::env::temp_dir().join(format!("janjinha-prune-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let keep_me = dir.join("notes.txt");
+        fs::write(&keep_me, "ok").unwrap();
+        for i in 0..20 {
+            let name = format!("janjinha-20261130-1200{i:02}-000-1.log");
+            fs::write(dir.join(name), "log").unwrap();
+        }
+        let current = "janjinha-20261130-130000-000-2.log";
+        fs::write(dir.join(current), "current").unwrap();
+        prune_old_logs(&dir, current);
+        let remaining: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert!(remaining.contains(&"notes.txt".to_owned()));
+        assert!(remaining.contains(&current.to_owned()));
+        let log_count = remaining.iter().filter(|n| n.ends_with(".log")).count();
+        assert_eq!(log_count, MAX_LOG_FILES);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
