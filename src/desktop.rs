@@ -1446,8 +1446,7 @@ impl Desktop {
                     ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
                 }
             } else {
-                if invite.clicked() {
-                    self.rooms.copy_keyword(&ctx);
+                if invite.clicked() && self.rooms.copy_keyword(&ctx) {
                     ui.data_mut(|data| data.insert_temp(copied, Instant::now()));
                 }
                 if invite.secondary_clicked() && self.rooms.copy_invite(&ctx) {
@@ -1524,15 +1523,16 @@ impl Desktop {
             return;
         }
         let response = egui::Modal::new(egui::Id::new("release-news")).show(ctx, |ui| {
-            ui.set_width(400.0);
+            ui.set_width(420.0);
             ui.heading("O que há de novo");
             ui.weak(format!("Janjinha {}", env!("CARGO_PKG_VERSION")));
             ui.separator();
-            ui.label("• Badges com novos níveis e crachás de sala.");
-            ui.label("• Moedas, mercadinho e desafios com recompensas.");
-            ui.label(
-                "• Arquivos da sala, mensagens diretas e envio gratuito de arquivos grandes via P2P.",
-            );
+            ui.label("• Atualização automática direto no aplicativo (Windows e Linux AppImage).");
+            ui.label("• Volume e mudo de cada pessoa nas transmissões agora ficam salvos.");
+            ui.label("• Correção da aceleração de vídeo por GPU (AMD/Windows) que caía para CPU.");
+            ui.label("• Correção de crashes ao redimensionar a janela/PiP e ao minimizar a sala.");
+            ui.label("• Correção de tela preta, áudio picotando e avisos de rota ao copiar convite.");
+            ui.label("• Limpeza automática de logs antigos e botão esquerdo copiando a palavra-chave.");
             ui.add_space(8.0);
             ui.add(primary_button(ui, "Fechar")).clicked()
         });
@@ -1727,6 +1727,7 @@ impl eframe::App for Desktop {
             self.update_banner(ctx);
             if self.rooms.active() {
                 self.room_footer(ctx);
+                self.rooms.show_active_error(ctx);
             } else {
                 self.home_footer(ctx);
             }

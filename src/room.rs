@@ -315,7 +315,7 @@ impl Room {
     ) -> Result<Self> {
         let endpoint = bind(lan, Some(&owner), &log).await?;
         if !lan
-            && timeout(Duration::from_secs(10), endpoint.online())
+            && timeout(Duration::from_secs(15), endpoint.online())
                 .await
                 .is_err()
         {
@@ -729,6 +729,11 @@ fn log_relay_status(endpoint: &Endpoint, log: &Diagnostics) {
         "Estado da rota pela Internet · relays escolhidos={} · conectados={connected} · com falha recente={failures}",
         status.len(),
     ));
+    for item in &status {
+        if let Some(error) = item.last_error() {
+            log.warn("sala", format_args!("Erro no relay · {error}"));
+        }
+    }
 }
 
 async fn dial(

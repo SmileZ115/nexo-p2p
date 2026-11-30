@@ -344,7 +344,7 @@ pub fn record_runtime(log: &Diagnostics) {
     #[cfg(target_os = "linux")]
     record("Aceleração", &["vah264enc", "vah264lpenc"]);
     #[cfg(windows)]
-    record("Aceleração", &["mfh264enc", "d3d11convert"]);
+    record("Aceleração", &["amfh264enc", "mfh264enc", "d3d11convert"]);
     record("Rede", &["webrtcbin", "nicesrc"]);
     #[cfg(windows)]
     record("Webcam", &["mfvideosrc", "videorate"]);
@@ -1698,7 +1698,7 @@ fn hardware_encoders(preset: Preset) -> Vec<String> {
             }
         }
         Some(format!(
-            "{factory} name=video_encoder {settings} ! h264parse config-interval=-1 ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
+            "{factory} name=video_encoder {settings} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
         ))
     }).collect()
 }

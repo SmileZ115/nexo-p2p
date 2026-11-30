@@ -1735,24 +1735,34 @@ impl Rooms {
         self.show_error(ui);
     }
 
-    pub fn copy_keyword(&mut self, ctx: &egui::Context) {
-        let Some(room) = self.room.as_ref() else {
+    pub fn show_active_error(&mut self, ctx: &egui::Context) {
+        if self.error.is_none() {
             return;
+        }
+        egui::TopBottomPanel::bottom("room-error").show(ctx, |ui| {
+            self.show_error(ui);
+        });
+    }
+
+    pub fn copy_keyword(&mut self, ctx: &egui::Context) -> bool {
+        let Some(room) = self.room.as_ref() else {
+            return false;
         };
         if self.keyword_busy {
-            return;
+            return false;
         }
         if room.is_lan() {
             self.error = Some("Em LAN, use o link completo da sala.".into());
-            return;
+            return false;
         }
         let link = match room.invite_link() {
             Ok(link) => link,
             Err(error) => {
                 self.error = Some(error.to_string());
-                return;
+                return false;
             }
         };
+        self.error = None;
         self.keyword_busy = true;
         self.submit(ctx, async move {
             Task::Keyword(
@@ -1762,6 +1772,7 @@ impl Rooms {
                     .and_then(|result| result),
             )
         });
+        true
     }
 
     pub fn copy_invite(&mut self, ctx: &egui::Context) -> bool {
