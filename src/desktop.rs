@@ -1534,10 +1534,10 @@ impl Desktop {
             ui.heading("O que há de novo");
             ui.weak(format!("Janjinha {}", env!("CARGO_PKG_VERSION")));
             ui.separator();
-            ui.label("• Correção de vídeo travado em \"Carregando imagem\" ou quadro a quadro (H.264 GPU).");
+            ui.label("• Correção definitiva do vídeo \"derretendo\" (quadros-chave periódicos garantidos).");
+            ui.label("• Recuperação automática da imagem quando há perda de pacotes na rede.");
             ui.label("• Decodificação H.264 acelerada por GPU (Direct3D 11) ao assistir no Windows.");
-            ui.label("• Nova opção em Áudio para ignorar o som do Discord ao transmitir o sistema inteiro.");
-            ui.label("• Correção do erro de relay indisponível (DNS híbrido) e botão de versão no menu.");
+            ui.label("• Opção em Áudio para ignorar o som do Discord ao transmitir o sistema inteiro.");
             ui.add_space(8.0);
             ui.add(primary_button(ui, "Fechar")).clicked()
         });

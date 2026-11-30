@@ -600,8 +600,18 @@ impl Viewer {
             let count = self.playback.frames.swap(0, Relaxed);
             let compressed = self.playback.compressed_frames.swap(0, Relaxed);
             let keys = self.playback.keyframes.swap(0, Relaxed);
-            if count == 0 {
-                self.video_waiting_since.get_or_insert(self.last_stats);
+            let video_loss = self
+                .network
+                .try_lock()
+                .ok()
+                .and_then(|network| network.video.fraction_lost)
+                .unwrap_or(0.0);
+            if count == 0 || video_loss >= 0.02 {
+                if count == 0 {
+                    self.video_waiting_since.get_or_insert(self.last_stats);
+                } else {
+                    self.video_waiting_since = None;
+                }
                 let feedback = self
                     .playback
                     .video_feedback
@@ -614,13 +624,15 @@ impl Viewer {
                             .all_headers(true)
                             .build(),
                     );
-                    self.log.warn(
-                        "recepção",
-                        format_args!(
-                            "amigo={} · sem quadros decodificados · quadros após RTP={compressed} · quadros-chave={keys} · pedido de quadro-chave aceito={requested}",
-                            self.id,
-                        ),
-                    );
+                    if count == 0 {
+                        self.log.warn(
+                            "recepção",
+                            format_args!(
+                                "amigo={} · sem quadros decodificados · quadros após RTP={compressed} · quadros-chave={keys} · pedido de quadro-chave aceito={requested}",
+                                self.id,
+                            ),
+                        );
+                    }
                 }
             } else {
                 self.video_waiting_since = None;

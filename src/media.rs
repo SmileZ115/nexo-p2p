@@ -163,6 +163,7 @@ pub struct Broadcast {
     app_audio: Option<audio::AppCapture>,
     _capture: Option<Capture>,
     started: Instant,
+    last_keyframe: Instant,
     preview: Preview,
 }
 
@@ -739,6 +740,7 @@ impl Broadcast {
             app_audio: None,
             _capture: None,
             started: Instant::now(),
+            last_keyframe: Instant::now(),
             preview,
         };
         broadcast
@@ -909,6 +911,21 @@ impl Broadcast {
                 }) {
                     losses.push(part);
                 }
+            }
+            let keyframe_interval = if losses.iter().any(|&l| l >= 0.01) {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(4)
+            };
+            if viewers > 0 && self.last_keyframe.elapsed() >= keyframe_interval {
+                if let Some(pad) = self.video.static_pad("sink") {
+                    pad.push_event(
+                        gst_video::UpstreamForceKeyUnitEvent::builder()
+                            .all_headers(true)
+                            .build(),
+                    );
+                }
+                self.last_keyframe = Instant::now();
             }
             // The original profile is one shared encoded stream. A slight hiccup
             // from one friend must not lower quality for every healthy friend,

@@ -1,5 +1,12 @@
 # Changelog
 
+## Janjinha 0.21.6
+
+- **Correção definitiva do vídeo "derretendo" após perda de pacotes:** adicionada emissão periódica garantida de quadros-chave (IDR com SPS/PPS) a cada 4 segundos (ou a cada 2 segundos quando há perda de pacotes), corrigindo drivers de GPU no Windows (`amfh264enc` / `mfh264enc`) que ignoravam `gop-size` em modo `low-latency` e ficavam minutos sem enviar nenhum quadro-chave.
+- **Recuperação automática no receptor:** o receptor agora solicita quadro-chave automaticamente quando detecta perda de pacotes (>= 2%), não apenas quando o vídeo zera os quadros.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.21.5
 
 - **Correção definitiva de "Carregando imagem" e vídeo em PowerPoint (H.264):** desativado `cabac` no codificador H.264 por GPU no Windows (`amfh264enc` / `mfh264enc`) para manter compatibilidade com qualquer receptor, e ativada a decodificação H.264 por GPU (`d3d11h264dec`) no Windows (e `avdec_h264` antes de `openh264dec` no Linux), eliminando descartes de quadros em Main/High Profile e reduzindo o uso de CPU ao assistir.
