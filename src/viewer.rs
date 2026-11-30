@@ -768,19 +768,35 @@ fn attach(
         };
         audio_branch(sink)
     } else {
-        let decode = match codec.as_str() {
-            "VP8" => "rtpvp8depay name=playback_depay ! vp8dec",
-            "H264" if gst::ElementFactory::find("openh264dec").is_some() => {
-                "rtph264depay name=playback_depay ! video/x-h264,alignment=au ! h264parse ! openh264dec"
+        let (decode, decoder_name) = match codec.as_str() {
+            "VP8" => ("rtpvp8depay name=playback_depay ! vp8dec", "vp8dec"),
+            "H264"
+                if cfg!(windows)
+                    && gst::ElementFactory::find("d3d11h264dec").is_some()
+                    && gst::ElementFactory::find("d3d11download").is_some() =>
+            {
+                (
+                    "rtph264depay name=playback_depay ! video/x-h264,alignment=au ! h264parse name=playback_parse ! d3d11h264dec ! d3d11download",
+                    "d3d11h264dec",
+                )
             }
-            "H264" if gst::ElementFactory::find("avdec_h264").is_some() => {
-                "rtph264depay name=playback_depay ! video/x-h264,alignment=au ! h264parse ! avdec_h264"
-            }
+            "H264" if gst::ElementFactory::find("avdec_h264").is_some() => (
+                "rtph264depay name=playback_depay ! video/x-h264,alignment=au ! h264parse name=playback_parse ! avdec_h264",
+                "avdec_h264",
+            ),
+            "H264" if gst::ElementFactory::find("openh264dec").is_some() => (
+                "rtph264depay name=playback_depay ! video/x-h264,alignment=au ! h264parse name=playback_parse ! openh264dec",
+                "openh264dec",
+            ),
             "H264" => bail!(
                 "Decodificador H.264 indisponível. Use o pacote do Janjinha ou instale o plugin H.264 do GStreamer."
             ),
             _ => bail!("O convite trouxe um codec de mídia incompatível."),
         };
+        log.info(
+            "recepção",
+            format_args!("amigo={peer} · decodificador={decoder_name}"),
+        );
         format!(
             "queue name=playback_video_queue max-size-buffers=1024 max-size-bytes=0 max-size-time=350000000 leaky=downstream ! {decode} ! \
              valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
@@ -801,7 +817,11 @@ fn attach(
             depay.set_property("wait-for-keyframe", false);
         }
         let counters = Arc::downgrade(output);
-        if let Some(pad) = depay.static_pad("src") {
+        let probe_pad = bin
+            .by_name("playback_parse")
+            .and_then(|parse| parse.static_pad("src"))
+            .or_else(|| depay.static_pad("src"));
+        if let Some(pad) = probe_pad {
             pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
                 if let (Some(counters), Some(buffer)) = (counters.upgrade(), info.buffer()) {
                     counters.compressed_frames.fetch_add(1, Relaxed);

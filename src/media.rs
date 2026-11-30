@@ -1689,6 +1689,7 @@ fn hardware_encoders(preset: Preset) -> Vec<String> {
             ("low-latency", "true".into()),
             ("bframes", "0".into()),
             ("b-frames", "0".into()),
+            ("cabac", "false".into()),
             ("gop-size", preset.fps.to_string()),
             ("rate-control", "cbr".into()),
             ("aud", "false".into()),
