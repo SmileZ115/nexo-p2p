@@ -167,6 +167,7 @@ pub async fn bind(key: SecretKey, lan: bool) -> Result<Endpoint> {
         endpoint
     } else {
         endpoint
+            .dns_resolver(crate::room::hybrid_dns_resolver())
             .proxy_from_env()
             .address_lookup(iroh::address_lookup::DnsAddressLookup::n0_dns())
             .address_lookup(iroh::address_lookup::PkarrResolver::n0_dns())

@@ -74,7 +74,7 @@ pub(super) fn record(log: &Diagnostics) {
 }
 
 fn record_gpus(log: &Diagnostics) {
-    let mut found = false;
+    let mut gpus: Vec<(String, String, usize, usize)> = Vec::new();
     for index in 0..32 {
         let mut device = DISPLAY_DEVICEW {
             cb: size_of::<DISPLAY_DEVICEW>() as u32,
@@ -86,27 +86,38 @@ fn record_gpus(log: &Diagnostics) {
         if device.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER != 0 {
             continue;
         }
-        found = true;
+        let name = label(&from_wide(&device.DeviceString));
         let key = from_wide(&device.DeviceKey);
         let driver = key
             .strip_prefix(r"\Registry\Machine\")
-            .and_then(|path| registry_string(path, "DriverVersion"));
+            .and_then(|path| registry_string(path, "DriverVersion"))
+            .unwrap_or_else(|| "indisponível".into());
+        let attached = usize::from(device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0);
+        if let Some(entry) = gpus
+            .iter_mut()
+            .find(|(n, d, _, _)| n == &name && d == &driver)
+        {
+            entry.2 += attached;
+            entry.3 += 1;
+        } else {
+            gpus.push((name, driver, attached, 1));
+        }
+    }
+    if gpus.is_empty() {
+        log.environment("hardware", "Adaptadores de vídeo indisponíveis.");
+        return;
+    }
+    gpus.sort_by_key(|(_, _, attached, _)| std::cmp::Reverse(*attached));
+    for (name, driver, attached, total) in gpus {
+        let displays = if attached > 0 {
+            format!("sim ({attached}/{total})")
+        } else {
+            format!("não (0/{total})")
+        };
         log.environment(
             "hardware",
-            format_args!(
-                "GPU {} · driver={} · tela conectada={}",
-                label(&from_wide(&device.DeviceString)),
-                driver.as_deref().unwrap_or("indisponível"),
-                if device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP != 0 {
-                    "sim"
-                } else {
-                    "não"
-                },
-            ),
+            format_args!("GPU {name} · driver={driver} · telas conectadas={displays}"),
         );
-    }
-    if !found {
-        log.environment("hardware", "Adaptadores de vídeo indisponíveis.");
     }
 }
 

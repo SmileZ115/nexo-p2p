@@ -111,6 +111,7 @@ struct Desktop {
     last_poll: Instant,
     exit_prompt: Option<ExitPrompt>,
     closing: bool,
+    about_open: bool,
     update: UpdateState,
 }
 
@@ -259,6 +260,7 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 last_poll: Instant::now(),
                 exit_prompt: None,
                 closing: false,
+                about_open: false,
                 update: UpdateState::Idle,
             };
             if !app.preferences.nick.is_empty() && app.friends.should_listen() {
@@ -418,6 +420,9 @@ impl Desktop {
                     if icon(ui, Icon::Settings, "Configurações", self.settings.is_some()).clicked()
                     {
                         self.open_settings(SettingsTab::General);
+                    }
+                    if info_icon_button(ui, self.about_open).clicked() {
+                        self.about_open = !self.about_open;
                     }
                     self.footer_actions(ui);
                 });
@@ -938,7 +943,9 @@ impl Desktop {
                     .collect::<Vec<_>>();
                 (!selected.is_empty()).then_some(audio::Source::Applications(selected))
             }
-            _ => Some(audio::Source::System),
+            _ => Some(audio::Source::System {
+                exclude_discord: self.preferences.ignore_discord_audio,
+            }),
         };
         ui.add_space(8.0);
         let button = if self.change.is_some() {
@@ -1527,12 +1534,10 @@ impl Desktop {
             ui.heading("O que há de novo");
             ui.weak(format!("Janjinha {}", env!("CARGO_PKG_VERSION")));
             ui.separator();
-            ui.label("• Atualização automática direto no aplicativo (Windows e Linux AppImage).");
-            ui.label("• Volume e mudo de cada pessoa nas transmissões agora ficam salvos.");
-            ui.label("• Correção da aceleração de vídeo por GPU (AMD/Windows) que caía para CPU.");
-            ui.label("• Correção de crashes ao redimensionar a janela/PiP e ao minimizar a sala.");
-            ui.label("• Correção de tela preta, áudio picotando e avisos de rota ao copiar convite.");
-            ui.label("• Limpeza automática de logs antigos e botão esquerdo copiando a palavra-chave.");
+            ui.label("• Nova opção em Áudio para ignorar o som do Discord ao transmitir o sistema inteiro.");
+            ui.label("• Correção do erro de relay indisponível (DNS híbrido nativo + fallback concorrente).");
+            ui.label("• Relatórios de erro com tabela estruturada do sistema e resumo de avisos.");
+            ui.label("• Botão de informações da versão no menu principal e auto-updater nativo.");
             ui.add_space(8.0);
             ui.add(primary_button(ui, "Fechar")).clicked()
         });
@@ -1650,6 +1655,67 @@ impl Desktop {
             Some(UpdateAction::OpenPage(url)) => crate::updater::open_release_page(&url),
             Some(UpdateAction::Dismiss) => self.update = UpdateState::Dismissed,
             None => {}
+        }
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.about_open {
+            return;
+        }
+        let mut open_news = false;
+        let mut check_now = false;
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::new("about-version")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            ui.heading("Janjinha");
+            ui.label(
+                RichText::new(format!("Versão {}", env!("CARGO_PKG_VERSION"))).strong(),
+            );
+            ui.weak(format!(
+                "{} · {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ));
+            ui.separator();
+            match &self.update {
+                UpdateState::Available(info) => {
+                    ui.label(format!("Nova versão v{} disponível.", info.version));
+                }
+                UpdateState::Downloading { info, .. } => {
+                    ui.label(format!("Baixando atualização v{}…", info.version));
+                }
+                UpdateState::Error { message, .. } => {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
+                }
+                UpdateState::Idle | UpdateState::Dismissed => {
+                    ui.weak("Você está na versão mais recente verificada.");
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("O que há de novo").clicked() {
+                    open_news = true;
+                    close = true;
+                }
+                if ui.button("Verificar atualizações").clicked() {
+                    check_now = true;
+                }
+                if ui.add(primary_button(ui, "Fechar")).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if response.should_close() || close {
+            self.about_open = false;
+        }
+        if open_news {
+            self.release.saw_news = false;
+        }
+        if check_now {
+            if matches!(self.update, UpdateState::Dismissed | UpdateState::Error { .. }) {
+                self.update = UpdateState::Idle;
+            }
+            self.check_updates(ctx);
         }
     }
 
@@ -1773,6 +1839,7 @@ impl eframe::App for Desktop {
         self.room_files_window(ctx);
         self.settings_window(ctx);
         self.report_window(ctx);
+        self.about_window(ctx);
         self.news(ctx);
         self.confirm_exit(ctx);
         if self.rooms.needs_poll()
@@ -1784,6 +1851,35 @@ impl eframe::App for Desktop {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
     }
+}
+
+fn info_icon_button(ui: &mut egui::Ui, active: bool) -> egui::Response {
+    let size = Vec2::splat(30.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let p = palette(ui.ctx());
+    if active || response.hovered() {
+        let fill = if active { p.accent.gamma_multiply(0.22) } else { p.surface };
+        ui.painter().rect_filled(rect, 8.0, fill);
+    }
+    let color = if active || response.hovered() {
+        p.accent
+    } else {
+        p.subtext
+    };
+    let center = rect.center();
+    let r = 8.5;
+    ui.painter()
+        .circle_stroke(center, r, egui::Stroke::new(1.5_f32, color));
+    ui.painter()
+        .circle_filled(center + Vec2::new(0.0, -3.4), 1.1, color);
+    ui.painter().line_segment(
+        [
+            center + Vec2::new(0.0, -0.8),
+            center + Vec2::new(0.0, 4.0),
+        ],
+        egui::Stroke::new(1.6_f32, color),
+    );
+    response.on_hover_text(format!("Informações da versão (v{})", env!("CARGO_PKG_VERSION")))
 }
 
 fn bottom_corners(ctx: &egui::Context) -> egui::CornerRadius {

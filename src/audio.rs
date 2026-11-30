@@ -21,17 +21,29 @@ pub struct App {
     target: platform::Target,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub enum Source {
-    #[default]
-    System,
+    System { exclude_discord: bool },
     Applications(Vec<App>),
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Self::System {
+            exclude_discord: true,
+        }
+    }
 }
 
 impl Source {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::System => "saída padrão",
+            Self::System {
+                exclude_discord: true,
+            } => "saída padrão (sem Discord)",
+            Self::System {
+                exclude_discord: false,
+            } => "saída padrão",
             Self::Applications(_) => "aplicativos selecionados",
         }
     }

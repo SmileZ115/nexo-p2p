@@ -171,7 +171,11 @@ impl Desktop {
                                         tab,
                                     );
                                 }
-                                SettingsTab::Audio => audio(ui, &mut settings.preferences.opus),
+                                SettingsTab::Audio => audio(
+                                    ui,
+                                    &mut settings.preferences.opus,
+                                    &mut settings.preferences.ignore_discord_audio,
+                                ),
                                 SettingsTab::Video => video(ui, &mut settings.preferences),
                                 SettingsTab::Interface => interface(ui, &mut settings.preferences),
                             });
@@ -352,7 +356,16 @@ fn general(
     })
 }
 
-fn audio(ui: &mut egui::Ui, opus: &mut OpusSettings) {
+fn audio(ui: &mut egui::Ui, opus: &mut OpusSettings, ignore_discord_audio: &mut bool) {
+    section(ui, "Captura de áudio", |ui| {
+        ui.checkbox(
+            ignore_discord_audio,
+            "Ignorar áudio do Discord ao transmitir o som do sistema",
+        );
+        ui.weak(
+            "Evita retorno de chamadas do Discord/Vesktop quando você transmite o sistema inteiro.",
+        );
+    });
     section(ui, "Codificação Opus · 48 kHz", |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut opus.mode, OpusMode::Music, "Mídia");

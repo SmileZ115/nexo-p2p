@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     path::Path,
@@ -36,8 +37,11 @@ struct Report {
 #[serde(rename_all = "camelCase")]
 struct Meta {
     os: &'static str,
+    architecture: &'static str,
     version: &'static str,
     log_file: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    environment: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -233,17 +237,8 @@ fn post(url: &Url, report: &Report) -> Result<Submitted> {
 impl Report {
     fn new(title: &str, description: &str, file_name: &str, contents: &str) -> Self {
         let contents = sanitize(contents);
-        let mut used = 0;
-        let mut logs = Vec::new();
-        for line in contents.lines().rev() {
-            let line = limit_bytes(line, 650);
-            used += line.len() + 1;
-            if used > LOG_BUDGET {
-                break;
-            }
-            logs.push(line);
-        }
-        logs.reverse();
+        let environment = extract_environment(&contents);
+        let formatted_log = format_structured_log(&contents, &environment);
         let title = sanitize(title);
         let title = limit_bytes(title.trim(), 120);
         let description = sanitize(description);
@@ -253,12 +248,103 @@ impl Report {
             description: limit_bytes(description.trim(), 6_400).into(),
             meta: Meta {
                 os: std::env::consts::OS,
+                architecture: std::env::consts::ARCH,
                 version: env!("CARGO_PKG_VERSION"),
                 log_file: limit_bytes(log_file.trim(), 160).into(),
+                environment,
             },
-            log: logs.join("\n"),
+            log: formatted_log,
         }
     }
+}
+
+fn parse_log_entry(line: &str) -> Option<(&str, &str, &str)> {
+    let (_, rest) = line.split_once(' ')?;
+    let (level, rest) = rest.split_once(" [")?;
+    let (area, detail) = rest.split_once("] ")?;
+    Some((level, area, detail.trim()))
+}
+
+fn is_environment_area(area: &str) -> bool {
+    matches!(
+        area,
+        "sistema" | "sessão" | "hardware" | "ambiente" | "plugins" | "interface" | "desempenho"
+    )
+}
+
+fn extract_environment(contents: &str) -> BTreeMap<String, Vec<String>> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in contents.lines() {
+        let Some((level, area, detail)) = parse_log_entry(line) else {
+            continue;
+        };
+        if level != "INFO" || !is_environment_area(area) || detail.is_empty() {
+            continue;
+        }
+        let values = map.entry(area.to_owned()).or_default();
+        let clipped = limit_bytes(detail, 320).to_owned();
+        if !values.contains(&clipped) && values.len() < 6 {
+            values.push(clipped);
+        }
+    }
+    map
+}
+
+fn format_structured_log(contents: &str, environment: &BTreeMap<String, Vec<String>>) -> String {
+    let mut header = String::new();
+    header.push_str("=== sistema ===\n");
+    header.push_str(&format!(
+        "versao={} | so={} | arch={}\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    for (area, items) in environment {
+        for item in items {
+            header.push_str(&format!("{area}: {item}\n"));
+        }
+    }
+
+    let mut warnings = Vec::new();
+    for line in contents.lines() {
+        if let Some((level, _, _)) = parse_log_entry(line) {
+            if matches!(level, "AVISO" | "ERRO") {
+                let clipped = limit_bytes(line, 500);
+                if warnings.last().copied() != Some(clipped) {
+                    warnings.push(clipped);
+                }
+            }
+        }
+    }
+    if !warnings.is_empty() {
+        header.push_str("\n=== avisos e erros ===\n");
+        let start = warnings.len().saturating_sub(20);
+        for line in &warnings[start..] {
+            header.push_str(line);
+            header.push('\n');
+        }
+    }
+
+    header.push_str("\n=== eventos recentes ===\n");
+    let budget = LOG_BUDGET.saturating_sub(header.len());
+    let mut used = 0;
+    let mut recent = Vec::new();
+    for line in contents.lines().rev() {
+        if let Some((level, area, _)) = parse_log_entry(line) {
+            if level == "INFO" && is_environment_area(area) {
+                continue;
+            }
+        }
+        let clipped = limit_bytes(line, 650);
+        used += clipped.len() + 1;
+        if used > budget {
+            break;
+        }
+        recent.push(clipped);
+    }
+    recent.reverse();
+    header.push_str(&recent.join("\n"));
+    header
 }
 
 fn limit_bytes(value: &str, limit: usize) -> &str {
@@ -419,8 +505,9 @@ mod tests {
                 let payload: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(payload["description"], "A tela ficou preta.");
                 let meta = payload["meta"].as_object().unwrap();
-                assert_eq!(meta.len(), 3);
+                assert_eq!(meta.len(), 4);
                 assert!(meta["os"].is_string());
+                assert!(meta["architecture"].is_string());
                 assert_eq!(meta["version"], env!("CARGO_PKG_VERSION"));
                 assert!(
                     meta["logFile"]

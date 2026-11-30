@@ -62,7 +62,14 @@ pub(super) fn applications() -> Result<Vec<App>> {
 
 pub(super) fn pipeline(source: &Source) -> Result<String> {
     match source {
-        Source::System => {
+        Source::System { exclude_discord } => {
+            if *exclude_discord && require_process_loopback().is_ok() {
+                if let Some(pid) = find_discord_pid() {
+                    return Ok(format!(
+                        "wasapi2src name=capture_audio low-latency=true loopback-mode=exclude-process-tree loopback-target-pid={pid}"
+                    ));
+                }
+            }
             let element = if gst::ElementFactory::find("wasapi2src").is_some() {
                 "wasapi2src"
             } else {
@@ -219,6 +226,46 @@ fn require_process_loopback() -> Result<()> {
         "A versão do WASAPI2 instalada não oferece captura por aplicativo."
     );
     Ok(())
+}
+
+fn find_discord_pid() -> Option<u32> {
+    let mut pids = Vec::<u32>::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect_all_pids), &mut pids as *mut _ as LPARAM);
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids.into_iter()
+        .filter_map(|pid| {
+            let (created, name) = process_info(pid)?;
+            let name = name?.to_ascii_lowercase();
+            let is_discord = matches!(
+                name.as_str(),
+                "discord"
+                    | "discordptb"
+                    | "discordcanary"
+                    | "vesktop"
+                    | "armcord"
+                    | "equibop"
+                    | "legcord"
+                    | "dorion"
+            );
+            is_discord.then_some((created, pid))
+        })
+        .min_by_key(|(created, _)| *created)
+        .map(|(_, pid)| pid)
+}
+
+unsafe extern "system" fn collect_all_pids(window: HWND, data: LPARAM) -> i32 {
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(window, &mut pid);
+        if pid != 0 && pid != std::process::id() {
+            let pids = &mut *(data as *mut Vec<u32>);
+            pids.push(pid);
+        }
+    }
+    1
 }
 
 unsafe extern "system" fn add_window(window: HWND, data: LPARAM) -> i32 {

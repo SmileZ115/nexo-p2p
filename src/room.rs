@@ -734,6 +734,276 @@ fn log_relay_status(endpoint: &Endpoint, log: &Diagnostics) {
             log.warn("sala", format_args!("Erro no relay · {error}"));
         }
     }
+    let diag_log = log.clone();
+    std::thread::spawn(move || probe_relay_connectivity(&diag_log));
+}
+
+fn probe_relay_connectivity(log: &Diagnostics) {
+    use std::net::ToSocketAddrs;
+    let host = "use1-1.relay.n0.iroh.link";
+    match (host, 443).to_socket_addrs() {
+        Ok(addrs) => {
+            let ips: Vec<String> = addrs.take(4).map(|a| a.ip().to_string()).collect();
+            log.info(
+                "sala",
+                format_args!("Sondagem DNS do relay ({host}) · IPs={}", ips.join(", ")),
+            );
+        }
+        Err(error) => {
+            log.warn(
+                "sala",
+                format_args!("Sondagem DNS do relay ({host}) falhou · {error}"),
+            );
+        }
+    }
+    let tls = ureq::tls::TlsConfig::builder()
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_secs(6)))
+        .build()
+        .into();
+    match agent
+        .get(&format!("https://{host}/ping"))
+        .header("User-Agent", concat!("Janjinha/", env!("CARGO_PKG_VERSION")))
+        .call()
+    {
+        Ok(response) => log.info(
+            "sala",
+            format_args!(
+                "Sondagem HTTPS do relay ({host}) · HTTP {}",
+                response.status().as_u16()
+            ),
+        ),
+        Err(error) => log.warn(
+            "sala",
+            format_args!("Sondagem HTTPS do relay ({host}) falhou · {error}"),
+        ),
+    }
+}
+
+#[derive(Debug)]
+struct HybridDnsResolver {
+    fallback: iroh::dns::DnsResolver,
+}
+
+impl HybridDnsResolver {
+    fn new() -> Self {
+        let fallback = iroh::dns::DnsResolver::builder()
+            .with_system_defaults()
+            .with_fallback_mode(iroh::dns::FallbackMode::Eager)
+            .build();
+        Self { fallback }
+    }
+}
+
+impl iroh::dns::Resolver for HybridDnsResolver {
+    fn lookup_ipv4(
+        &self,
+        host: String,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<
+                        iroh::dns::BoxIter<Ipv4Addr>,
+                        iroh::dns::DnsError,
+                    >,
+                > + Send
+                + 'static,
+        >,
+    > {
+        let fallback = self.fallback.clone();
+        Box::pin(async move {
+            let trimmed = host.trim_end_matches('.').to_owned();
+            let system = tokio::net::lookup_host((trimmed.as_str(), 443));
+            let hickory = fallback.lookup_ipv4(host.clone(), Duration::from_secs(4));
+            tokio::pin!(system);
+            tokio::pin!(hickory);
+            tokio::select! {
+                res = &mut system => {
+                    if let Ok(addrs) = res {
+                        let ips: Vec<Ipv4Addr> = addrs
+                            .filter_map(|addr| match addr.ip() {
+                                IpAddr::V4(ip) => Some(ip),
+                                IpAddr::V6(_) => None,
+                            })
+                            .collect();
+                        if !ips.is_empty() {
+                            let iter: iroh::dns::BoxIter<Ipv4Addr> = Box::new(ips.into_iter());
+                            return Ok(iter);
+                        }
+                    }
+                    let ips: Vec<Ipv4Addr> = hickory
+                        .await?
+                        .filter_map(|ip| match ip {
+                            IpAddr::V4(v4) => Some(v4),
+                            IpAddr::V6(_) => None,
+                        })
+                        .collect();
+                    let boxed: iroh::dns::BoxIter<Ipv4Addr> = Box::new(ips.into_iter());
+                    Ok(boxed)
+                }
+                res = &mut hickory => {
+                    if let Ok(iter) = res {
+                        let ips: Vec<Ipv4Addr> = iter
+                            .filter_map(|ip| match ip {
+                                IpAddr::V4(v4) => Some(v4),
+                                IpAddr::V6(_) => None,
+                            })
+                            .collect();
+                        if !ips.is_empty() {
+                            let boxed: iroh::dns::BoxIter<Ipv4Addr> = Box::new(ips.into_iter());
+                            return Ok(boxed);
+                        }
+                    }
+                    if let Ok(addrs) = system.await {
+                        let ips: Vec<Ipv4Addr> = addrs
+                            .filter_map(|addr| match addr.ip() {
+                                IpAddr::V4(ip) => Some(ip),
+                                IpAddr::V6(_) => None,
+                            })
+                            .collect();
+                        if !ips.is_empty() {
+                            let iter: iroh::dns::BoxIter<Ipv4Addr> = Box::new(ips.into_iter());
+                            return Ok(iter);
+                        }
+                    }
+                    let ips: Vec<Ipv4Addr> = fallback
+                        .lookup_ipv4(host, Duration::from_secs(3))
+                        .await?
+                        .filter_map(|ip| match ip {
+                            IpAddr::V4(v4) => Some(v4),
+                            IpAddr::V6(_) => None,
+                        })
+                        .collect();
+                    let boxed: iroh::dns::BoxIter<Ipv4Addr> = Box::new(ips.into_iter());
+                    Ok(boxed)
+                }
+            }
+        })
+    }
+
+    fn lookup_ipv6(
+        &self,
+        host: String,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<
+                        iroh::dns::BoxIter<Ipv6Addr>,
+                        iroh::dns::DnsError,
+                    >,
+                > + Send
+                + 'static,
+        >,
+    > {
+        let fallback = self.fallback.clone();
+        Box::pin(async move {
+            let trimmed = host.trim_end_matches('.').to_owned();
+            let system = tokio::net::lookup_host((trimmed.as_str(), 443));
+            let hickory = fallback.lookup_ipv6(host.clone(), Duration::from_secs(4));
+            tokio::pin!(system);
+            tokio::pin!(hickory);
+            tokio::select! {
+                res = &mut system => {
+                    if let Ok(addrs) = res {
+                        let ips: Vec<Ipv6Addr> = addrs
+                            .filter_map(|addr| match addr.ip() {
+                                IpAddr::V6(ip) => Some(ip),
+                                IpAddr::V4(_) => None,
+                            })
+                            .collect();
+                        if !ips.is_empty() {
+                            let iter: iroh::dns::BoxIter<Ipv6Addr> = Box::new(ips.into_iter());
+                            return Ok(iter);
+                        }
+                    }
+                    let ips: Vec<Ipv6Addr> = hickory
+                        .await?
+                        .filter_map(|ip| match ip {
+                            IpAddr::V6(v6) => Some(v6),
+                            IpAddr::V4(_) => None,
+                        })
+                        .collect();
+                    let boxed: iroh::dns::BoxIter<Ipv6Addr> = Box::new(ips.into_iter());
+                    Ok(boxed)
+                }
+                res = &mut hickory => {
+                    if let Ok(iter) = res {
+                        let ips: Vec<Ipv6Addr> = iter
+                            .filter_map(|ip| match ip {
+                                IpAddr::V6(v6) => Some(v6),
+                                IpAddr::V4(_) => None,
+                            })
+                            .collect();
+                        if !ips.is_empty() {
+                            let boxed: iroh::dns::BoxIter<Ipv6Addr> = Box::new(ips.into_iter());
+                            return Ok(boxed);
+                        }
+                    }
+                    if let Ok(addrs) = system.await {
+                        let ips: Vec<Ipv6Addr> = addrs
+                            .filter_map(|addr| match addr.ip() {
+                                IpAddr::V6(ip) => Some(ip),
+                                IpAddr::V4(_) => None,
+                            })
+                            .collect();
+                        if !ips.is_empty() {
+                            let iter: iroh::dns::BoxIter<Ipv6Addr> = Box::new(ips.into_iter());
+                            return Ok(iter);
+                        }
+                    }
+                    let ips: Vec<Ipv6Addr> = fallback
+                        .lookup_ipv6(host, Duration::from_secs(3))
+                        .await?
+                        .filter_map(|ip| match ip {
+                            IpAddr::V6(v6) => Some(v6),
+                            IpAddr::V4(_) => None,
+                        })
+                        .collect();
+                    let boxed: iroh::dns::BoxIter<Ipv6Addr> = Box::new(ips.into_iter());
+                    Ok(boxed)
+                }
+            }
+        })
+    }
+
+    fn lookup_txt(
+        &self,
+        host: String,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = std::result::Result<
+                        iroh::dns::BoxIter<iroh::dns::TxtRecordData>,
+                        iroh::dns::DnsError,
+                    >,
+                > + Send
+                + 'static,
+        >,
+    > {
+        let fallback = self.fallback.clone();
+        Box::pin(async move {
+            let iter = fallback.lookup_txt(host, Duration::from_secs(4)).await?;
+            let records: Vec<iroh::dns::TxtRecordData> = iter.collect();
+            let boxed: iroh::dns::BoxIter<iroh::dns::TxtRecordData> = Box::new(records.into_iter());
+            Ok(boxed)
+        })
+    }
+
+    fn clear_cache(&self) {
+        self.fallback.clear_cache();
+    }
+
+    fn reset(&self) -> Box<dyn iroh::dns::Resolver> {
+        Box::new(Self::new())
+    }
+}
+
+pub(crate) fn hybrid_dns_resolver() -> iroh::dns::DnsResolver {
+    iroh::dns::DnsResolver::custom(HybridDnsResolver::new())
 }
 
 async fn dial(
@@ -801,6 +1071,7 @@ async fn bind(lan: bool, owner: Option<&RoomOwner>, log: &Diagnostics) -> Result
             });
         if !lan {
             builder = builder
+                .dns_resolver(hybrid_dns_resolver())
                 .proxy_from_env()
                 .address_lookup(DnsAddressLookup::n0_dns())
                 .address_lookup(PkarrResolver::n0_dns());
