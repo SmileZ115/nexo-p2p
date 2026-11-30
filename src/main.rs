@@ -18,6 +18,7 @@ mod quality;
 mod report;
 mod room;
 mod signal;
+mod updater;
 mod viewer;
 
 use std::{

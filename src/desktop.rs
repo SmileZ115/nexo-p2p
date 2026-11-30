@@ -59,6 +59,8 @@ enum Event {
     FriendMessageSent(iroh::EndpointId, Uuid, String, Result<()>),
     FriendFilePicked(Option<Uuid>, iroh::EndpointId, Result<Option<PathBuf>>),
     FriendFileSent(Option<Uuid>, iroh::EndpointId, Uuid, Result<()>),
+    UpdateChecked(Result<Option<crate::updater::UpdateInfo>>),
+    UpdateInstalled(Result<()>),
 }
 
 struct Desktop {
@@ -109,6 +111,27 @@ struct Desktop {
     last_poll: Instant,
     exit_prompt: Option<ExitPrompt>,
     closing: bool,
+    update: UpdateState,
+}
+
+enum UpdateAction {
+    Install(crate::updater::UpdateInfo),
+    OpenPage(String),
+    Dismiss,
+}
+
+enum UpdateState {
+    Idle,
+    Available(crate::updater::UpdateInfo),
+    Downloading {
+        info: crate::updater::UpdateInfo,
+        progress: Arc<crate::updater::DownloadProgress>,
+    },
+    Error {
+        info: crate::updater::UpdateInfo,
+        message: String,
+    },
+    Dismissed,
 }
 
 #[derive(Clone, Copy)]
@@ -236,12 +259,14 @@ pub fn run(host: Arc<Host>, runtime: Handle, preferences: Preferences) -> Result
                 last_poll: Instant::now(),
                 exit_prompt: None,
                 closing: false,
+                update: UpdateState::Idle,
             };
             if !app.preferences.nick.is_empty() && app.friends.should_listen() {
                 app.start_friends(&cc.egui_ctx);
             }
             app.test_performance(&cc.egui_ctx);
             app.monitor_cameras(&cc.egui_ctx);
+            app.check_updates(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -672,6 +697,46 @@ impl Desktop {
                         result.map(|()| "Arquivo entregue e verificado.".into()),
                     );
                 }
+                Event::UpdateChecked(result) => match result {
+                    Ok(Some(info)) => {
+                        self.host.log.info(
+                            "atualização",
+                            format_args!("Nova versão disponível: v{}", info.version),
+                        );
+                        if matches!(self.update, UpdateState::Idle) {
+                            self.update = UpdateState::Available(info);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.host.log.info(
+                            "atualização",
+                            format_args!("Verificação de atualização ignorada · {error:#}"),
+                        );
+                    }
+                },
+                Event::UpdateInstalled(result) => match result {
+                    Ok(()) => {
+                        self.host.log.info(
+                            "atualização",
+                            "Atualização pronta; reiniciando o Janjinha",
+                        );
+                        self.closing = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        self.host.log.warn(
+                            "atualização",
+                            format_args!("Falha ao aplicar atualização · {message}"),
+                        );
+                        if let UpdateState::Downloading { info, .. } =
+                            std::mem::replace(&mut self.update, UpdateState::Idle)
+                        {
+                            self.update = UpdateState::Error { info, message };
+                        }
+                    }
+                },
                 Event::Capture(result) => {
                     self.capture_busy = false;
                     match result {
@@ -1481,6 +1546,113 @@ impl Desktop {
         }
     }
 
+    fn check_updates(&self, ctx: &egui::Context) {
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::updater::check();
+            let _ = tx.send(Event::UpdateChecked(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_update(&mut self, ctx: &egui::Context, info: crate::updater::UpdateInfo) {
+        let progress = Arc::new(crate::updater::DownloadProgress::default());
+        self.update = UpdateState::Downloading {
+            info: info.clone(),
+            progress: progress.clone(),
+        };
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = crate::updater::download_and_install(&info, &progress);
+            let _ = tx.send(Event::UpdateInstalled(result));
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_banner(&mut self, ctx: &egui::Context) {
+        if matches!(self.update, UpdateState::Idle | UpdateState::Dismissed) {
+            return;
+        }
+        let p = palette(ctx);
+        let mut action: Option<UpdateAction> = None;
+        egui::TopBottomPanel::top("janjinha-update-banner")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| match &self.update {
+                    UpdateState::Available(info) => {
+                        ui.label(
+                            RichText::new(format!("Nova versão v{} disponível", info.version))
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon(ui, Icon::Close, "Dispensar aviso", false).clicked() {
+                                action = Some(UpdateAction::Dismiss);
+                            }
+                            let label = if info.can_self_update {
+                                "Atualizar agora"
+                            } else {
+                                "Abrir download"
+                            };
+                            if ui.add(primary_button(ui, label)).clicked() {
+                                action = Some(if info.can_self_update {
+                                    UpdateAction::Install(info.clone())
+                                } else {
+                                    UpdateAction::OpenPage(info.html_url.clone())
+                                });
+                            }
+                        });
+                    }
+                    UpdateState::Downloading { info, progress } => {
+                        let text = match progress.fraction() {
+                            Some(frac) => format!(
+                                "Baixando Janjinha v{}… {}%",
+                                info.version,
+                                (frac * 100.0).round() as u32
+                            ),
+                            None => format!("Baixando Janjinha v{}…", info.version),
+                        };
+                        ui.label(RichText::new(text).strong());
+                        let bar = egui::ProgressBar::new(progress.fraction().unwrap_or(0.0))
+                            .desired_width(140.0)
+                            .desired_height(8.0);
+                        ui.add(bar);
+                        ctx.request_repaint_after(Duration::from_millis(120));
+                    }
+                    UpdateState::Error { info, message } => {
+                        ui.colored_label(
+                            ui.visuals().error_fg_color,
+                            format!("Falha ao atualizar: {message}"),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon(ui, Icon::Close, "Fechar aviso", false).clicked() {
+                                action = Some(UpdateAction::Dismiss);
+                            }
+                            if ui.button("Abrir download").clicked() {
+                                action = Some(UpdateAction::OpenPage(info.html_url.clone()));
+                            }
+                            if info.can_self_update && ui.button("Tentar novamente").clicked() {
+                                action = Some(UpdateAction::Install(info.clone()));
+                            }
+                        });
+                    }
+                    UpdateState::Idle | UpdateState::Dismissed => {}
+                });
+            });
+        match action {
+            Some(UpdateAction::Install(info)) => self.start_update(ctx, info),
+            Some(UpdateAction::OpenPage(url)) => crate::updater::open_release_page(&url),
+            Some(UpdateAction::Dismiss) => self.update = UpdateState::Dismissed,
+            None => {}
+        }
+    }
+
     fn close_settings(&mut self, ctx: &egui::Context) {
         if self.settings.take().is_some() {
             style::install(ctx, self.preferences.theme);
@@ -1552,6 +1724,7 @@ impl eframe::App for Desktop {
         }
         if !self.watch.fullscreen() {
             self.window_header(ctx);
+            self.update_banner(ctx);
             if self.rooms.active() {
                 self.room_footer(ctx);
             } else {
