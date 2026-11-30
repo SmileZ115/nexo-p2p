@@ -6,7 +6,6 @@ pub enum Icon {
     StopBroadcast,
     Settings,
     Shop,
-    Coins,
     Participants,
     Back,
     Pip,
@@ -38,7 +37,6 @@ impl Icon {
                 include_bytes!("../../assets/icons/stop-broadcast.svg"),
             ),
             Self::Shop => ("shop", include_bytes!("../../assets/icons/shop.svg")),
-            Self::Coins => ("coins", include_bytes!("../../assets/icons/coins.svg")),
             Self::Settings => (
                 "settings",
                 include_bytes!("../../assets/icons/settings.svg"),
@@ -110,4 +108,34 @@ pub fn paint(ui: &egui::Ui, rect: Rect, icon: Icon, color: Color32) {
             color,
         );
     }
+}
+
+pub fn paint_coin(ui: &egui::Ui, rect: Rect) {
+    let p = ui.painter();
+    let center = rect.center();
+    let r = rect.width().min(rect.height()) * 0.5;
+    // Outer warm gold rim
+    p.circle_filled(center, r, Color32::from_rgb(209, 138, 18));
+    // Bright golden face
+    p.circle_filled(center, r * 0.87, Color32::from_rgb(255, 208, 54));
+    // Subtle inner bevel ring
+    p.circle_stroke(
+        center,
+        r * 0.67,
+        egui::Stroke::new((r * 0.13).max(1.0), Color32::from_rgb(227, 158, 22)),
+    );
+    // Soft top-left highlight
+    p.circle_filled(
+        center + egui::vec2(-r * 0.28, -r * 0.28),
+        r * 0.22,
+        Color32::from_rgb(255, 244, 184).gamma_multiply(0.85),
+    );
+    // Center coin ridge
+    let bar = Rect::from_center_size(center, egui::vec2((r * 0.24).max(1.6), r * 0.72));
+    p.rect_filled(bar, r * 0.12, Color32::from_rgb(196, 124, 12));
+    let shine = Rect::from_center_size(
+        center - egui::vec2(r * 0.05, r * 0.04),
+        egui::vec2((r * 0.12).max(1.0), r * 0.58),
+    );
+    p.rect_filled(shine, r * 0.08, Color32::from_rgb(255, 238, 148));
 }

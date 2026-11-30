@@ -290,7 +290,7 @@ impl Viewer {
         let peer = id.clone();
         rtc.connect("on-new-transceiver", false, |values| {
             if let Ok(media) = values[1].get::<WebRTCRTPTransceiver>()
-                && media.kind() == WebRTCKind::Video
+                && media.kind() != WebRTCKind::Audio
             {
                 media.set_property("do-nack", true);
             }
@@ -546,7 +546,7 @@ impl Viewer {
             .disconnected_since
             .get_or_insert_with(Instant::now)
             .elapsed()
-            >= Duration::from_secs(25)
+            >= Duration::from_secs(35)
         {
             self.log.warn(
                 "recepção",
@@ -555,7 +555,7 @@ impl Viewer {
                     self.id
                 ),
             );
-            bail!("A mídia não conectou em 25 segundos. Confira a rede ou configure TURN.");
+            bail!("A mídia não conectou em 35 segundos. Confira a rede ou configure TURN.");
         }
         let latency = self
             .network
@@ -657,7 +657,7 @@ fn audio_branch(sink: &str) -> String {
     // Meter and adjust the Opus decoder's S16LE output. Convert after the
     // volume so the device can negotiate its own mix format and sample rate.
     format!(
-        "queue name=playback_audio_queue max-size-buffers=18 max-size-bytes=0 max-size-time=180000000 leaky=downstream ! \
+        "queue name=playback_audio_queue max-size-buffers=32 max-size-bytes=0 max-size-time=320000000 leaky=downstream ! \
          rtpopusdepay ! opusdec plc=true use-inband-fec=true ! volume name=playback_volume ! audioconvert ! audioresample ! {sink}"
     )
 }
@@ -737,11 +737,11 @@ fn attach(
         let sink = if cfg!(windows) {
             // RTP is already paced by the jitter buffer. Keep the device
             // ring buffer independent of the timestamp and clock of the video.
-            "wasapi2sink name=playback_audio async=false sync=false provide-clock=false low-latency=false buffer-time=40000 latency-time=10000"
+            "wasapi2sink name=playback_audio async=false sync=false provide-clock=false low-latency=false buffer-time=100000 latency-time=20000"
         } else {
             // RTP has already been paced by the WebRTC jitter buffer. Write PCM
             // into the PulseAudio/PipeWire sink as it arrives.
-            "pulsesink name=playback_audio async=false sync=false buffer-time=40000 latency-time=10000"
+            "pulsesink name=playback_audio async=false sync=false buffer-time=80000 latency-time=20000"
         };
         audio_branch(sink)
     } else {
@@ -769,10 +769,13 @@ fn attach(
     let bin = gst::parse::bin_from_description(&branch, true)
         .context("Falha ao preparar a reprodução.")?;
     if let Some(depay) = bin.by_name("playback_depay") {
-        for property in ["request-keyframe", "wait-for-keyframe"] {
-            if depay.has_property(property) {
-                depay.set_property(property, true);
-            }
+        if depay.has_property("request-keyframe") {
+            depay.set_property("request-keyframe", true);
+        }
+        // Do not stall indefinitely on partial keyframes under packet loss;
+        // let the decoder recover and display frames while PLI/NACK runs.
+        if depay.has_property("wait-for-keyframe") {
+            depay.set_property("wait-for-keyframe", false);
         }
         let counters = Arc::downgrade(output);
         if let Some(pad) = depay.static_pad("src") {

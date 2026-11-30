@@ -117,13 +117,25 @@ pub struct BadgeLevels {
     pub regular: bool,
     pub night_owl: bool,
     pub lan: bool,
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub challenges_completed: u32,
 }
 
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
 
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
 impl BadgeLevels {
+    pub const CHALLENGE_THRESHOLDS: [u32; 8] = [1, 3, 6, 10, 15, 25, 40, 60];
+
+    pub fn challenge_level(completed: u32) -> u8 {
+        Self::CHALLENGE_THRESHOLDS.partition_point(|&limit| limit <= completed) as u8
+    }
+
     pub const THRESHOLDS: [u64; 14] = [
         1800,
         3600,
@@ -181,6 +193,7 @@ pub struct HiddenBadges {
     pub regular: bool,
     pub night_owl: bool,
     pub lan: bool,
+    pub challenges: bool,
 }
 
 impl HiddenBadges {
@@ -197,6 +210,7 @@ impl HiddenBadges {
         regular: true,
         night_owl: true,
         lan: true,
+        challenges: true,
     };
 
     pub fn apply(self, levels: BadgeLevels) -> BadgeLevels {
@@ -213,6 +227,11 @@ impl HiddenBadges {
             regular: !self.regular && levels.regular,
             night_owl: !self.night_owl && levels.night_owl,
             lan: !self.lan && levels.lan,
+            challenges_completed: if self.challenges {
+                0
+            } else {
+                levels.challenges_completed
+            },
         }
     }
 }

@@ -199,8 +199,14 @@ impl Editor {
             Tab::Nick => {
                 section(ui, "Aparência do nick", |ui| {
                     ui.label(RichText::new("Fonte").strong());
+                    let mut locked_fonts = false;
                     ui.horizontal_wrapped(|ui| {
                         for &font in NickFont::ALL {
+                            let owned = wallet.owns(Item::Font(font));
+                            if !owned && prefs.profile.font != font {
+                                locked_fonts = true;
+                                continue;
+                            }
                             let preview = Profile {
                                 font,
                                 color: prefs.profile.color,
@@ -210,7 +216,7 @@ impl Editor {
                                 ui,
                                 Vec2::new(105.0, 64.0),
                                 prefs.profile.font == font,
-                                wallet.owns(Item::Font(font)),
+                                owned,
                                 |ui| {
                                     profile_ui::nick(ui, &preview, "Gg", "", 23.0, Sense::hover());
                                     ui.weak(font.label());
@@ -220,10 +226,19 @@ impl Editor {
                             }
                         }
                     });
+                    if locked_fonts {
+                        ui.weak("Compre mais fontes no Mercadinho.");
+                    }
                     ui.add_space(8.0);
                     ui.label(RichText::new("Efeito").strong());
+                    let mut locked_effects = false;
                     ui.horizontal_wrapped(|ui| {
                         for &effect in NickEffect::ALL {
+                            let owned = wallet.owns(Item::Effect(effect));
+                            if !owned && prefs.profile.effect != effect {
+                                locked_effects = true;
+                                continue;
+                            }
                             let preview = Profile {
                                 color: prefs.profile.color,
                                 effect,
@@ -238,7 +253,7 @@ impl Editor {
                                 ui,
                                 Vec2::new(105.0, 44.0),
                                 prefs.profile.effect == effect,
-                                wallet.owns(Item::Effect(effect)),
+                                owned,
                                 |ui| {
                                     ui.add_space(8.0);
                                     profile_ui::nick(ui, &preview, label, "", 14.0, Sense::hover());
@@ -248,6 +263,9 @@ impl Editor {
                             }
                         }
                     });
+                    if locked_effects {
+                        ui.weak("Compre mais efeitos no Mercadinho.");
+                    }
                     ui.add_space(8.0);
                     self.colors(ui, &mut prefs.profile.color, wallet);
                     if prefs.profile.effect == NickEffect::Prismatic {
@@ -271,13 +289,19 @@ impl Editor {
             }
             Tab::Decorations => section(ui, "Molduras e placas", |ui| {
                 ui.label(RichText::new("Moldura de avatar").strong());
+                let mut locked_frames = false;
                 ui.horizontal_wrapped(|ui| {
                     for &frame in AvatarFrame::ALL {
+                        let owned = wallet.owns(Item::Frame(frame));
+                        if !owned && prefs.profile.avatar_frame != frame {
+                            locked_frames = true;
+                            continue;
+                        }
                         if tile(
                             ui,
                             Vec2::new(105.0, 74.0),
                             prefs.profile.avatar_frame == frame,
-                            wallet.owns(Item::Frame(frame)),
+                            owned,
                             |ui| {
                                 avatar::show(
                                     ui,
@@ -294,12 +318,21 @@ impl Editor {
                         }
                     }
                 });
+                if locked_frames {
+                    ui.weak("Compre mais molduras no Mercadinho.");
+                }
                 ui.add_space(8.0);
                 ui.label(RichText::new("Placa de identificação").strong());
                 let width = (ui.available_width() - 8.0) / 2.0;
+                let mut locked_plates = false;
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 7.0);
                     for &plate in Nameplate::ALL {
+                        let unlocked = wallet.owns(Item::Plate(plate));
+                        if !unlocked && prefs.profile.nameplate != plate {
+                            locked_plates = true;
+                            continue;
+                        }
                         let (rect, response) =
                             ui.allocate_exact_size(Vec2::new(width, 58.0), Sense::click());
                         let colors = palette(ui.ctx());
@@ -353,7 +386,6 @@ impl Editor {
                                 Sense::hover(),
                             );
                         });
-                        let unlocked = wallet.owns(Item::Plate(plate));
                         if response
                             .on_hover_text(if unlocked {
                                 plate.label()
@@ -367,6 +399,9 @@ impl Editor {
                         }
                     }
                 });
+                if locked_plates {
+                    ui.weak("Compre mais placas no Mercadinho.");
+                }
             }),
             Tab::MiniProfile => section(ui, "Fundo do mini perfil", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -453,6 +488,7 @@ impl Editor {
                     (&mut badges.regular, "Frequente em Salas"),
                     (&mut badges.night_owl, "Coruja"),
                     (&mut badges.lan, "Rede LAN"),
+                    (&mut badges.challenges, "Desafios"),
                 ] {
                     let mut shown = !*hidden;
                     ui.checkbox(&mut shown, name);
@@ -634,12 +670,18 @@ impl Editor {
     ) {
         use super::economy::{COLORS, Item};
         ui.label(RichText::new("Cor do nick").strong());
+        let mut locked_colors = false;
         ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(current.is_none(), "Tema").clicked() {
                 *current = None;
                 self.hex.clear();
             }
             for (color, label) in COLORS {
+                let unlocked = wallet.allows_color(color);
+                if !unlocked && *current != Some(color) {
+                    locked_colors = true;
+                    continue;
+                }
                 let (rect, response) = ui.allocate_exact_size(Vec2::splat(27.0), Sense::click());
                 ui.painter().rect_filled(
                     rect,
@@ -654,7 +696,6 @@ impl Editor {
                         egui::StrokeKind::Outside,
                     );
                 }
-                let unlocked = wallet.allows_color(color);
                 if response
                     .on_hover_text(if unlocked {
                         label
@@ -670,7 +711,11 @@ impl Editor {
             }
         });
         if !wallet.owns(Item::CustomColor) {
-            ui.weak("Desbloqueie Cor HEX personalizada no Mercadinho.");
+            if locked_colors {
+                ui.weak("Compre mais cores ou Cor HEX personalizada no Mercadinho.");
+            } else {
+                ui.weak("Desbloqueie Cor HEX personalizada no Mercadinho.");
+            }
             return;
         }
         ui.horizontal(|ui| {

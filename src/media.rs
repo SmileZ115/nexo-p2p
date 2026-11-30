@@ -66,8 +66,8 @@ pub fn configure_ice(rtc: &gst::Element, lan: bool, log: &Diagnostics) {
 }
 pub const MAX_PEERS: usize = 8;
 const INVITE_LIFETIME: Duration = Duration::from_secs(600);
-const ENCODER_TIMEOUT: Duration = Duration::from_secs(4);
-const ICE_TIMEOUT: Duration = Duration::from_secs(9);
+const ENCODER_TIMEOUT: Duration = Duration::from_secs(8);
+const ICE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Preset {
@@ -229,6 +229,8 @@ struct Peer {
     last_state: &'static str,
     last_ice_state: Option<WebRTCICEConnectionState>,
     last_stats: Instant,
+    connected_at: Option<Instant>,
+    followup_keyframe_sent: bool,
     slow_connection_reported: bool,
     ended_at: Option<Instant>,
     network: metrics::SharedNetwork,
@@ -600,11 +602,11 @@ impl Broadcast {
             let mode = if opus.mode == OpusMode::Voice { "voice" } else { "generic" };
             let fec = opus.fec;
             let dtx = opus.dtx;
-            let loss = if fec { 5 } else { 0 };
+            let loss = if fec { 15 } else { 0 };
             format!(
                 "{source} ! audioconvert ! audioresample ! \
                  capsfilter name=audio_pcm caps=audio/x-raw,format=S16LE,layout=interleaved,rate=48000,channels={channels} ! \
-                 opusenc audio-type={mode} frame-size=10 bitrate={} inband-fec={fec} dtx={dtx} packet-loss-percentage={loss} ! \
+                 opusenc audio-type={mode} frame-size=20 bitrate={} inband-fec={fec} dtx={dtx} packet-loss-percentage={loss} ! \
                  tee name=audio allow-not-linked=true ! \
                  queue max-size-buffers=4 leaky=downstream ! fakesink sync=false async=false",
                 opus.kbps * 1000,
@@ -908,13 +910,22 @@ impl Broadcast {
                     losses.push(part);
                 }
             }
-            // The original profile is one shared encoded stream. A bad route
-            // from one friend must not lower quality for every healthy friend. Adapt the
-            // shared stream only when every connected original viewer reports
-            // pressure, using the best of those routes as the threshold.
-            let loss = (viewers > 0 && losses.len() == viewers)
-                .then(|| losses.into_iter().reduce(f64::min))
+            // The original profile is one shared encoded stream. A slight hiccup
+            // from one friend must not lower quality for every healthy friend,
+            // but severe loss (>= 12%) on any viewer or loss across all viewers
+            // indicates the shared bitrate is saturating a route and breaking audio.
+            let min_loss = (viewers > 0 && losses.len() == viewers)
+                .then(|| losses.iter().copied().reduce(f64::min))
                 .flatten();
+            let severe_loss = losses
+                .iter()
+                .copied()
+                .reduce(f64::max)
+                .filter(|&max_loss| max_loss >= 0.12);
+            let loss = match (min_loss, severe_loss) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
             congested &= viewers > 0;
             let slow = self.metrics.latest.is_some_and(|sample| {
                 sample.encoded_fps < 30
@@ -1108,7 +1119,7 @@ impl Peer {
         let video = &broadcast.video;
         let codec = broadcast.codec;
         let audio = broadcast.audio.as_ref().map(|_| {
-            "queue name=audio_in max-size-time=120000000 max-size-bytes=0 max-size-buffers=12 leaky=downstream ! \
+            "queue name=audio_in max-size-time=500000000 max-size-bytes=0 max-size-buffers=25 leaky=downstream ! \
              rtpopuspay pt=111 mtu=1200 ! application/x-rtp,media=audio,encoding-name=OPUS,clock-rate=48000,payload=111 ! rtc."
         }).unwrap_or_default();
         let description = format!(
@@ -1134,6 +1145,8 @@ impl Peer {
             last_state: "pending",
             last_ice_state: None,
             last_stats: Instant::now(),
+            connected_at: None,
+            followup_keyframe_sent: false,
             slow_connection_reported: false,
             ended_at: None,
             network: Default::default(),
@@ -1291,10 +1304,21 @@ impl Peer {
                 ));
             }
             if state == "connected" && self.last_state != state {
+                self.connected_at = Some(Instant::now());
+                self.followup_keyframe_sent = false;
                 self.request_keyframe();
             }
             self.last_state = state;
             self.last_ice_state = Some(ice);
+        }
+        if state == "connected"
+            && !self.followup_keyframe_sent
+            && self
+                .connected_at
+                .is_some_and(|time| time.elapsed() >= Duration::from_millis(1200))
+        {
+            self.followup_keyframe_sent = true;
+            self.request_keyframe();
         }
         if state == "connecting"
             && self
@@ -1667,13 +1691,14 @@ fn hardware_encoders(preset: Preset) -> Vec<String> {
             ("b-frames", "0".into()),
             ("gop-size", preset.fps.to_string()),
             ("rate-control", "cbr".into()),
+            ("aud", "false".into()),
         ] {
             if encoder.has_property(property) {
                 settings.push_str(&format!(" {property}={value}"));
             }
         }
         Some(format!(
-            "{factory} name=video_encoder {settings} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+            "{factory} name=video_encoder {settings} ! h264parse config-interval=-1 ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
         ))
     }).collect()
 }

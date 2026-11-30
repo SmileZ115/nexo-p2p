@@ -165,7 +165,7 @@ pub(super) fn frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
                 p.circle_filled(at, 3.8 * unit, tint.gamma_multiply(0.32 * pulse));
                 p.circle_filled(at, 1.6 * unit, tint.gamma_multiply(pulse));
             }
-            santa_hat(p, center + Vec2::new(0.40, -0.76) * r, r * 0.88, time);
+            santa_hat(p, center + Vec2::new(0.45, -0.86) * r, r * 0.84, time);
         }
         AvatarFrame::Flower => {
             for (i, phase) in [0.34_f32, 0.43, 0.84, 0.92].into_iter().enumerate() {
@@ -223,7 +223,7 @@ pub(super) fn frame(ui: &egui::Ui, rect: Rect, frame: AvatarFrame) {
 }
 
 fn santa_hat(p: &Painter, center: Pos2, size: f32, time: f32) {
-    let angle = -0.30 + (time * 2.1).sin() * 0.035;
+    let angle = 0.44 + (time * 2.1).sin() * 0.035;
     let axis = Vec2::angled(angle);
     let up = Vec2::new(-axis.y, axis.x);
     let at = |x: f32, y: f32| center + (axis * x + up * y) * size;

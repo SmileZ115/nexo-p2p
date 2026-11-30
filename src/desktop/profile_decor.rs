@@ -189,6 +189,7 @@ enum Crest {
     Regular,
     NightOwl,
     Lan,
+    Challenges,
     Faction(Faction),
 }
 
@@ -339,6 +340,30 @@ pub(super) fn badges(ui: &mut egui::Ui, badges: BadgeLevels, special: SpecialBad
             rgb(126, 239, 221),
         ][index.min(3)];
         badge(ui, crest, label, detail, color, Some(level));
+    }
+    if badges.challenges_completed > 0 {
+        let count = badges.challenges_completed;
+        let level = BadgeLevels::challenge_level(count);
+        let index = usize::from(level.saturating_sub(1));
+        let next = BadgeLevels::CHALLENGE_THRESHOLDS
+            .get(usize::from(level))
+            .map_or_else(
+                || "Nível máximo".to_owned(),
+                |&threshold| format!("Próximo nível em {threshold}"),
+            );
+        let noun = if count == 1 {
+            "desafio concluído"
+        } else {
+            "desafios concluídos"
+        };
+        let detail = format!("{count} {noun} · {next}");
+        let color = [
+            rgb(232, 157, 130),
+            rgb(171, 211, 244),
+            rgb(255, 198, 87),
+            rgb(126, 239, 221),
+        ][index.min(3)];
+        badge(ui, Crest::Challenges, "Desafios", detail, color, Some(level));
     }
 }
 
@@ -623,6 +648,40 @@ fn crest(p: &Painter, rect: Rect, mark: Crest, color: Color32, level: Option<u8>
                     color,
                 );
             }
+        }
+        Crest::Challenges => {
+            // Trophy cup with handles, stem, and pedestal.
+            poly(
+                p,
+                &[
+                    at(12.5, 11.0),
+                    at(27.5, 11.0),
+                    at(25.2, 20.0),
+                    at(20.0, 22.5),
+                    at(14.8, 20.0),
+                ],
+                bright,
+            );
+            for side in [-1.0_f32, 1.0] {
+                curve(
+                    p,
+                    [
+                        at(20.0 + side * 7.2, 12.6),
+                        at(20.0 + side * 11.2, 13.0),
+                        at(20.0 + side * 10.6, 18.4),
+                        at(20.0 + side * 5.6, 18.8),
+                    ],
+                    1.3 * k,
+                    color,
+                );
+            }
+            line(p, [at(20.0, 21.8), at(20.0, 25.6)], 2.2 * k, color);
+            p.rect_filled(
+                Rect::from_min_max(at(14.5, 25.2), at(25.5, 27.6)),
+                1.0 * k,
+                bright,
+            );
+            diamond(p, at(20.0, 15.8), 2.5 * k, ink);
         }
         Crest::Faction(faction) => match faction {
             Faction::Aurora => {

@@ -1288,9 +1288,23 @@ impl Desktop {
                 egui::Sense::click(),
             );
             let max_label_width = (ui.available_width() - 112.0).clamp(100.0, 236.0);
-            let name = ui
-                .vertical(|ui| {
+            let name = if profile.status.is_empty() {
+                ui.scope(|ui| {
                     ui.set_max_width(max_label_width);
+                    profile_ui::nick(
+                        ui,
+                        profile,
+                        &self.preferences.nick,
+                        "",
+                        16.0,
+                        egui::Sense::click(),
+                    )
+                })
+                .inner
+            } else {
+                ui.vertical(|ui| {
+                    ui.set_max_width(max_label_width);
+                    ui.add_space(2.0);
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let name = profile_ui::nick(
                         ui,
@@ -1300,16 +1314,15 @@ impl Desktop {
                         16.0,
                         egui::Sense::click(),
                     );
-                    if !profile.status.is_empty() {
-                        ui.add(
-                            egui::Label::new(RichText::new(&profile.status).size(11.0).weak())
-                                .truncate()
-                                .selectable(false),
-                        );
-                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(&profile.status).size(11.0).weak())
+                            .truncate()
+                            .selectable(false),
+                    );
                     name
                 })
-                .inner;
+                .inner
+            };
             if photo.on_hover_text("Editar perfil").clicked()
                 || name.on_hover_text("Editar perfil").clicked()
             {
@@ -1507,13 +1520,14 @@ impl eframe::App for Desktop {
         let sample = self
             .rooms
             .activity(&self.status, self.watch.receiving_count());
-        let badges = self.activity.tick(sample, &self.host.log);
+        let mut badges = self.activity.tick(sample, &self.host.log);
         if let Err(error) = self.wallet.reward(self.activity.totals(), badges) {
             self.host.log.warn(
                 "mercadinho",
                 format_args!("Falha ao salvar recompensas · {error}"),
             );
         }
+        badges.challenges_completed = self.wallet.completed_challenges();
         self.rooms.sync(
             ctx,
             &self.status,

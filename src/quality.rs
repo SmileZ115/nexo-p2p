@@ -133,7 +133,7 @@ impl Quality {
             // The benchmark already measures a full 1080p pipeline. About 20% of
             // headroom above the target is sufficient; requiring 85 fps made a
             // measured 73 fps machine fall back to 720p despite ample upload.
-            (72.., 7_800..) => ("1080p60", 1920, 1080, 60, 10_000),
+            (72.., 7_800..) => ("1080p60", 1920, 1080, 60, 8_000),
             (37.., 3_800..) => ("1080p30", 1920, 1080, 30, 6_500),
             (42.., 3_700..) => ("720p60", 1280, 720, 60, 5_200),
             (27.., 2_100..) => ("720p30", 1280, 720, 30, 3_200),
