@@ -136,6 +136,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           rustup default stable-x86_64-pc-windows-msvc
           "$env:GST_ROOT\bin" >> $env:GITHUB_PATH
+          if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe") -and -not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar NSIS via Chocolatey" }
+          }
           "C:\Program Files (x86)\NSIS" >> $env:GITHUB_PATH
           foreach ($dir in @("C:\ProgramData\mingw64\mingw64\bin", "C:\msys64\mingw64\bin", "C:\msys64\usr\bin", "C:\Program Files\Git\mingw64\bin")) {
             if (Test-Path "$dir\objdump.exe") {
@@ -152,6 +156,8 @@ jobs:
             }
           }
           "PKG_CONFIG_PATH=$env:GST_ROOT\lib\pkgconfig" >> $env:GITHUB_ENV
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Compilar Janjinha (release)
         shell: pwsh
