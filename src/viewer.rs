@@ -62,6 +62,7 @@ impl VideoOutput {
             let caps = gst::Caps::builder("video/x-raw")
                 .field("format", "RGBA")
                 .field("width", gst::IntRange::new(1, self.width))
+                .field("height", gst::IntRange::new(1, 2160))
                 .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
                 .build();
             filter.set_property("caps", caps);

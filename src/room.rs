@@ -1051,9 +1051,9 @@ async fn dial(
             );
         }
     }
-    endpoint
-        .connect(address.clone(), ALPN)
+    timeout(Duration::from_secs(6), endpoint.connect(address.clone(), ALPN))
         .await
+        .context("Tempo esgotado ao conectar à sala.")?
         .context("Não foi possível localizar a sala. Confira se o criador está online.")
 }
 

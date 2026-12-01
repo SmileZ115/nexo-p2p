@@ -354,7 +354,11 @@ impl Broadcast {
             && options.encoder == VideoEncoder::Automatic
             && options.hardware
             && !hardware_encoders(PRESETS[1]).is_empty();
-        let codec = if options.encoder == VideoEncoder::OpenH264 {
+        let codec = if options.encoder == VideoEncoder::OpenH264
+            || (options.encoder == VideoEncoder::Automatic
+                && !gpu
+                && gst::ElementFactory::find("openh264enc").is_some())
+        {
             Codec::OpenH264
         } else {
             Codec::Vp8

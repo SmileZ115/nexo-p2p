@@ -1155,7 +1155,22 @@ impl Rooms {
                         self.error = None;
                         ctx.copy_text(keyword);
                     }
-                    Err(error) => self.error = Some(error.to_string()),
+                    Err(error) => {
+                        self.host.log.warn(
+                            "diretório",
+                            format_args!("Falha ao gerar palavra-chave Nostr: {error:#}"),
+                        );
+                        if let Some(room) = &self.room
+                            && let Ok(link) = room.invite_link()
+                        {
+                            ctx.copy_text(link);
+                            self.error = Some(format!(
+                                "Palavra-chave indisponível ({error}); link direto copiado."
+                            ));
+                        } else {
+                            self.error = Some(error.to_string());
+                        }
+                    }
                 }
             }
             Task::Offered {
