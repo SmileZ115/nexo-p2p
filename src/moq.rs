@@ -537,7 +537,25 @@ impl Publisher {
             bail!("Token inválido de inscrição MoQ.");
         };
 
-        *peer.nick.lock().unwrap() = Some(nick);
+        *peer.nick.lock().unwrap() = Some(nick.clone());
+        {
+            let mut peers = self.peers.lock().unwrap();
+            peers.retain(|p| {
+                if p.id != peer.id
+                    && matches!(p.conn_state(), ConnState::Failed | ConnState::Disconnected)
+                    && p.nick
+                        .lock()
+                        .ok()
+                        .and_then(|n| n.clone())
+                        .as_deref()
+                        == Some(nick.as_str())
+                {
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         let ok = ControlMsg::SubscribeOk {
             codec: self.codec.lock().unwrap().clone(),
             width: self.width.load(Relaxed),

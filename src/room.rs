@@ -39,7 +39,7 @@ const MAX_FRAME: usize = 192 * 1024;
 const MAX_MEMBERS: usize = 24;
 pub const MAX_STREAMS_PER_MEMBER: usize = 24;
 const QUEUE: usize = 256;
-const JOIN_TIMEOUT: Duration = Duration::from_secs(23);
+const JOIN_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub fn is_invite(input: &str) -> bool {
     input.starts_with(LINK_PREFIX) || input.starts_with(LEGACY_LINK_PREFIX)
@@ -403,7 +403,7 @@ impl Room {
             if !lan { log_relay_status(&endpoint, &log); }
             anyhow!("Não houve resposta da sala. Confirme se o anfitrião está online e se o convite ainda é atual.")
         })??;
-        let (mut send, mut recv, id, title) = timeout(Duration::from_secs(4), async {
+        let (mut send, mut recv, id, title) = timeout(Duration::from_secs(6), async {
             let (mut send, mut recv) = connection.open_bi().await?;
             write_frame(
                 &mut send,
@@ -420,6 +420,9 @@ impl Room {
             }
         })
         .await
+        .inspect_err(|_| {
+            log.warn("sala", "Timeout no estágio=handshake (6s)");
+        })
         .context("A conexão abriu, mas a sala demorou para confirmar a entrada.")??;
         if let Ok(Some(info)) = timeout(
             Duration::from_millis(350),
@@ -1038,21 +1041,32 @@ async fn dial(
             }
             None
         };
-        if let Ok(Some(found)) = timeout(Duration::from_secs(3), lookup).await {
+        if let Ok(Some(found)) = timeout(Duration::from_secs(4), lookup).await {
             address.addrs.extend(found.addrs);
             log.info(
                 "sala",
-                format_args!("Rota atualizada · {}", address_summary(address, false)),
+                format_args!("Rota atualizada (estágio=pkarr-lookup) · {}", address_summary(address, false)),
             );
         } else {
             log.info(
                 "sala",
-                "Localização atual indisponível · tentando os endereços salvos.",
+                "Localização atual indisponível (estágio=pkarr-lookup) · tentando os endereços salvos.",
             );
         }
     }
-    timeout(Duration::from_secs(6), endpoint.connect(address.clone(), ALPN))
+    let (connect_wait, stage) = if refresh {
+        (Duration::from_secs(15), "relay-connect")
+    } else {
+        (Duration::from_secs(5), "lan-dial")
+    };
+    timeout(connect_wait, endpoint.connect(address.clone(), ALPN))
         .await
+        .inspect_err(|_| {
+            log.warn(
+                "sala",
+                format_args!("Timeout no estágio={stage} ({}s)", connect_wait.as_secs()),
+            );
+        })
         .context("Tempo esgotado ao conectar à sala.")?
         .context("Não foi possível localizar a sala. Confira se o criador está online.")
 }
