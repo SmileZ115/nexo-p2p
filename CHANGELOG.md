@@ -1,5 +1,12 @@
 # Changelog
 
+## Janjinha 0.22.3
+
+- **Fim do leak de receptores zumbis e tempestade de keyframes no MoQ:** adicionado `SubscriberState::stop()` chamado no `Drop` do `Viewer` (encerrando imediatamente receptores antigos ao trocar qualidade ou reconectar), elevado `BUFFER_KEYFRAME_THRESHOLD_MS` para `450 ms` (acima dos `225 ms` normais da Internet), `GOP_WRITE_TIMEOUT` para `2500 ms`, e ignorada sobreposição normal de 1 GOP no QUIC sem contar como perda nem disparar `RequestKeyframe`.
+- **Transferência de arquivos com seletor de pasta e unidades legíveis:** adicionado botão **Escolher pasta…** ao receber arquivos (nativo no Linux via portal e no Windows via `GetSaveFileNameW`), além de formatação automática em `GB`/`MB` para o tamanho e `MB/s` para a velocidade.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.2
 
 - **Correção da exibição da foto de perfil (`88–100 KiB`):** corrigido o limite de decodificação de textura e miniatura em `avatar::decode` (`FULL_AVATAR_BYTES = 100 KiB` em vez de `ASSET_BYTES = 88 KiB`), que fazia fotos válidas entre `88 KiB` e `100 KiB` serem salvas mas não renderizadas na interface nem enviadas na miniatura da sala.

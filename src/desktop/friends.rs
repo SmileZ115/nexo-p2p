@@ -685,6 +685,27 @@ impl Desktop {
         }
     }
 
+    pub(super) fn friend_download_dir_picked(
+        &mut self,
+        room: Option<Uuid>,
+        peer: EndpointId,
+        id: Uuid,
+        selected: Result<Option<PathBuf>>,
+    ) {
+        self.friends.picking = false;
+        match selected {
+            Ok(Some(chosen)) => {
+                if let Some(Transfer::Incoming { path, .. }) =
+                    self.friends.files.get_mut(&(room, peer, id))
+                {
+                    *path = chosen.to_string_lossy().into_owned();
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.friends.error = Some(error.to_string()),
+        }
+    }
+
     pub(super) fn friend_file_picked(
         &mut self,
         ctx: &egui::Context,
@@ -836,14 +857,31 @@ impl Desktop {
                     });
                 }
                 ui.separator();
+                let mut pick_dest = None;
+                let picking = self.friends.picking;
                 egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                     for ((room, peer, id), transfer) in &mut self.friends.files {
                         if room.is_none() || *room != self.friends.room { continue; }
                         let name = self.friends.room_peers.iter().find(|(_, address)| address.id == *peer)
                             .map_or("Participante", |(nick, _)| nick.as_str());
-                        ui.push_id(id, |ui| transfer_card(ui, name, transfer));
+                        if let Some(file_name) =
+                            ui.push_id(id, |ui| transfer_card(ui, name, transfer, picking)).inner
+                        {
+                            pick_dest = Some((*room, *peer, *id, file_name));
+                        }
                     }
                 });
+                if let Some((room, peer, id, file_name)) = pick_dest {
+                    self.friends.picking = true;
+                    self.submit(ctx, async move {
+                        Event::FriendDownloadDirPicked(
+                            room,
+                            peer,
+                            id,
+                            avatar::choose_save_path("Escolher pasta de destino", file_name).await,
+                        )
+                    });
+                }
                 if let Some(error) = &self.friends.error { ui.colored_label(ui.visuals().error_fg_color, error); }
             });
         self.friends.room_open = open;
@@ -855,6 +893,8 @@ impl Desktop {
         }
         ui.separator();
         ui.heading("Transferências");
+        let mut pick_dest = None;
+        let picking = self.friends.picking;
         for ((room, peer, id), file) in &mut self.friends.files {
             if room.is_some() {
                 continue;
@@ -865,13 +905,34 @@ impl Desktop {
                 .contacts
                 .get(peer)
                 .map_or("Amigo", |person| person.nick.as_str());
-            ui.push_id(id, |ui| transfer_card(ui, name, file));
+            if let Some(file_name) =
+                ui.push_id(id, |ui| transfer_card(ui, name, file, picking)).inner
+            {
+                pick_dest = Some((*room, *peer, *id, file_name));
+            }
+        }
+        if let Some((room, peer, id, file_name)) = pick_dest {
+            self.friends.picking = true;
+            self.submit(ui.ctx(), async move {
+                Event::FriendDownloadDirPicked(
+                    room,
+                    peer,
+                    id,
+                    avatar::choose_save_path("Escolher pasta de destino", file_name).await,
+                )
+            });
         }
     }
 }
 
-fn transfer_card(ui: &mut egui::Ui, peer: &str, file: &mut Transfer) {
+fn transfer_card(
+    ui: &mut egui::Ui,
+    peer: &str,
+    file: &mut Transfer,
+    picking: bool,
+) -> Option<String> {
     let mut cancelled = false;
+    let mut pick_file_name = None;
     ui.group(|ui| match file {
         Transfer::Incoming {
             name,
@@ -884,8 +945,19 @@ fn transfer_card(ui: &mut egui::Ui, peer: &str, file: &mut Transfer) {
         } => {
             ui.strong(format!("{peer} · {name}"));
             if choice.is_some() {
-                ui.label(format!("Oferta de arquivo · {} bytes", bytes));
-                ui.add(egui::TextEdit::singleline(path).hint_text("Caminho completo para salvar"));
+                ui.label(format!("Oferta de arquivo · {}", format_bytes(*bytes)));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(path)
+                            .hint_text("Caminho completo para salvar"),
+                    );
+                    if ui
+                        .add_enabled(!picking, egui::Button::new("Escolher pasta…"))
+                        .clicked()
+                    {
+                        pick_file_name = Some(name.clone());
+                    }
+                });
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
@@ -945,17 +1017,67 @@ fn transfer_card(ui: &mut egui::Ui, peer: &str, file: &mut Transfer) {
     if cancelled {
         *file = Transfer::Failed("Envio cancelado.".into());
     }
+    pick_file_name
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_progress_pair(done: u64, total: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let t = total as f64;
+    let d = done as f64;
+    if t >= GIB {
+        format!("{:.2} / {:.2} GB", d / GIB, t / GIB)
+    } else if t >= MIB {
+        format!("{:.1} / {:.1} MB", d / MIB, t / MIB)
+    } else if t >= KIB {
+        format!("{:.1} / {:.1} KB", d / KIB, t / KIB)
+    } else {
+        format!("{done} / {total} B")
+    }
+}
+
+fn format_rate(bytes_per_sec: f64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes_per_sec >= MIB {
+        format!("{:.2} MB/s", bytes_per_sec / MIB)
+    } else if bytes_per_sec >= KIB {
+        format!("{:.1} KB/s", bytes_per_sec / KIB)
+    } else {
+        format!("{bytes_per_sec:.0} B/s")
+    }
 }
 
 fn progress_ui(ui: &mut egui::Ui, progress: &Progress, size: u64, since: Instant) {
     let bytes = progress.load(Ordering::Relaxed);
-    let rate = bytes as f64 / since.elapsed().as_secs_f64().max(0.01) / 1024.0;
+    let bytes_per_sec = bytes as f64 / since.elapsed().as_secs_f64().max(0.01);
     let fraction = if size == 0 {
         0.0
     } else {
         bytes as f32 / size as f32
     };
-    ui.add(egui::ProgressBar::new(fraction).text(format!("{bytes} / {size} B · {rate:.1} KiB/s")));
+    ui.add(egui::ProgressBar::new(fraction).text(format!(
+        "{} · {}",
+        format_progress_pair(bytes, size),
+        format_rate(bytes_per_sec)
+    )));
     ui.ctx().request_repaint_after(Duration::from_millis(200));
 }
 
@@ -971,4 +1093,26 @@ fn download_path(name: &str) -> String {
         .map_or_else(String::new, |dir| {
             dir.join(name).to_string_lossy().into_owned()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_file_sizes_and_transfer_rates_in_gb_mb_and_mb_s() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(15 * 1024 * 1024), "15.0 MB");
+        assert_eq!(format_bytes(4_066_887_894), "3.79 GB");
+        assert_eq!(
+            format_progress_pair(3_833_462_784, 4_066_887_894),
+            "3.57 / 3.79 GB"
+        );
+        assert_eq!(
+            format_progress_pair(5 * 1024 * 1024, 10 * 1024 * 1024),
+            "5.0 / 10.0 MB"
+        );
+        assert_eq!(format_rate(26_423.1 * 1024.0), "25.80 MB/s");
+        assert_eq!(format_rate(512.0 * 1024.0), "512.0 KB/s");
+    }
 }

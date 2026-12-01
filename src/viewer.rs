@@ -643,6 +643,7 @@ impl Viewer {
 
 impl Drop for Viewer {
     fn drop(&mut self) {
+        self.subscriber.stop();
         let _ = self.pipeline.set_state(gst::State::Null);
         self.log.info(
             "recepção",

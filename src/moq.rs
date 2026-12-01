@@ -24,14 +24,14 @@ use crate::{diagnostics::Diagnostics, metrics, room::hybrid_dns_resolver};
 pub const ALPN: &[u8] = b"janjinha/moq/1";
 pub const AUDIO_PRIORITY: i32 = 100;
 pub const VIDEO_PRIORITY: i32 = 10;
-pub const BUFFER_KEYFRAME_THRESHOLD_MS: u32 = 200;
+pub const BUFFER_KEYFRAME_THRESHOLD_MS: u32 = 450;
 
 const TRACK_AUDIO: u8 = 1;
 const TRACK_VIDEO: u8 = 2;
 const FLAG_KEYFRAME: u8 = 1 << 0;
 const MAX_CONTROL_BYTES: usize = 64 * 1024;
 const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
-const GOP_WRITE_TIMEOUT: Duration = Duration::from_millis(650);
+const GOP_WRITE_TIMEOUT: Duration = Duration::from_millis(2500);
 const AUDIO_GROUP_FRAMES: usize = 5;
 
 static RUNTIME: OnceLock<Handle> = OnceLock::new();
@@ -670,9 +670,9 @@ impl Publisher {
             if skip_until_keyframe && !frame.keyframe {
                 continue;
             }
-            if !frame.keyframe && rx.len() > 8 {
-                // Congestion backlog: drop delta frames so audio keeps QUIC priority
-                // and jump cleanly to the next keyframe.
+            if !frame.keyframe && current.is_some() && rx.len() > 30 {
+                // Severe congestion backlog (>500ms at 60fps): drop delta frames so audio
+                // keeps QUIC priority and jump cleanly to the next keyframe.
                 if let Some((_, mut old)) = current.take() {
                     let _ = old.reset(1u32.into());
                 }
@@ -824,6 +824,10 @@ impl SubscriberState {
     pub fn request_keyframe(&self) {
         self.keyframe_needed.store(true, Relaxed);
         self.keyframe_notify.notify_one();
+    }
+
+    pub fn stop(&self) {
+        let _ = self.stop.send(true);
     }
 }
 
@@ -1058,10 +1062,16 @@ pub fn spawn_subscriber(
                             }
                             let mut received_any = false;
                             while let Ok(Some((_, pts_ms, keyframe, payload))) = read_object(&mut recv).await {
-                                if latest_vg.load(Relaxed) > group_id {
-                                    // A newer GOP has already started; drop the stale one cleanly.
+                                let latest = latest_vg.load(Relaxed);
+                                if latest > group_id + 1 {
+                                    // Two or more GOPs behind: genuinely stale, drop and request keyframe.
                                     sub_c.dropped_groups.fetch_add(1, Relaxed);
                                     sub_c.request_keyframe();
+                                    return;
+                                }
+                                if latest > group_id {
+                                    // Normal QUIC overlap: next GOP just opened while previous GOP's
+                                    // trailing frame arrived; discard quietly without counting loss.
                                     return;
                                 }
                                 received_any = true;
@@ -1075,7 +1085,7 @@ pub fn spawn_subscriber(
                                 }
                                 (cb_v)(pts_ms, keyframe, payload);
                             }
-                            if !received_any {
+                            if !received_any && latest_vg.load(Relaxed) > group_id + 1 {
                                 sub_c.dropped_groups.fetch_add(1, Relaxed);
                                 sub_c.request_keyframe();
                             }

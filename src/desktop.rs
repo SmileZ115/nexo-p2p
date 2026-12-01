@@ -58,6 +58,7 @@ enum Event {
     ContactFound(Result<crate::direct::Contact>),
     FriendMessageSent(iroh::EndpointId, Uuid, String, Result<()>),
     FriendFilePicked(Option<Uuid>, iroh::EndpointId, Result<Option<PathBuf>>),
+    FriendDownloadDirPicked(Option<Uuid>, iroh::EndpointId, Uuid, Result<Option<PathBuf>>),
     FriendFileSent(Option<Uuid>, iroh::EndpointId, Uuid, Result<()>),
     UpdateChecked(Result<Option<crate::updater::UpdateInfo>>),
     UpdateInstalled(Result<()>),
@@ -736,6 +737,9 @@ impl Desktop {
                 }
                 Event::FriendFilePicked(room, peer, result) => {
                     self.friend_file_picked(ctx, room, peer, result)
+                }
+                Event::FriendDownloadDirPicked(room, peer, id, result) => {
+                    self.friend_download_dir_picked(room, peer, id, result)
                 }
                 Event::FriendFileSent(room, peer, id, result) => {
                     self.friends.finish_file(

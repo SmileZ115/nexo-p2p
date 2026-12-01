@@ -495,6 +495,72 @@ pub(super) async fn choose_file(title: &'static str, images_only: bool) -> Resul
     .await?
 }
 
+#[cfg(target_os = "linux")]
+pub(super) async fn choose_save_path(
+    title: &'static str,
+    file_name: String,
+) -> Result<Option<PathBuf>> {
+    let request = ashpd::desktop::file_chooser::SelectedFiles::open_file()
+        .title(title)
+        .modal(true)
+        .directory(true)
+        .multiple(false)
+        .send()
+        .await?;
+    let files = match request.response() {
+        Ok(files) => files,
+        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(files
+        .uris()
+        .first()
+        .and_then(|url| url.to_file_path().ok())
+        .map(|dir| dir.join(file_name)))
+}
+
+#[cfg(windows)]
+pub(super) async fn choose_save_path(
+    title: &'static str,
+    file_name: String,
+) -> Result<Option<PathBuf>> {
+    tokio::task::spawn_blocking(move || {
+        use std::{ffi::OsString, mem::size_of, os::windows::ffi::OsStringExt};
+        use windows_sys::Win32::UI::Controls::Dialogs::{
+            CommDlgExtendedError, GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+            OFN_PATHMUSTEXIST, OPENFILENAMEW,
+        };
+        let mut path = vec![0_u16; 32_768];
+        for (i, unit) in file_name.encode_utf16().take(path.len() - 1).enumerate() {
+            path[i] = unit;
+        }
+        let filter: Vec<_> = "Todos os arquivos\0*.*\0\0".encode_utf16().collect();
+        let title: Vec<_> = title.encode_utf16().chain([0]).collect();
+        let mut options = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as u32,
+            lpstrFilter: filter.as_ptr(),
+            lpstrTitle: title.as_ptr(),
+            lpstrFile: path.as_mut_ptr(),
+            nMaxFile: path.len() as u32,
+            Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if unsafe { GetSaveFileNameW(&mut options) } == 0 {
+            let code = unsafe { CommDlgExtendedError() };
+            if code != 0 {
+                anyhow::bail!("O seletor de destino do Windows falhou ({code}).");
+            }
+            return Ok(None);
+        }
+        let len = path
+            .iter()
+            .position(|&value| value == 0)
+            .unwrap_or(path.len());
+        Ok(Some(PathBuf::from(OsString::from_wide(&path[..len]))))
+    })
+    .await?
+}
+
 #[test]
 fn preserves_animation_and_builds_a_bounded_avatar_thumbnail() -> Result<()> {
     let frames = [
