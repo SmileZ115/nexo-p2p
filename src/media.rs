@@ -653,6 +653,7 @@ impl Broadcast {
         let preview = Preview::attach(&pipeline, options.preview)?;
 
         let kf_video = video.clone();
+        let kf_encoder = pipeline.by_name("video_encoder");
         let publisher = moq::Publisher::start(
             options.id,
             options.lan,
@@ -663,12 +664,14 @@ impl Broadcast {
             audio_pipeline.is_some(),
             log.clone(),
             Arc::new(move || {
+                let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
+                    .all_headers(true)
+                    .build();
+                if let Some(enc) = kf_encoder.as_ref() {
+                    let _ = enc.send_event(ev.clone());
+                }
                 if let Some(pad) = kf_video.static_pad("sink") {
-                    pad.push_event(
-                        gst_video::UpstreamForceKeyUnitEvent::builder()
-                            .all_headers(true)
-                            .build(),
-                    );
+                    let _ = pad.push_event(ev);
                 }
             }),
         )?;
@@ -686,9 +689,7 @@ impl Broadcast {
                         };
                         if let Some(buffer) = sample.buffer() {
                             let pts_ms = buffer.pts().map_or(0, |t| t.mseconds());
-                            let keyframe = !buffer
-                                .flags()
-                                .intersects(gst::BufferFlags::DELTA_UNIT | gst::BufferFlags::HEADER);
+                            let keyframe = is_video_keyframe(buffer);
                             if let Ok(map) = buffer.map_readable() {
                                 pub_v.push_video(pts_ms, keyframe, map.as_slice().to_vec());
                             }
@@ -1184,10 +1185,17 @@ fn encoder_pipeline(codec: Codec, preset: Preset, threads: usize) -> Result<Stri
                  h264parse config-interval=-1 ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au",
                 preset.kbps * 1000,
                 preset.fps,
-                threads.clamp(1, 4),
+                threads.clamp(1, 8),
             ))
         }
     }
+}
+
+pub(crate) fn is_video_keyframe(buffer: &gst::BufferRef) -> bool {
+    // Note: h264parse with config-interval=-1 and alignment=au sets GST_BUFFER_FLAG_HEADER
+    // on IDR Access Units because SPS/PPS headers are prepended into the same buffer.
+    // Checking HEADER would falsely classify every H.264 keyframe as non-keyframe!
+    buffer.size() > 0 && !buffer.flags().contains(gst::BufferFlags::DELTA_UNIT)
 }
 
 pub fn test_performance(encoder: VideoEncoder, hardware: bool) -> Result<Performance> {
@@ -1349,6 +1357,122 @@ fn va_encoder(preset: Preset) -> Option<String> {
 #[cfg(target_os = "linux")]
 fn hardware_encoders(preset: Preset) -> Vec<String> {
     va_encoder(preset).into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[tokio::test]
+    async fn h264parse_keyframes_flow_through_moq() -> Result<()> {
+        gst::init()?;
+        let encoder = if gst::ElementFactory::find("openh264enc").is_some() {
+            "openh264enc name=video_encoder usage-type=screen gop-size=10"
+        } else if gst::ElementFactory::find("x264enc").is_some() {
+            "x264enc name=video_encoder tune=zerolatency speed-preset=ultrafast key-int-max=10"
+        } else {
+            eprintln!("skipping h264parse_keyframes_flow_through_moq: no H.264 encoder installed");
+            return Ok(());
+        };
+        if gst::ElementFactory::find("h264parse").is_none() {
+            eprintln!("skipping h264parse_keyframes_flow_through_moq: h264parse not installed");
+            return Ok(());
+        }
+
+        moq::init_runtime(tokio::runtime::Handle::current());
+        let log = Diagnostics::default();
+        let stream_id = Uuid::new_v4();
+        let log_pub = log.clone();
+        let publisher = tokio::task::spawn_blocking(move || {
+            moq::Publisher::start(
+                stream_id,
+                true,
+                "H264".into(),
+                320,
+                240,
+                30,
+                false,
+                log_pub,
+                Arc::new(|| {}),
+            )
+        })
+        .await??;
+        let offer = publisher.create_invite(4)?;
+
+        let rx_frames = Arc::new(AtomicU64::new(0));
+        let rx_keyframes = Arc::new(AtomicU64::new(0));
+        let rx_f = rx_frames.clone();
+        let rx_k = rx_keyframes.clone();
+        let _sub = moq::spawn_subscriber(
+            offer,
+            true,
+            "test-viewer".into(),
+            log,
+            Default::default(),
+            moq::SubscriberCallbacks {
+                on_video: Arc::new(move |_pts, kf, _payload| {
+                    rx_f.fetch_add(1, Relaxed);
+                    if kf {
+                        rx_k.fetch_add(1, Relaxed);
+                    }
+                }),
+                on_audio: Arc::new(|_, _| {}),
+            },
+        )?;
+
+        let wait = Instant::now();
+        while !publisher
+            .peers_snapshot()
+            .iter()
+            .any(|p| p.conn_state() == moq::ConnState::Connected)
+        {
+            ensure!(wait.elapsed() < Duration::from_secs(5), "Subscriber did not connect");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let desc = format!(
+            "videotestsrc is-live=true ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 ! \
+             {encoder} ! h264parse config-interval=-1 ! \
+             video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au ! \
+             appsink name=video_moq sync=false async=false"
+        );
+        let pipeline = gst::parse::launch(&desc)?
+            .downcast::<gst::Pipeline>()
+            .unwrap();
+        let sink = pipeline
+            .by_name("video_moq")
+            .and_downcast::<gst_app::AppSink>()
+            .unwrap();
+        let pub_v = publisher.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |s| {
+                    let Ok(sample) = s.pull_sample() else {
+                        return Err(gst::FlowError::Error);
+                    };
+                    if let Some(buf) = sample.buffer() {
+                        let pts = buf.pts().map_or(0, |t| t.mseconds());
+                        let kf = is_video_keyframe(buf);
+                        if let Ok(map) = buf.map_readable() {
+                            pub_v.push_video(pts, kf, map.as_slice().to_vec());
+                        }
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        pipeline.set_state(gst::State::Playing)?;
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let _ = pipeline.set_state(gst::State::Null);
+
+        let got_frames = rx_frames.load(Relaxed);
+        let got_kf = rx_keyframes.load(Relaxed);
+        println!("H264_MOQ_TEST frames={got_frames} keyframes={got_kf}");
+        assert!(got_kf >= 1, "Expected at least 1 H.264 keyframe over MoQ, got 0");
+        assert!(got_frames >= 10, "Expected >=10 H.264 frames over MoQ, got {got_frames}");
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
