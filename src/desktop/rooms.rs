@@ -1807,6 +1807,7 @@ mod tests {
                 test_pattern: true,
                 no_browser: false,
                 room_invite: None,
+                bench: None,
             },
             String::new(),
             Default::default(),

@@ -185,8 +185,8 @@ fn playout_buffer_grows_with_jitter_and_recovers_gradually() {
 }
 
 #[cfg(test)]
-#[tokio::test]
-async fn vp8_receiver_decodes_video_over_moq() -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gstreamer_moq_in_process_pipeline() -> Result<()> {
     use crate::{
         capture::Capture,
         display,
@@ -196,22 +196,29 @@ async fn vp8_receiver_decodes_video_over_moq() -> Result<()> {
     };
 
     gst::init()?;
+    crate::moq::init_runtime(tokio::runtime::Handle::current());
     let log = Diagnostics::default();
-    let display = display::list(true).remove(0);
+    let real_capture = std::env::var_os("JANJINHA_TEST_REAL_CAPTURE").is_some();
+    let display = display::list(!real_capture).remove(0);
     let source = Capture::prepare(display, None, &log).await?;
     let preset = PRESETS[0];
+    let t0 = Instant::now();
     let mut broadcast = Broadcast::start(
         source,
         None,
         BroadcastOptions {
             id: uuid::Uuid::new_v4(),
-            title: "Padrão de teste".into(),
+            title: "Teste A · GStreamer + MoQ".into(),
             nick: "Transmissor".into(),
             quality: Quality::Preset(preset),
             performance: None,
             lan: true,
-            hardware: false,
-            encoder: VideoEncoder::Vp8,
+            hardware: real_capture,
+            encoder: if real_capture {
+                VideoEncoder::Automatic
+            } else {
+                VideoEncoder::Vp8
+            },
             opus: Default::default(),
             revision: 0,
             preview: false,
@@ -230,18 +237,38 @@ async fn vp8_receiver_decodes_video_over_moq() -> Result<()> {
     viewer.set_visible(true);
     broadcast.answer(Signal::decode(&answer, Kind::Answer)?)?;
     let deadline = Instant::now() + Duration::from_secs(8);
+    let mut first_frame_ms = None;
+    let mut frames_seen = 0u64;
+    let sample_secs = std::env::var("JANJINHA_LOOPBACK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(1)
+        .clamp(1, 600);
+    let mut end_at = deadline;
     loop {
         broadcast.monitor(1);
         viewer.poll()?;
         if viewer.frame()?.is_some() {
-            assert_eq!(viewer.video_size(), (preset.width, preset.height));
-            return Ok(());
+            frames_seen += 1;
+            if first_frame_ms.is_none() {
+                first_frame_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(viewer.video_size(), (preset.width, preset.height));
+                end_at = Instant::now() + Duration::from_secs(sample_secs);
+            }
+            if Instant::now() >= end_at {
+                let fps = frames_seen as f64 / sample_secs as f64;
+                println!(
+                    "TESTE_A_GSTREAMER_MOQ first_frame_ms={:.2} frames={frames_seen} fps={fps:.1}",
+                    first_frame_ms.unwrap_or(0.0)
+                );
+                return Ok(());
+            }
         }
         anyhow::ensure!(
-            Instant::now() < deadline,
-            "A recepção VP8 não entregou imagem."
+            first_frame_ms.is_some() || Instant::now() < deadline,
+            "A recepção GStreamer + MoQ não entregou imagem."
         );
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(Duration::from_millis(16)).await;
     }
 }
 

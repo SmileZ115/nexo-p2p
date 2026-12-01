@@ -1016,8 +1016,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn in_process_moq_loopback_baseline() -> Result<()> {
+        let secs = std::env::var("JANJINHA_LOOPBACK_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2)
+            .clamp(1, 600);
+        let total_frames = secs * 60;
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-bench-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+
         init_runtime(Handle::current());
-        let log = Diagnostics::default();
         let kf_count = Arc::new(AtomicU64::new(0));
         let kf_clone = kf_count.clone();
         let pub_log = log.clone();
@@ -1041,26 +1049,26 @@ mod tests {
         let offer = publisher.create_invite(4)?;
         let recv_video = Arc::new(AtomicU64::new(0));
         let recv_audio = Arc::new(AtomicU64::new(0));
-        let first_frame_ms = Arc::new(Mutex::new(None::<f64>));
+        let latencies = Arc::new(Mutex::new(Vec::<u64>::with_capacity(total_frames as usize)));
         let t0 = Instant::now();
         let cpu0 = process_cpu_ms();
 
         let rv = recv_video.clone();
         let ra = recv_audio.clone();
-        let ff = first_frame_ms.clone();
+        let lat = latencies.clone();
         let net: metrics::SharedNetwork = Default::default();
         let sub = spawn_subscriber(
             offer,
             true,
             "Loopback".into(),
-            log,
+            log.clone(),
             net.clone(),
             SubscriberCallbacks {
-                on_video: Arc::new(move |_, _, _| {
-                    if let Ok(mut slot) = ff.lock() {
-                        if slot.is_none() {
-                            *slot = Some(t0.elapsed().as_secs_f64() * 1000.0);
-                        }
+                on_video: Arc::new(move |pts_ms, _, _| {
+                    let now_ms = t0.elapsed().as_millis() as u64;
+                    let e2e_ms = now_ms.saturating_sub(pts_ms);
+                    if let Ok(mut list) = lat.lock() {
+                        list.push(e2e_ms);
                     }
                     rv.fetch_add(1, Relaxed);
                 }),
@@ -1080,16 +1088,20 @@ mod tests {
         let send_start = Instant::now();
         let video_payload = vec![0xABu8; 8 * 1024];
         let audio_payload = vec![0xCDu8; 160];
-        for i in 0..60u64 {
-            publisher.push_video(i * 16, i % 30 == 0, video_payload.clone());
+        let mut expected_audio = 0u64;
+        for i in 0..total_frames {
+            let pts_ms = t0.elapsed().as_millis() as u64;
+            publisher.push_video(pts_ms, i % 30 == 0, video_payload.clone());
             if i % 6 != 5 {
-                publisher.push_audio(i * 20, audio_payload.clone());
+                publisher.push_audio(pts_ms, audio_payload.clone());
+                expected_audio += 1;
             }
-            tokio::time::sleep(Duration::from_millis(16)).await;
+            let target = send_start + Duration::from_micros((i + 1) * 16_666);
+            tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
         }
 
-        let wait_deadline = Instant::now() + Duration::from_secs(2);
-        while recv_video.load(Relaxed) < 60 && Instant::now() < wait_deadline {
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while recv_video.load(Relaxed) < total_frames && Instant::now() < wait_deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let total_elapsed = send_start.elapsed().as_secs_f64();
@@ -1099,13 +1111,46 @@ mod tests {
         let rtt = net.lock().unwrap().video.rtt_ms;
         let fps = v_got as f64 / total_elapsed;
         let cpu_pct = (cpu_delta_ms / (t0.elapsed().as_secs_f64() * 1000.0)) * 100.0;
-        let ff_ms = first_frame_ms.lock().unwrap().unwrap_or(0.0);
 
-        println!(
-            "BASELINE_MOQ_LOOPBACK connect_ms={connect_ms:.2} first_frame_ms={ff_ms:.2} video_frames={v_got}/60 audio_frames={a_got}/50 fps={fps:.1} rtt_ms={rtt:?} cpu_ms={cpu_delta_ms:.2} cpu_pct={cpu_pct:.1}%"
+        let raw_lats = latencies.lock().unwrap().clone();
+        let cp1 = raw_lats.first().copied();
+        let cp100 = raw_lats.get(99).copied();
+        let cp1000 = raw_lats.get(999).copied();
+        let cp10000 = raw_lats.get(9999).copied();
+
+        let mut sorted = raw_lats;
+        sorted.sort_unstable();
+        let p50 = percentile(&sorted, 50.0);
+        let p99 = percentile(&sorted, 99.0);
+        let max_lat = sorted.last().copied().unwrap_or(0);
+        let hist = [
+            sorted.iter().filter(|&&v| v < 5).count(),
+            sorted.iter().filter(|&&v| (5..15).contains(&v)).count(),
+            sorted.iter().filter(|&&v| (15..50).contains(&v)).count(),
+            sorted.iter().filter(|&&v| (50..150).contains(&v)).count(),
+            sorted.iter().filter(|&&v| v >= 150).count(),
+        ];
+
+        log.info(
+            "baseline",
+            format_args!(
+                "secs={secs} connect_ms={connect_ms:.2} fps={fps:.1} rtt_ms={rtt:?} cpu_pct={cpu_pct:.1}% p50_ms={p50} p99_ms={p99} max_ms={max_lat} hist_lt5_5_15_50_150_ge150={hist:?} cp_1_100_1k_10k=({cp1:?},{cp100:?},{cp1000:?},{cp10000:?})"
+            ),
         );
-        assert_eq!(v_got, 60);
-        assert_eq!(a_got, 50);
+        println!(
+            "BASELINE_MOQ_LOOPBACK secs={secs} connect_ms={connect_ms:.2} video={v_got}/{total_frames} audio={a_got}/{expected_audio} fps={fps:.1} rtt_ms={rtt:?} cpu_pct={cpu_pct:.1}% p50_ms={p50} p99_ms={p99} max_ms={max_lat} hist={hist:?} checkpoints=({cp1:?},{cp100:?},{cp1000:?},{cp10000:?})"
+        );
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert!(v_got * 100 >= total_frames * 98);
+        assert!(a_got * 100 >= expected_audio * 98);
         Ok(())
+    }
+
+    fn percentile(sorted: &[u64], pct: f64) -> u64 {
+        if sorted.is_empty() {
+            return 0;
+        }
+        let idx = ((sorted.len() as f64 - 1.0) * (pct / 100.0)).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
     }
 }

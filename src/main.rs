@@ -51,11 +51,17 @@ use signal::{Kind, Signal};
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
+enum BenchMode {
+    Pub,
+    Sub(String),
+}
+
 struct Options {
     lan: bool,
     test_pattern: bool,
     no_browser: bool,
     room_invite: Option<String>,
+    bench: Option<BenchMode>,
 }
 
 struct Host {
@@ -211,18 +217,26 @@ impl IntoResponse for ApiError {
 
 impl Options {
     fn parse() -> Result<Self> {
-        let args: Vec<_> = std::env::args().skip(1).collect();
+        let mut args = std::env::args().skip(1);
         let mut options = Self {
             lan: false,
             test_pattern: false,
             no_browser: false,
             room_invite: None,
+            bench: None,
         };
-        for arg in args {
+        while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--lan" => options.lan = true,
                 "--test-pattern" => options.test_pattern = true,
                 "--no-browser" => options.no_browser = true,
+                "--moq-bench-pub" => options.bench = Some(BenchMode::Pub),
+                "--moq-bench-sub" => {
+                    let offer = args
+                        .next()
+                        .context("Informe o código de oferta após --moq-bench-sub.")?;
+                    options.bench = Some(BenchMode::Sub(offer));
+                }
                 link if room::is_invite(link) && options.room_invite.is_none() => {
                     options.room_invite = Some(arg);
                 }
@@ -288,6 +302,9 @@ fn main() {
 
 fn run(log: Diagnostics, preferences: Preferences) -> Result<()> {
     let options = Options::parse()?;
+    if let Some(bench) = options.bench {
+        return run_moq_bench(log, options.lan, bench);
+    }
     media::set_saved_turn(preferences.turn.clone());
     directory::set_saved_endpoint(preferences.directory.clone());
     #[cfg(windows)]
@@ -924,4 +941,246 @@ impl Session {
             .find(|broadcast| stream.is_none_or(|id| broadcast.id() == id))
             .context("Inicie a transmissão primeiro.")
     }
+}
+
+fn bench_cpu_ms() -> f64 {
+    #[cfg(unix)]
+    {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+            let u = unsafe { usage.assume_init() };
+            let user = u.ru_utime.tv_sec as f64 * 1000.0 + u.ru_utime.tv_usec as f64 / 1000.0;
+            let sys = u.ru_stime.tv_sec as f64 * 1000.0 + u.ru_stime.tv_usec as f64 / 1000.0;
+            return user + sys;
+        }
+    }
+    0.0
+}
+
+fn bench_secs() -> u64 {
+    std::env::var("JANJINHA_LOOPBACK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(5)
+        .clamp(1, 600)
+}
+
+fn run_moq_bench(log: Diagnostics, lan: bool, mode: BenchMode) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    moq::init_runtime(runtime.handle().clone());
+    match mode {
+        BenchMode::Pub => run_moq_bench_pub(log, lan, &runtime),
+        BenchMode::Sub(code) => run_moq_bench_sub(log, lan, code, &runtime),
+    }
+}
+
+fn run_moq_bench_pub(
+    log: Diagnostics,
+    lan: bool,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<()> {
+    let secs = bench_secs();
+    let fps: u32 = std::env::var("JANJINHA_BENCH_FPS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(30)
+        .clamp(5, 120);
+    let stream_id = Uuid::new_v4();
+    let publisher = moq::Publisher::start(
+        stream_id,
+        lan,
+        "VP8".to_owned(),
+        1280,
+        720,
+        fps,
+        true,
+        log.clone(),
+        Arc::new(|| {}),
+    )?;
+    let offer = publisher.create_invite(4)?;
+    let code = signal::Signal {
+        kind: signal::Kind::Offer,
+        id: Uuid::new_v4(),
+        sdp: serde_json::to_string(&offer)?,
+        lan,
+        nick: Some("bench-pub".into()),
+        title: Some("Teste B".into()),
+    }
+    .encode()?;
+    println!("OFFER:{code}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+
+    runtime.block_on(async move {
+        let wait_start = std::time::Instant::now();
+        while !publisher.peers_snapshot().iter().any(|p| {
+            !matches!(
+                p.conn_state(),
+                moq::ConnState::Connecting | moq::ConnState::Disconnected
+            )
+        }) {
+            if wait_start.elapsed() > Duration::from_secs(60) {
+                bail!("Timeout aguardando assinante conectar no --moq-bench-pub");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Pequena folga para o subscriber abrir os tracks de vídeo e áudio.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let cpu0 = bench_cpu_ms();
+        let total_frames = secs * fps as u64;
+        let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
+        let start = std::time::Instant::now();
+        let mut next_audio_ms = 0u64;
+
+        for idx in 0..total_frames {
+            let target = start + frame_interval.mul_f64(idx as f64);
+            let now = std::time::Instant::now();
+            if target > now {
+                tokio::time::sleep(target - now).await;
+            }
+            let pts_ms = (idx * 1000) / fps as u64;
+            let keyframe = idx % (fps as u64 * 2) == 0;
+            let epoch_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let mut payload = vec![0xABu8; 2048];
+            payload[..8].copy_from_slice(&epoch_ms.to_le_bytes());
+            publisher.push_video(pts_ms, keyframe, payload);
+
+            while next_audio_ms <= pts_ms {
+                publisher.push_audio(next_audio_ms, vec![0x11u8; 160]);
+                next_audio_ms += 20;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cpu_ms = bench_cpu_ms() - cpu0;
+        println!("TESTE_B_PUB_DONE frames={total_frames} secs={secs} fps={fps} cpu_ms={cpu_ms:.2}");
+        Ok(())
+    })
+}
+
+fn run_moq_bench_sub(
+    log: Diagnostics,
+    lan: bool,
+    code: String,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    let secs = bench_secs();
+    let sig = signal::Signal::decode(&code, signal::Kind::Offer)?;
+    let offer: moq::MoqOffer = serde_json::from_str(&sig.sdp)?;
+    let net: metrics::SharedNetwork = Default::default();
+    let latencies = Arc::new(Mutex::new(Vec::<f64>::new()));
+    let video_frames = Arc::new(AtomicU64::new(0));
+    let audio_frames = Arc::new(AtomicU64::new(0));
+    let first_frame_ms = Arc::new(Mutex::new(None::<f64>));
+    let last_rx_ms = Arc::new(AtomicU64::new(0));
+
+    let t0 = std::time::Instant::now();
+    let v_count = video_frames.clone();
+    let a_count = audio_frames.clone();
+    let lats = latencies.clone();
+    let first_ref = first_frame_ms.clone();
+    let last_ref = last_rx_ms.clone();
+
+    let sub = moq::spawn_subscriber(
+        offer,
+        sig.lan || lan,
+        "bench-sub".into(),
+        log.clone(),
+        net.clone(),
+        moq::SubscriberCallbacks {
+            on_video: Arc::new(move |_pts, _kf, payload| {
+                let now_elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                last_ref.store(now_elapsed as u64, Relaxed);
+                if let Ok(mut f) = first_ref.lock()
+                    && f.is_none()
+                {
+                    *f = Some(now_elapsed);
+                }
+                v_count.fetch_add(1, Relaxed);
+                if payload.len() >= 8 {
+                    let sent_ms = u64::from_le_bytes(payload[..8].try_into().unwrap());
+                    let now_epoch = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let lat = now_epoch.saturating_sub(sent_ms) as f64;
+                    if let Ok(mut list) = lats.lock() {
+                        list.push(lat);
+                    }
+                }
+            }),
+            on_audio: Arc::new(move |_pts, _payload| {
+                a_count.fetch_add(1, Relaxed);
+            }),
+        },
+    )?;
+
+    runtime.block_on(async move {
+        let cpu0 = bench_cpu_ms();
+        let mut connect_ms = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(secs + 20);
+        while std::time::Instant::now() < deadline {
+            if connect_ms.is_none()
+                && !matches!(
+                    sub.conn_state(),
+                    moq::ConnState::Connecting | moq::ConnState::Disconnected
+                )
+            {
+                connect_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+            let got = video_frames.load(Relaxed);
+            let idle_ms = (t0.elapsed().as_secs_f64() * 1000.0) as u64
+                - last_rx_ms.load(Relaxed);
+            if got > 0 && t0.elapsed() >= Duration::from_secs(secs) && idle_ms >= 1000 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let cpu_ms = bench_cpu_ms() - cpu0;
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        let cpu_pct = (cpu_ms / (elapsed_s * 1000.0)) * 100.0;
+        let v_got = video_frames.load(Relaxed);
+        let a_got = audio_frames.load(Relaxed);
+        let rtt = net.lock().unwrap().video.rtt_ms;
+        let first_ms = first_frame_ms.lock().unwrap().unwrap_or(0.0);
+        let conn_ms = connect_ms.unwrap_or(0.0);
+        let fps = v_got as f64 / secs as f64;
+
+        let raw_lats = latencies.lock().unwrap().clone();
+        let cp1 = raw_lats.first().copied();
+        let cp100 = raw_lats.get(99).copied();
+        let cp1000 = raw_lats.get(999).copied();
+        let cp10000 = raw_lats.get(9999).copied();
+        let mut sorted = raw_lats;
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let p50 = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+        let p99 = sorted
+            .get((sorted.len().saturating_mul(99)) / 100)
+            .copied()
+            .unwrap_or(0.0);
+        let max_lat = sorted.last().copied().unwrap_or(0.0);
+        let hist = [
+            sorted.iter().filter(|&&v| v < 5.0).count(),
+            sorted.iter().filter(|&&v| (5.0..15.0).contains(&v)).count(),
+            sorted.iter().filter(|&&v| (15.0..50.0).contains(&v)).count(),
+            sorted.iter().filter(|&&v| (50.0..150.0).contains(&v)).count(),
+            sorted.iter().filter(|&&v| v >= 150.0).count(),
+        ];
+
+        log.info(
+            "baseline",
+            format_args!(
+                "mode=two_process_moq secs={secs} connect_ms={conn_ms:.2} first_frame_ms={first_ms:.2} video={v_got} audio={a_got} fps={fps:.1} p50_ms={p50:.2} p99_ms={p99:.2} max_ms={max_lat:.2} hist_lt5_5_15_50_150_ge150={hist:?} rtt_ms={rtt:?} cpu_pct={cpu_pct:.1}% cp=({cp1:?},{cp100:?},{cp1000:?},{cp10000:?})"
+            ),
+        );
+        println!(
+            "TESTE_B_TWO_PROCESS secs={secs} connect_ms={conn_ms:.2} first_frame_ms={first_ms:.2} video_frames={v_got} audio_frames={a_got} fps={fps:.1} p50_ms={p50:.2} p99_ms={p99:.2} max_ms={max_lat:.2} hist={hist:?} rtt_ms={rtt:?} cpu_ms={cpu_ms:.2} cpu_pct={cpu_pct:.1}% checkpoints=({cp1:?},{cp100:?},{cp1000:?},{cp10000:?})"
+        );
+        ensure!(v_got > 0, "Nenhum frame de vídeo recebido no Teste B");
+        Ok(())
+    })
 }
