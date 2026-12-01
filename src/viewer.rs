@@ -669,6 +669,10 @@ fn audio_branch(sink: &str) -> String {
 #[test]
 fn playback_audio_negotiates_the_output_device_format() -> Result<()> {
     gst::init()?;
+    if gst::ElementFactory::find("opusenc").is_none() {
+        eprintln!("skipping playback_audio_negotiates_the_output_device_format: opusenc not found");
+        return Ok(());
+    }
     let audio = audio_branch(
         "audio/x-raw,format=F32LE,rate=44100,channels=1 ! fakesink name=device sync=false",
     );

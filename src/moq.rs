@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::{diagnostics::Diagnostics, metrics, room::hybrid_dns_resolver};
 
 pub const ALPN: &[u8] = b"janjinha/moq/1";
-pub const AUDIO_PRIORITY: i32 = 1000;
-pub const VIDEO_PRIORITY: i32 = 0;
+pub const AUDIO_PRIORITY: i32 = 100;
+pub const VIDEO_PRIORITY: i32 = 10;
 pub const BUFFER_KEYFRAME_THRESHOLD_MS: u32 = 200;
 
 const TRACK_AUDIO: u8 = 1;
@@ -379,9 +379,9 @@ impl Publisher {
                     .lock()
                     .ok()
                     .and_then(|t| *t)
-                    .is_none_or(|t| t.elapsed() < Duration::from_secs(5))
+                    .is_none_or(|t| t.elapsed() < Duration::from_secs(2))
             } else if s == ConnState::Connecting {
-                p.created.elapsed() < Duration::from_secs(30)
+                p.created.elapsed() < Duration::from_secs(20)
             } else {
                 true
             }
@@ -792,6 +792,8 @@ pub struct SubscriberState {
     pub acked_bytes: AtomicU64,
     pub acked_frames: AtomicU64,
     pub dropped_groups: AtomicU64,
+    pub keyframes_rx: AtomicU64,
+    pub last_kf_rx: Mutex<Option<Instant>>,
     pub network: metrics::SharedNetwork,
     stop: watch::Sender<bool>,
 }
@@ -838,6 +840,8 @@ pub fn spawn_subscriber(
         acked_bytes: AtomicU64::new(0),
         acked_frames: AtomicU64::new(0),
         dropped_groups: AtomicU64::new(0),
+        keyframes_rx: AtomicU64::new(0),
+        last_kf_rx: Mutex::new(None),
         network,
         stop,
     });
@@ -918,9 +922,20 @@ pub fn spawn_subscriber(
         let mut prev_tick = Instant::now();
         let mut prev_groups_seen = 0u64;
         let mut prev_dropped = 0u64;
-        let mut last_kf_sent = Instant::now() - Duration::from_secs(1);
+        let mut last_kf_sent = Instant::now() - Duration::from_secs(10);
+        let mut kf_backoff_ms = 300u64;
+        let session_start = Instant::now();
 
         loop {
+            let kf_recently_received = sub
+                .last_kf_rx
+                .lock()
+                .ok()
+                .and_then(|t| *t)
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+            if kf_recently_received && last_kf_sent.elapsed() >= Duration::from_secs(5) {
+                kf_backoff_ms = 300;
+            }
             tokio::select! {
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
@@ -928,18 +943,22 @@ pub fn spawn_subscriber(
                     }
                 }
                 _ = sub.keyframe_notify.notified() => {
-                    if last_kf_sent.elapsed() >= Duration::from_millis(300)
+                    if !kf_recently_received
+                        && last_kf_sent.elapsed() >= Duration::from_millis(kf_backoff_ms)
                         && sub.keyframe_needed.swap(false, Relaxed)
                     {
                         last_kf_sent = Instant::now();
+                        let mins = (session_start.elapsed().as_secs_f64() / 60.0).max(1.0 / 60.0);
+                        let kf_per_min = sub.keyframes_rx.load(Relaxed) as f64 / mins;
                         log.info(
                             "moq",
                             format_args!(
-                                "amigo={id} · RequestKeyframe imediato (buffer_ms={}, dropped_groups={})",
+                                "amigo={id} · RequestKeyframe imediato (buffer_ms={}, dropped_groups={}, cooldown_ms={kf_backoff_ms}, kf_per_min={kf_per_min:.1})",
                                 sub.buffer_ms.load(Relaxed),
                                 sub.dropped_groups.load(Relaxed),
                             ),
                         );
+                        kf_backoff_ms = (kf_backoff_ms * 2).min(2400);
                         if write_control(&mut ctrl_send, &ControlMsg::RequestKeyframe).await.is_err() {
                             break;
                         }
@@ -950,16 +969,20 @@ pub fn spawn_subscriber(
                     let dropped = sub.dropped_groups.load(Relaxed);
                     let dropped_increased = dropped > prev_dropped;
                     let high_buffer = buffer_ms > BUFFER_KEYFRAME_THRESHOLD_MS;
-                    let req_kf = (sub.keyframe_needed.swap(false, Relaxed) || dropped_increased || high_buffer)
-                        && last_kf_sent.elapsed() >= Duration::from_millis(300);
+                    let req_kf = !kf_recently_received
+                        && (sub.keyframe_needed.swap(false, Relaxed) || dropped_increased || high_buffer)
+                        && last_kf_sent.elapsed() >= Duration::from_millis(kf_backoff_ms);
                     if req_kf {
                         last_kf_sent = Instant::now();
+                        let mins = (session_start.elapsed().as_secs_f64() / 60.0).max(1.0 / 60.0);
+                        let kf_per_min = sub.keyframes_rx.load(Relaxed) as f64 / mins;
                         log.info(
                             "moq",
                             format_args!(
-                                "amigo={id} · RequestKeyframe (buffer_ms={buffer_ms}, dropped_groups={dropped})"
+                                "amigo={id} · RequestKeyframe (buffer_ms={buffer_ms}, dropped_groups={dropped}, cooldown_ms={kf_backoff_ms}, kf_per_min={kf_per_min:.1})"
                             ),
                         );
+                        kf_backoff_ms = (kf_backoff_ms * 2).min(2400);
                     }
                     let acked_bytes = sub.acked_bytes.load(Relaxed);
                     let acked_frames = sub.acked_frames.load(Relaxed);
@@ -1026,6 +1049,12 @@ pub fn spawn_subscriber(
                                 received_any = true;
                                 sub_c.acked_bytes.fetch_add(payload.len() as u64, Relaxed);
                                 sub_c.acked_frames.fetch_add(1, Relaxed);
+                                if keyframe {
+                                    sub_c.keyframes_rx.fetch_add(1, Relaxed);
+                                    if let Ok(mut t) = sub_c.last_kf_rx.lock() {
+                                        *t = Some(Instant::now());
+                                    }
+                                }
                                 (cb_v)(pts_ms, keyframe, payload);
                             }
                             if !received_any {

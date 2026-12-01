@@ -122,7 +122,7 @@ struct ReconnectState {
     next_at: Instant,
 }
 
-const MAX_RECONNECT_ATTEMPTS: u32 = 6;
+const MAX_RECONNECT_ATTEMPTS: u32 = 20;
 
 #[derive(Default)]
 struct PublishedProfile {
@@ -1118,7 +1118,7 @@ impl Rooms {
                         if let Some((target, attempt)) = self.reconnecting.take()
                             && attempt < MAX_RECONNECT_ATTEMPTS
                         {
-                            let wait_secs = (1u64 << attempt.min(4)).min(15);
+                            let wait_secs = (1u64 << attempt.min(5)).min(30);
                             let jitter_ms = (std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
