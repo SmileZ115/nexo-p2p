@@ -524,14 +524,33 @@ impl Desktop {
             match event {
                 Event::ProfileImage(target, kind, result) => {
                     self.avatar_loading = false;
+                    let kind_label = match kind {
+                        avatar::ImageKind::Avatar => "avatar",
+                        avatar::ImageKind::Banner => "banner",
+                    };
+                    let log = self.host.log.clone();
                     let update =
                         |photo: &mut Option<Vec<u8>>, error: &mut Option<String>| match result {
                             Ok(Some(new_photo)) => {
+                                log.info(
+                                    "perfil",
+                                    format_args!(
+                                        "Imagem carregada ({kind_label}, {} bytes)",
+                                        new_photo.len()
+                                    ),
+                                );
                                 *photo = Some(new_photo);
                                 *error = None;
                             }
                             Ok(None) => {}
-                            Err(failure) => *error = Some(failure.to_string()),
+                            Err(failure) => {
+                                log.warn(
+                                    "perfil",
+                                    format_args!("Falha ao processar {kind_label}: {failure:#}"),
+                                );
+                                eprintln!("[perfil] falha ao processar {kind_label}: {failure:#}");
+                                *error = Some(failure.to_string());
+                            }
                         };
                     if let Some(id) = target {
                         if let Some(settings) =
@@ -542,6 +561,30 @@ impl Desktop {
                                 avatar::ImageKind::Banner => &mut settings.preferences.banner,
                             };
                             update(image, &mut settings.error);
+                            if settings.error.is_none() {
+                                match kind {
+                                    avatar::ImageKind::Avatar => {
+                                        self.preferences
+                                            .avatar
+                                            .clone_from(&settings.preferences.avatar);
+                                    }
+                                    avatar::ImageKind::Banner => {
+                                        self.preferences
+                                            .banner
+                                            .clone_from(&settings.preferences.banner);
+                                    }
+                                }
+                                if let Err(error) = self.preferences.save() {
+                                    self.host.log.warn(
+                                        "perfil",
+                                        format_args!(
+                                            "Falha ao salvar {kind_label} no disco: {error}"
+                                        ),
+                                    );
+                                    settings.error =
+                                        Some(format!("Falha ao salvar no disco · {error}"));
+                                }
+                            }
                         }
                     } else if self.preferences.nick.is_empty() {
                         update(&mut self.preferences.avatar, &mut self.avatar_error);

@@ -52,56 +52,65 @@ pub(super) async fn choose(kind: ImageKind) -> Result<Option<Vec<u8>>> {
     };
     tokio::task::spawn_blocking(move || {
         let mut data = Vec::new();
-        File::open(path)?
+        File::open(&path)
+            .with_context(|| format!("Não foi possível abrir o arquivo {}", path.display()))?
             .take(MAX_BYTES + 1)
-            .read_to_end(&mut data)?;
-        ensure!(
-            data.len() as u64 <= MAX_BYTES,
-            "Escolha uma imagem de até 12 MB."
-        );
-        let (width, height) = kind.dimensions();
-        let format = image::guess_format(&data)?;
-        let limits = limits(4096, 80 * 1024 * 1024);
-        if format == ImageFormat::Gif {
-            let mut decoder = gif::GifDecoder::new(Cursor::new(data))?;
-            decoder.set_limits(limits)?;
-            let frames = decoder
-                .into_frames()
-                .take(MAX_FRAMES)
-                .map(|frame| {
-                    let frame = frame?;
-                    let resized = match kind {
-                        ImageKind::Avatar => {
-                            let side = frame.buffer().width().min(frame.buffer().height()).min(320);
-                            crop(frame.buffer(), side, side)
-                        }
-                        ImageKind::Banner => crop(frame.buffer(), 768, 256),
-                    };
-                    Ok(Frame::from_parts(resized, 0, 0, frame.delay()))
-                })
-                .collect::<image::ImageResult<Vec<_>>>()?;
-            return encode_gif(&frames, kind.limit()).map(Some);
-        }
-        let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
-        reader.limits(limits);
-        let photo = reader
-            .decode()
-            .context("Não foi possível abrir a imagem de perfil.")?
-            .into_rgba8();
-        let cropped = match kind {
-            ImageKind::Avatar => {
-                let side = photo.width().min(photo.height()).min(width);
-                crop(&photo, side, side)
-            }
-            ImageKind::Banner => crop(&photo, width, height),
-        };
-        if cropped.pixels().all(|pixel| pixel.0[3] == 255) {
-            bounded_jpeg(cropped, kind.limit()).map(Some)
-        } else {
-            bounded_png(cropped, kind.limit()).map(Some)
-        }
+            .read_to_end(&mut data)
+            .with_context(|| format!("Falha ao ler {}", path.display()))?;
+        process_image_bytes(kind, data).map(Some)
     })
     .await?
+}
+
+fn process_image_bytes(kind: ImageKind, data: Vec<u8>) -> Result<Vec<u8>> {
+    ensure!(
+        data.len() as u64 <= MAX_BYTES,
+        "Escolha uma imagem de até 12 MB."
+    );
+    let (width, height) = kind.dimensions();
+    let format = image::guess_format(&data)
+        .context("Formato de imagem não suportado (use PNG, JPG, GIF ou WebP).")?;
+    let limits = limits(8192, 128 * 1024 * 1024);
+    if format == ImageFormat::Gif {
+        let mut decoder = gif::GifDecoder::new(Cursor::new(data))
+            .context("Falha ao abrir o GIF animado.")?;
+        decoder.set_limits(limits)?;
+        let frames = decoder
+            .into_frames()
+            .take(MAX_FRAMES)
+            .map(|frame| {
+                let frame = frame?;
+                let resized = match kind {
+                    ImageKind::Avatar => {
+                        let side = frame.buffer().width().min(frame.buffer().height()).min(320);
+                        crop(frame.buffer(), side, side)
+                    }
+                    ImageKind::Banner => crop(frame.buffer(), 768, 256),
+                };
+                Ok(Frame::from_parts(resized, 0, 0, frame.delay()))
+            })
+            .collect::<image::ImageResult<Vec<_>>>()
+            .context("Falha ao decodificar os quadros do GIF.")?;
+        return encode_gif(&frames, kind.limit());
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
+    reader.limits(limits);
+    let photo = reader
+        .decode()
+        .context("Não foi possível abrir a imagem de perfil.")?
+        .into_rgba8();
+    let cropped = match kind {
+        ImageKind::Avatar => {
+            let side = photo.width().min(photo.height()).min(width);
+            crop(&photo, side, side)
+        }
+        ImageKind::Banner => crop(&photo, width, height),
+    };
+    if cropped.pixels().all(|pixel| pixel.0[3] == 255) {
+        bounded_jpeg(cropped, kind.limit())
+    } else {
+        bounded_png(cropped, kind.limit())
+    }
 }
 
 fn limits(side: u32, bytes: u64) -> image::Limits {
@@ -451,7 +460,7 @@ pub(super) async fn choose_file(title: &'static str, images_only: bool) -> Resul
         };
         let mut path = vec![0_u16; 32_768];
         let filter: Vec<_> = if images_only {
-            "Imagens\0*.gif;*.png;*.jpg;*.jpeg;*.webp\0\0"
+            "Imagens\0*.gif;*.png;*.jpg;*.jpeg;*.webp\0Todos os arquivos\0*.*\0\0"
         } else {
             "Todos os arquivos\0*.*\0\0"
         }
@@ -510,5 +519,28 @@ fn preserves_animation_and_builds_a_bounded_avatar_thumbnail() -> Result<()> {
     let thumbnail = thumbnail(&encoded).context("Missing thumbnail.")?;
     assert!(thumbnail.len() <= AVATAR_BYTES);
     assert_eq!(image::guess_format(&thumbnail)?, ImageFormat::Png);
+    Ok(())
+}
+
+#[test]
+fn processes_png_webp_and_serializes_preferences() -> Result<()> {
+    let img = RgbaImage::from_pixel(64, 64, image::Rgba([20, 140, 220, 255]));
+    let mut png_bytes = Cursor::new(Vec::new());
+    img.write_to(&mut png_bytes, ImageFormat::Png)?;
+    let processed_avatar = process_image_bytes(ImageKind::Avatar, png_bytes.into_inner())?;
+    assert!(!processed_avatar.is_empty() && processed_avatar.len() <= FULL_AVATAR_BYTES);
+
+    let mut webp_bytes = Cursor::new(Vec::new());
+    img.write_to(&mut webp_bytes, ImageFormat::WebP)?;
+    let processed_banner = process_image_bytes(ImageKind::Banner, webp_bytes.into_inner())?;
+    assert!(!processed_banner.is_empty() && processed_banner.len() <= ASSET_BYTES);
+
+    let mut prefs = crate::preferences::Preferences::default();
+    prefs.avatar = Some(processed_avatar.clone());
+    prefs.banner = Some(processed_banner.clone());
+    let json = serde_json::to_vec_pretty(&prefs)?;
+    let decoded: crate::preferences::Preferences = serde_json::from_slice(&json)?;
+    assert_eq!(decoded.avatar.as_deref(), Some(processed_avatar.as_slice()));
+    assert_eq!(decoded.banner.as_deref(), Some(processed_banner.as_slice()));
     Ok(())
 }
