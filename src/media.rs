@@ -80,8 +80,20 @@ impl Codec {
     fn set_bitrate(self, encoder: &gst::Element, kbps: u32) {
         match self {
             Self::Vp8 => encoder.set_property("target-bitrate", (kbps * 1000) as i32),
-            Self::H264Gpu => encoder.set_property_from_str("bitrate", &kbps.to_string()),
-            Self::OpenH264 => encoder.set_property_from_str("bitrate", &(kbps * 1000).to_string()),
+            Self::H264Gpu => {
+                let kbps_str = kbps.to_string();
+                encoder.set_property_from_str("bitrate", &kbps_str);
+                if encoder.has_property("max-bitrate") {
+                    encoder.set_property_from_str("max-bitrate", &kbps_str);
+                }
+            }
+            Self::OpenH264 => {
+                let bps = (kbps * 1000).to_string();
+                encoder.set_property_from_str("bitrate", &bps);
+                if encoder.has_property("max-bitrate") {
+                    encoder.set_property_from_str("max-bitrate", &bps);
+                }
+            }
         }
     }
 
@@ -1341,6 +1353,7 @@ fn va_encoder(preset: Preset) -> Option<String> {
     })?;
     let mut settings = format!("bitrate={}", preset.kbps);
     for (property, value) in [
+        ("max-bitrate", preset.kbps.to_string()),
         ("key-int-max", preset.fps.to_string()),
         ("b-frames", "0".into()),
         ("rate-control", "cbr".into()),
@@ -1481,6 +1494,7 @@ fn hardware_encoders(preset: Preset) -> Vec<String> {
         let encoder = gst::ElementFactory::make(factory).build().ok()?;
         let mut settings = format!("bitrate={}", preset.kbps);
         for (property, value) in [
+            ("max-bitrate", preset.kbps.to_string()),
             ("usage", "ultra-low-latency".into()),
             ("low-latency", "true".into()),
             ("bframes", "0".into()),

@@ -1,5 +1,11 @@
 # Changelog
 
+## Janjinha 0.22.4
+
+- **Teto dinâmico `max-bitrate` no encoder:** `Codec::set_bitrate` e a inicialização dos encoders H.264 (`amfh264enc`, `mfh264enc`, `vah264enc`, `openh264enc`) agora também atualizam `max-bitrate` junto com `bitrate` quando o PCC reduz a banda, evitando picos acima do alvo.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.3
 
 - **Fim do leak de receptores zumbis e tempestade de keyframes no MoQ:** adicionado `SubscriberState::stop()` chamado no `Drop` do `Viewer` (encerrando imediatamente receptores antigos ao trocar qualidade ou reconectar), elevado `BUFFER_KEYFRAME_THRESHOLD_MS` para `450 ms` (acima dos `225 ms` normais da Internet), `GOP_WRITE_TIMEOUT` para `2500 ms`, e ignorada sobreposição normal de 1 GOP no QUIC sem contar como perda nem disparar `RequestKeyframe`.
