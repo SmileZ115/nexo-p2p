@@ -419,30 +419,79 @@ impl Broadcast {
                 ),
             );
         }
-        let audio_pipeline = audio
-            .as_ref()
-            .map(|source| {
+        let audio_candidates: Vec<(String, &'static str)> = match audio.as_ref() {
+            Some(source) => {
                 if test {
-                    Ok("audiotestsrc name=capture_audio is-live=true freq=440 volume=0.15".into())
+                    vec![(
+                        "audiotestsrc name=capture_audio is-live=true freq=440 volume=0.15".into(),
+                        "tom de teste",
+                    )]
                 } else {
                     source
-                        .pipeline()
-                        .context("Falha ao configurar a fonte de áudio")
+                        .pipeline_candidates()
+                        .context("Falha ao configurar a fonte de áudio")?
                 }
-            })
-            .transpose()?;
-        let audio_label = audio.as_ref().map_or("sem áudio", |source| {
-            if test { "tom de teste" } else { source.label() }
-        });
+            }
+            None => Vec::new(),
+        };
         let open = |capture: &Capture, codec, preset, encoder: Option<String>| {
             let video = video_source(capture, preset, codec)?;
             let encoder = encoder.map_or_else(|| encoder_pipeline(codec, preset, threads), Ok)?;
+            if audio_candidates.is_empty() {
+                return Self::open(
+                    &video,
+                    &encoder,
+                    None,
+                    None,
+                    "sem áudio",
+                    codec,
+                    preset,
+                    capture,
+                    &options,
+                    log.clone(),
+                );
+            }
+            let mut last_audio_error = None;
+            for (audio_pipe, label) in &audio_candidates {
+                match Self::open(
+                    &video,
+                    &encoder,
+                    Some(audio_pipe.as_str()),
+                    audio.as_ref(),
+                    label,
+                    codec,
+                    preset,
+                    capture,
+                    &options,
+                    log.clone(),
+                ) {
+                    Ok(broadcast) => return Ok(broadcast),
+                    Err(error) if error.downcast_ref::<AudioStartupError>().is_some() => {
+                        log.warn(
+                            "áudio",
+                            format_args!(
+                                "Falha ao iniciar áudio ({label}) · {error} · tentando alternativa."
+                            ),
+                        );
+                        last_audio_error = Some(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(last_err) = last_audio_error {
+                log.warn(
+                    "áudio",
+                    format_args!(
+                        "Não foi possível iniciar a captura de áudio · {last_err} · continuando somente com vídeo."
+                    ),
+                );
+            }
             Self::open(
                 &video,
                 &encoder,
-                audio_pipeline.as_deref(),
-                audio.as_ref(),
-                audio_label,
+                None,
+                None,
+                "sem áudio",
                 codec,
                 preset,
                 capture,
@@ -493,13 +542,14 @@ impl Broadcast {
         log.info(
             "captura",
             format_args!(
-                "Captura iniciada · fonte={} · {}×{} a {} fps · {} · áudio={audio_label}{}",
+                "Captura iniciada · fonte={} · {}×{} a {} fps · {} · áudio={}{}",
                 capture.display.target.name(),
                 preset.width,
                 preset.height,
                 preset.fps,
                 broadcast.codec.label(),
-                audio.as_ref().map_or_else(String::new, |_| format!(
+                broadcast.audio_source,
+                broadcast.captured_audio.as_ref().map_or_else(String::new, |_| format!(
                     " · Opus {} {} kb/s",
                     if options.opus.stereo {
                         "estéreo"
@@ -763,12 +813,13 @@ impl Broadcast {
             last_keyframe: Instant::now(),
             preview,
         };
-        broadcast
-            .pipeline
-            .set_state(gst::State::Playing)
-            .map_err(|error| {
-                anyhow!(broadcast.media_error().unwrap_or_else(|| error.to_string()))
-            })?;
+        if let Err(error) = broadcast.pipeline.set_state(gst::State::Playing) {
+            match broadcast.media_error_with_source() {
+                Some((msg, true)) => return Err(anyhow!(AudioStartupError(msg))),
+                Some((msg, false)) => return Err(anyhow!(msg)),
+                None => return Err(anyhow!(error.to_string())),
+            }
+        }
         #[cfg(target_os = "linux")]
         if let Some(audio) = audio.filter(|_| !matches!(capture.display.target, Target::Test)) {
             broadcast.app_audio =
@@ -777,7 +828,10 @@ impl Broadcast {
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut ready = (false, false);
         while Instant::now() < deadline {
-            if let Some(error) = broadcast.media_error() {
+            if let Some((error, is_audio)) = broadcast.media_error_with_source() {
+                if is_audio {
+                    return Err(anyhow!(AudioStartupError(error)));
+                }
                 bail!("{error}");
             }
             ready = broadcast.metrics.started();
@@ -820,18 +874,29 @@ impl Broadcast {
                 broadcast.target.name()
             );
         }
-        bail!(
+        return Err(anyhow!(AudioStartupError(format!(
             "A fonte de áudio ({audio_source}) não entregou amostras. Confira se a fonte selecionada está disponível."
-        );
+        ))));
     }
 
     pub fn media_error(&mut self) -> Option<String> {
+        self.media_error_with_source().map(|(msg, _)| msg)
+    }
+
+    fn media_error_with_source(&mut self) -> Option<(String, bool)> {
         for message in self.pipeline.bus()?.iter() {
             use gst::MessageView;
             match message.view() {
                 MessageView::Error(error) => {
                     let gst_error = error.error();
-                    let label = match error.src().map(|src| src.name()).as_deref() {
+                    let src_name = error.src().map(|src| src.name());
+                    let is_audio = src_name.as_deref().is_some_and(|name| {
+                        name == "capture_audio"
+                            || name.starts_with("capture_audio_")
+                            || name == "audio_pcm"
+                            || name == "audio_moq"
+                    });
+                    let label = match src_name.as_deref() {
                         Some("capture_video") => self.target.name(),
                         Some("capture_audio") => self.audio_source,
                         _ => "pipeline",
@@ -858,16 +923,18 @@ impl Broadcast {
                                 .collect::<String>(),
                         );
                     }
-                    return Some(format!("Falha na captura ({label}) · {gst_error}"));
+                    return Some((format!("Falha na captura ({label}) · {gst_error}"), is_audio));
                 }
                 MessageView::Warning(warning) => {
+                    let source = warning.src().map(|src| src.name()).unwrap_or_default();
+                    let err = warning.error();
                     self.log.warn(
                         "gstreamer",
-                        format_args!("Aviso do pipeline ({:?})", warning.error().domain()),
+                        format_args!("Aviso do pipeline ({source}) · {err} ({:?})", err.domain()),
                     );
                 }
                 MessageView::Eos(..) => {
-                    return Some("A captura de tela ou áudio foi encerrada.".into());
+                    return Some(("A captura de tela ou áudio foi encerrada.".into(), false));
                 }
                 _ => {}
             }
@@ -964,6 +1031,8 @@ impl Broadcast {
                         || (sample.capture_fps >= 8
                             && sample.encoded_fps * 5 < sample.capture_fps * 4))
             });
+            let encoded_fps = self.metrics.latest.map(|sample| sample.encoded_fps);
+            let target_fps = self.preset.fps;
             if let Some(change) = adaptive.adjust_pcc(
                 viewers,
                 total_viewers.max(viewers),
@@ -971,6 +1040,8 @@ impl Broadcast {
                 max_rtt,
                 congested,
                 slow,
+                encoded_fps,
+                target_fps,
             ) {
                 let prev_kbps = self.preset.kbps;
                 let (old_w, old_h, old_fps) = (self.preset.width, self.preset.height, self.preset.fps);
@@ -980,7 +1051,7 @@ impl Broadcast {
                 self.log.info(
                     "pcc",
                     format_args!(
-                        "alvo: {prev_kbps}->{} kb/s · motivo={} · sinais={{rtt={max_rtt:?}, loss={loss:?}, congested={congested}}}",
+                        "alvo: {prev_kbps}->{} kb/s · motivo={} · sinais={{rtt={max_rtt:?}, loss={loss:?}, congested={congested}, fps={encoded_fps:?}/{target_fps}}}",
                         change.kbps, change.reason,
                     ),
                 );
@@ -1509,6 +1580,17 @@ mod tests {
         Ok(())
     }
 }
+
+#[derive(Debug)]
+struct AudioStartupError(String);
+
+impl std::fmt::Display for AudioStartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AudioStartupError {}
 
 #[cfg(windows)]
 fn hardware_encoders(preset: Preset) -> Vec<String> {

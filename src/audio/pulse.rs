@@ -410,6 +410,10 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
     })
 }
 
+pub(super) fn pipeline_candidates(source: &Source) -> Result<Vec<(String, &'static str)>> {
+    Ok(vec![(pipeline(source)?, source.label())])
+}
+
 pub struct AppCapture {
     stop: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,

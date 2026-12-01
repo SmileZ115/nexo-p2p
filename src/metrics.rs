@@ -153,13 +153,7 @@ impl Metrics {
             self.slow_samples = 0;
         }
 
-        if sample.capture_fps > sample.encoded_fps + 1 {
-            let dropped = sample.capture_fps - sample.encoded_fps;
-            let cause = if sample.encoded_fps < fps {
-                "encoder_lento"
-            } else {
-                "fila_cheia"
-            };
+        if let Some((dropped, cause)) = frame_drop_report(sample.capture_fps, sample.encoded_fps, fps) {
             log.info(
                 "mídia",
                 format_args!("frames_dropados={dropped} · motivo={cause}"),
@@ -235,5 +229,44 @@ pub struct Network {
     pub sampled_at: Option<Instant>,
 }
 
+fn frame_drop_report(
+    capture_fps: u32,
+    encoded_fps: u32,
+    target_fps: u32,
+) -> Option<(u32, &'static str)> {
+    let expected = capture_fps.min(target_fps);
+    if expected > encoded_fps + 1 {
+        let dropped = expected - encoded_fps;
+        let cause = if encoded_fps * 4 < expected * 3 {
+            "encoder_lento"
+        } else {
+            "fila_cheia"
+        };
+        Some((dropped, cause))
+    } else {
+        None
+    }
+}
+
 pub type SharedNetwork = Arc<Mutex<Network>>;
+
+#[cfg(test)]
+mod tests {
+    use super::frame_drop_report;
+
+    #[test]
+    fn rate_limited_capture_does_not_report_drops() {
+        assert_eq!(frame_drop_report(60, 30, 30), None);
+    }
+
+    #[test]
+    fn slow_encoder_reports_encoder_lento() {
+        assert_eq!(frame_drop_report(25, 3, 30), Some((22, "encoder_lento")));
+    }
+
+    #[test]
+    fn minor_drop_near_target_reports_fila_cheia() {
+        assert_eq!(frame_drop_report(30, 25, 30), Some((5, "fila_cheia")));
+    }
+}
 

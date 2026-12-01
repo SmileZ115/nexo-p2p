@@ -102,6 +102,41 @@ pub(super) fn pipeline(source: &Source) -> Result<String> {
     }
 }
 
+pub(super) fn pipeline_candidates(source: &Source) -> Result<Vec<(String, &'static str)>> {
+    match source {
+        Source::System { exclude_discord } => {
+            let mut candidates = Vec::new();
+            if *exclude_discord && require_process_loopback().is_ok() {
+                if let Some(pid) = find_discord_pid() {
+                    candidates.push((
+                        format!(
+                            "wasapi2src name=capture_audio low-latency=true loopback-mode=exclude-process-tree loopback-target-pid={pid}"
+                        ),
+                        "saída padrão (sem Discord)",
+                    ));
+                }
+            }
+            if gst::ElementFactory::find("wasapi2src").is_some() {
+                candidates.push((
+                    "wasapi2src name=capture_audio loopback=true low-latency=true".into(),
+                    "saída padrão",
+                ));
+            }
+            if gst::ElementFactory::find("wasapisrc").is_some() {
+                candidates.push((
+                    "wasapisrc name=capture_audio loopback=true low-latency=true".into(),
+                    "saída padrão (WASAPI)",
+                ));
+            }
+            if candidates.is_empty() {
+                require("wasapisrc")?;
+            }
+            Ok(candidates)
+        }
+        Source::Applications(_) => Ok(vec![(pipeline(source)?, source.label())]),
+    }
+}
+
 #[derive(Default)]
 pub struct AppCapture {
     stop: Arc<AtomicBool>,

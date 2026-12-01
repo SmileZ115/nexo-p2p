@@ -1,5 +1,12 @@
 # Changelog
 
+## Janjinha 0.22.6
+
+- **PCC com histerese de 10s, recuperação em degraus (`Bitrate → FPS → Resolução`) e trava de CPU:** após queda de bitrate ou a cada degrau subido, aguarda `>= 10s` com `loss == 0%` e `encoded_fps >= target_fps` antes de subir 1 único degrau (`+200..500 kb/s` até o teto do degrau atual, só promovendo FPS/resolução quando o bitrate atinge o teto com encoder saudável); se `encoded_fps < target_fps`, congela o bitrate atual até a CPU respirar.
+- **Fallback automático de captura de áudio e métrica de quadros dropados:** tenta pipelines alternativos de captura de áudio no Windows (`wasapi2src` sem Discord → `wasapi2src` loopback → `wasapisrc` → somente vídeo) caso o dispositivo falhe ao iniciar, e corrige `frame_drop_report` para não acusar quedas quando a captura entrega mais FPS que o `target_fps`.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.5
 
 - **PCC com recuperação rápida e escada 16:9 padrão:** quando a rede fica limpa (`loss < 1%`) por `>= 5s`, o PCC dobra o alvo rapidamente até o teto do perfil em vez de ficar preso em bitrate baixo; a redução de qualidade agora usa degraus 16:9 padrão (`1080p60`, `1080p30`, `720p60`, `720p30`, `540p30`, `360p30`, `270p30`) mantendo sempre `>= 30 fps`.

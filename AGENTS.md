@@ -13,7 +13,9 @@ Este arquivo documenta a arquitetura real, invariantes críticos, armadilhas já
   - `RequestKeyframe` imediato no canal de controle (`i32::MAX`) com backoff exponencial no receptor (`300ms → 2400ms`), guarda `< 1s` desde o último keyframe recebido, e cooldown de `300ms` no transmissor.
 - **Controle de Congestionamento (PCC) e Escada 16:9 (`src/quality.rs`):**
   - Alvo padrão `1080p60` (`PRESETS[0]`), ajustado por função de utilidade (`adjust_pcc`) usando taxa entregue, gradiente de RTT e `dropped_groups`.
-  - **Recuperação rápida:** com `loss < 1%` e sem congestão por `>= 5s` (`clean_since`), o alvo dobra até o limite do perfil.
+  - **Histerese (10s):** após queda de bitrate (ou após cada subida), aguarda `>= 10s` com `loss == 0%` e `encoded_fps >= target_fps` antes de tentar subir 1 único degrau.
+  - **Recuperação em degraus (`Bitrate → FPS → Resolução`):** sobe o bitrate em incrementos graduais (`+200..500 kb/s`) até o teto do degrau atual e só promove FPS/resolução quando o bitrate atinge o teto daquele degrau com encoder saudável.
+  - **Trava de CPU:** se `encoded_fps < target_fps`, o PCC congela o bitrate atual (não sobe nem desce) e zera a janela de histerese até a CPU respirar.
   - **Escada fixa 16:9** (nunca usa resoluções quebradas por percentual e nunca cai abaixo de `30 fps`):
     `1920×1080@60` → `1920×1080@30` → `1280×720@60` → `1280×720@30` → `960×540@30` → `640×360@30` → `480×270@30`.
 - **Captura e Decodificação GStreamer (`src/media.rs`, `src/viewer.rs`):**

@@ -51,6 +51,10 @@ impl Source {
     pub fn pipeline(&self) -> Result<String> {
         platform::pipeline(self)
     }
+
+    pub fn pipeline_candidates(&self) -> Result<Vec<(String, &'static str)>> {
+        platform::pipeline_candidates(self)
+    }
 }
 
 pub fn applications() -> Result<Vec<App>> {
