@@ -214,7 +214,7 @@ fn draw_nick(
         }
     } else {
         let face = if effect == NickEffect::Neon {
-            mix(base, Color32::WHITE, 0.23 - dip * 0.065)
+            mix(base, Color32::WHITE, 0.42 - dip * 0.14)
         } else {
             base
         };
@@ -240,22 +240,32 @@ fn draw_nick(
     );
     let p = ui
         .painter()
-        .with_clip_rect(rect.expand2(Vec2::new(0.0, 2.0)));
+        .with_clip_rect(rect.expand2(if matches!(effect, NickEffect::Neon | NickEffect::Gummy) {
+            Vec2::new(5.0, 6.0)
+        } else {
+            Vec2::new(0.0, 2.0)
+        }));
     let mid = rect.center().y;
     let origin = Pos2::new(rect.left(), mid - galley.size().y * 0.5);
     if effect == NickEffect::Gummy {
         let mut x = origin.x;
+        let cycle = time % 5.0;
         for (index, grapheme) in show_nick.graphemes(true).enumerate() {
-            let wave = (time * 4.3 - index as f32 * 0.63).sin();
-            let pulse = wave * 0.075;
+            let local = cycle - index as f32 * 0.07;
+            let bounce = if (0.0..=0.75).contains(&local) {
+                let u = local / 0.75;
+                (std::f32::consts::PI * u).sin().powi(2)
+            } else {
+                0.0
+            };
             let mut glyph_font = font.clone();
-            glyph_font.size = ((font_size * (1.0 + pulse)) * 4.0).round() / 4.0;
+            glyph_font.size = font_size * (1.0 + bounce * 0.12);
             let width = plain(grapheme, font.clone(), base).size().x;
             let glyph = plain(grapheme, glyph_font, base);
             p.galley(
                 Pos2::new(
                     x + (width - glyph.size().x) * 0.5,
-                    mid - glyph.size().y * 0.5 - wave * 1.35,
+                    mid - glyph.size().y * 0.5 - bounce * 3.2,
                 ),
                 glyph,
                 base,
@@ -265,14 +275,20 @@ fn draw_nick(
     } else {
         if effect == NickEffect::Neon {
             let [r, g, b, _] = base.to_array();
-            let glow = Color32::from_rgba_unmultiplied(r, g, b, (13.0 - dip * 5.0) as u8);
-            for step in 0..4 {
-                let offset = Vec2::angled(TAU * step as f32 / 4.0) * 0.92;
-                p.add(Shape::galley_with_override_text_color(
-                    origin + offset,
-                    galley.clone(),
-                    glow,
-                ));
+            for (radius, count, alpha) in [
+                (3.2_f32, 8usize, (42.0 - dip * 14.0).max(8.0) as u8),
+                (1.8_f32, 8usize, (88.0 - dip * 26.0).max(16.0) as u8),
+                (0.9_f32, 4usize, (140.0 - dip * 36.0).max(24.0) as u8),
+            ] {
+                let glow = Color32::from_rgba_unmultiplied(r, g, b, alpha);
+                for step in 0..count {
+                    let offset = Vec2::angled(TAU * step as f32 / count as f32) * radius;
+                    p.add(Shape::galley_with_override_text_color(
+                        origin + offset,
+                        galley.clone(),
+                        glow,
+                    ));
+                }
             }
         }
         p.galley(origin, galley, base);

@@ -1,5 +1,13 @@
 # Changelog
 
+## Janjinha 0.22.5
+
+- **PCC com recuperação rápida e escada 16:9 padrão:** quando a rede fica limpa (`loss < 1%`) por `>= 5s`, o PCC dobra o alvo rapidamente até o teto do perfil em vez de ficar preso em bitrate baixo; a redução de qualidade agora usa degraus 16:9 padrão (`1080p60`, `1080p30`, `720p60`, `720p30`, `540p30`, `360p30`, `270p30`) mantendo sempre `>= 30 fps`.
+- **Estatísticas MoQ reais e logs estruturados:** corrigido `"Enviando para 1 · —"` e `"perda de vídeo —"` nas Estatísticas calculando `kbps` e `loss_frac` na telemetria do MoQ; adicionados logs `[pcc]`, `[vídeo]` (troca de resolução/fps) e `[mídia]` (`frames_dropados`).
+- **Interface e efeitos:** removido o submenu instável `"Qualidade da transmissão"` (qualidade sempre automática com alvo `1080p60`), restaurado o brilho em 3 camadas do efeito **Neon** e suavizada a onda do efeito **Gummy** para tocar a cada `5s`.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.4
 
 - **Teto dinâmico `max-bitrate` no encoder:** `Codec::set_bitrate` e a inicialização dos encoders H.264 (`amfh264enc`, `mfh264enc`, `vah264enc`, `openh264enc`) agora também atualizam `max-bitrate` junto com `bitrate` quando o PCC reduz a banda, evitando picos acima do alvo.

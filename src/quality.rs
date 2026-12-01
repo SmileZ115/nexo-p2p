@@ -161,6 +161,7 @@ pub struct Adaptive {
     loss_samples: u8,
     stable_samples: u8,
     last_update: Instant,
+    clean_since: Option<Instant>,
     prev_rtt_ms: Option<f64>,
     prev_utility: Option<f64>,
     pcc_dir: i8,
@@ -172,21 +173,23 @@ pub struct Adaptation {
     pub reason: &'static str,
 }
 
-// Reduce frame rate before reducing resolution.
-const PROFILE_STEPS: [(u32, u32, u32); 6] = [
-    (100, 60, 62),
-    (100, 30, 50),
-    (75, 30, 43),
-    (56, 30, 28),
-    (44, 30, 17),
-    (33, 30, 0),
+// Standard 16:9 quality ladder: keep 1080p60 as target, never drop FPS below 30,
+// and keep >= 720p while target >= 1200 kb/s.
+const PROFILE_STEPS: [(u32, u32, u32, u32); 7] = [
+    (1920, 1080, 60, 4_500),
+    (1920, 1080, 30, 3_500),
+    (1280, 720, 60, 2_500),
+    (1280, 720, 30, 1_200),
+    (960, 540, 30, 800),
+    (640, 360, 30, 600),
+    (480, 270, 30, 0),
 ];
 
 pub fn smaller_profile(original: Preset, step: usize) -> Preset {
-    let (size, fps, _) = PROFILE_STEPS[step];
+    let (w, h, fps, _) = PROFILE_STEPS[step.min(PROFILE_STEPS.len() - 1)];
     Preset {
-        width: (original.width * size / 100 & !1).max(2),
-        height: (original.height * size / 100 & !1).max(2),
+        width: original.width.min(w),
+        height: original.height.min(h),
         fps: original.fps.clamp(30, fps),
         ..original
     }
@@ -214,6 +217,7 @@ impl Adaptive {
             loss_samples: 0,
             stable_samples: 0,
             last_update: Instant::now(),
+            clean_since: None,
             prev_rtt_ms: None,
             prev_utility: None,
             pcc_dir: 1,
@@ -262,8 +266,10 @@ impl Adaptive {
             reason = "orçamento de upload por espectador";
             limit
         } else if !self.network || viewers == 0 {
+            self.clean_since = None;
             self.initial_kbps
         } else if congested || loss >= 0.04 || rtt_gradient > 0.25 {
+            self.clean_since = None;
             self.pcc_dir = -1;
             reason = if congested {
                 "PCC · fila MoQ saturada"
@@ -275,25 +281,38 @@ impl Adaptive {
             let cut = if loss >= 0.12 { 62 } else { 76 };
             self.target_kbps * cut / 100
         } else {
-            if let Some(pu) = prev_u {
-                if utility + 1.0 < pu {
-                    self.pcc_dir = -self.pcc_dir;
-                }
-            }
-            if self.pcc_dir > 0 {
-                reason = "PCC · sondagem de aumento";
-                let step = (self.target_kbps / 10).max(200);
-                self.target_kbps + step
+            let clean_elapsed = if loss < 0.01 {
+                self.clean_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
             } else {
-                reason = "PCC · ajuste fino";
-                (self.target_kbps * 95 / 100).max(MIN_VIDEO_KBPS)
+                self.clean_since = None;
+                Duration::ZERO
+            };
+            if clean_elapsed >= Duration::from_secs(5) && self.target_kbps < limit {
+                self.pcc_dir = 1;
+                reason = "PCC · recuperação rápida";
+                (self.target_kbps * 2).min(limit)
+            } else {
+                if let Some(pu) = prev_u {
+                    if utility + 1.0 < pu {
+                        self.pcc_dir = -self.pcc_dir;
+                    }
+                }
+                if self.pcc_dir > 0 {
+                    reason = "PCC · sondagem de aumento";
+                    let step = (self.target_kbps / 10).max(200);
+                    self.target_kbps + step
+                } else {
+                    reason = "PCC · ajuste fino";
+                    (self.target_kbps * 95 / 100).max(MIN_VIDEO_KBPS)
+                }
             }
         };
 
         let target = target_raw.max(MIN_VIDEO_KBPS).min(limit);
         let previous_step = self.step;
-        let available = target * 100 / self.initial_kbps;
-        let constrained = self.scale_for_network && available < PROFILE_STEPS[self.step].2;
+        let constrained = self.scale_for_network && target < PROFILE_STEPS[self.step].3;
         if below_fps_floor || constrained {
             self.stable_samples = 0;
             self.pressure_samples = self.pressure_samples.saturating_add(1);
@@ -310,7 +329,7 @@ impl Adaptive {
         } else {
             self.pressure_samples = 0;
             let can_raise = self.step > 0
-                && (!self.scale_for_network || available >= PROFILE_STEPS[self.step - 1].2 + 14);
+                && (!self.scale_for_network || target >= PROFILE_STEPS[self.step - 1].3);
             if can_raise && !congested && loss < 0.02 {
                 self.stable_samples += 1;
                 if self.stable_samples >= 3 {
@@ -384,8 +403,7 @@ impl Adaptive {
         };
         let target = target.max(MIN_VIDEO_KBPS).min(limit);
         let previous_step = self.step;
-        let available = target * 100 / self.initial_kbps;
-        let constrained = self.scale_for_network && available < PROFILE_STEPS[self.step].2;
+        let constrained = self.scale_for_network && target < PROFILE_STEPS[self.step].3;
         if below_fps_floor || constrained {
             self.stable_samples = 0;
             self.pressure_samples = self.pressure_samples.saturating_add(1);
@@ -402,7 +420,7 @@ impl Adaptive {
         } else {
             self.pressure_samples = 0;
             let can_raise = self.step > 0
-                && (!self.scale_for_network || available >= PROFILE_STEPS[self.step - 1].2 + 14);
+                && (!self.scale_for_network || target >= PROFILE_STEPS[self.step - 1].3);
             if can_raise && !losing_packets && !congested {
                 self.stable_samples += 1;
                 if self.stable_samples >= 4 {
@@ -446,7 +464,7 @@ fn automatic_quality_preserves_resolution_first_during_loss_and_recovers() {
         (1920, 30)
     );
     let mut controller = Adaptive::new(quality, original.kbps);
-    for _ in 0..3 {
+    for _ in 0..4 {
         controller.last_update -= Duration::from_secs(5);
         controller.adjust(1, 1, Some(0.15), false, false);
     }
@@ -541,4 +559,58 @@ pub fn measure_upload() -> Result<u32> {
         first
     };
     Ok((kbps.round() as u32).clamp(1, 1_000_000))
+}
+
+#[cfg(test)]
+mod pcc_tests {
+    use super::*;
+
+    #[test]
+    fn pcc_recovers_aggressively_on_clean_network_and_uses_standard_16_9_ladder() {
+        let quality = Quality::Auto {
+            upload_kbps: Some(50_000),
+        };
+        let original = PRESETS[0]; // 1080p60 @ 8000 kb/s
+        let mut controller = Adaptive::new(quality, original.kbps);
+        // Simulate severe congestion dropping bitrate down.
+        for _ in 0..6 {
+            controller.last_update -= Duration::from_secs(3);
+            controller.adjust_pcc(1, 1, Some(0.15), Some(140.0), false, false);
+        }
+        let low = controller.target_kbps;
+        assert!(low < 4_000);
+
+        // Now network is clean for > 5s: target should double rapidly back up.
+        controller.clean_since = Some(Instant::now() - Duration::from_secs(6));
+        controller.last_update -= Duration::from_secs(3);
+        let recovery = controller
+            .adjust_pcc(1, 1, Some(0.0), Some(40.0), false, false)
+            .expect("expected fast recovery");
+        assert!(
+            recovery.kbps >= (low * 2).min(original.kbps),
+            "expected >= {}, got {}",
+            (low * 2).min(original.kbps),
+            recovery.kbps
+        );
+        assert_eq!(recovery.reason, "PCC · recuperação rápida");
+
+        // Verify all ladder steps are standard 16:9 resolutions and >= 30 fps.
+        let allowed = [
+            (1920, 1080),
+            (1280, 720),
+            (960, 540),
+            (640, 360),
+            (480, 270),
+        ];
+        for step in 0..PROFILE_STEPS.len() {
+            let p = smaller_profile(original, step);
+            assert!(
+                allowed.contains(&(p.width, p.height)),
+                "unexpected non-standard resolution {}x{}",
+                p.width,
+                p.height
+            );
+            assert!(p.fps >= 30, "fps dropped below 30: {}", p.fps);
+        }
+    }
 }

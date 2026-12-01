@@ -972,9 +972,18 @@ impl Broadcast {
                 congested,
                 slow,
             ) {
+                let prev_kbps = self.preset.kbps;
+                let (old_w, old_h, old_fps) = (self.preset.width, self.preset.height, self.preset.fps);
                 if let Some(encoder) = self.pipeline.by_name("video_encoder") {
                     self.codec.set_bitrate(&encoder, change.kbps);
                 }
+                self.log.info(
+                    "pcc",
+                    format_args!(
+                        "alvo: {prev_kbps}->{} kb/s · motivo={} · sinais={{rtt={max_rtt:?}, loss={loss:?}, congested={congested}}}",
+                        change.kbps, change.reason,
+                    ),
+                );
                 let profile = smaller_profile(self.nominal, change.step);
                 if let Some(size) = self.pipeline.by_name("main_size")
                     && (self.preset.width, self.preset.height, self.preset.fps)
@@ -995,7 +1004,18 @@ impl Broadcast {
                         *limiter = Some(FrameRate::new(profile.fps));
                     }
                     self.preset = profile;
+                    self.log.info(
+                        "vídeo",
+                        format_args!(
+                            "resolução: {old_w}×{old_h}->{w}×{h} · fps: {old_fps}->{fps} · motivo={}",
+                            change.reason,
+                            w = self.preset.width,
+                            h = self.preset.height,
+                            fps = self.preset.fps,
+                        ),
+                    );
                 }
+                self.preset.kbps = change.kbps;
                 self.publisher
                     .update_meta(self.preset.width, self.preset.height, self.preset.fps);
                 self.log.info(
@@ -1022,9 +1042,11 @@ impl Broadcast {
                 let mut net = metrics::Network::default();
                 if let Ok(t) = peer.telemetry.try_lock() {
                     net.sampled_at = t.sampled_at;
+                    net.kbps = t.kbps;
                     net.video.bytes = Some(t.acked_bytes);
                     net.video.packets = Some(t.acked_frames);
                     net.video.lost_packets = Some(t.dropped_groups as i64);
+                    net.video.fraction_lost = t.loss_frac;
                     net.video.rtt_ms = t.rtt_ms;
                 }
                 PeerStatus {

@@ -16,7 +16,7 @@ use crate::{
     media::BroadcastStatus,
     preferences::{read_config, write_config},
     profile::Profile,
-    quality::{Resolution, VideoProfile},
+    quality::VideoProfile,
     room::StreamKey,
     signal::{Kind, Signal},
     viewer::Viewer,
@@ -1067,49 +1067,6 @@ impl Stream {
             action = Some(LocalAction::Audio(id));
             ui.close_menu();
         }
-        ui.menu_button("Qualidade da transmissão", |ui| {
-            let mut profile = ui
-                .data(|data| data.get_temp::<VideoProfile>(ui.id()))
-                .unwrap_or(VideoProfile {
-                    resolution: Resolution::ALL
-                        .into_iter()
-                        .rfind(|r| r.dimensions().1 <= status.preset.height)
-                        .unwrap_or(Resolution::P360),
-                    fps: status.preset.fps,
-                    kbps: status.target_kbps,
-                });
-            egui::ComboBox::from_id_salt("resolução")
-                .selected_text(profile.resolution.label())
-                .show_ui(ui, |ui| {
-                    for resolution in Resolution::ALL {
-                        ui.selectable_value(
-                            &mut profile.resolution,
-                            resolution,
-                            resolution.label(),
-                        );
-                    }
-                });
-            ui.add(egui::Slider::new(&mut profile.fps, 30..=60).text("FPS alvo"));
-            ui.add(
-                egui::Slider::new(&mut profile.kbps, 420..=30_000)
-                    .step_by(100.0)
-                    .suffix(" kb/s"),
-            );
-            let profile_id = ui.id();
-            ui.data_mut(|data| data.insert_temp(profile_id, profile));
-            ui.horizontal(|ui| {
-                if ui.button("Aplicar").clicked() {
-                    action = Some(LocalAction::Quality(id, Some(profile)));
-                }
-                if ui.button("Automática").clicked() {
-                    action = Some(LocalAction::Quality(id, None));
-                }
-            });
-            if matches!(action, Some(LocalAction::Quality(..))) {
-                ui.data_mut(|data| data.remove::<VideoProfile>(profile_id));
-                ui.close_menu();
-            }
-        });
         ui.menu_button("Estatísticas", |ui| broadcast_stats(ui, status));
         if !status.peers.is_empty() {
             ui.menu_button("Espectadores", |ui| {

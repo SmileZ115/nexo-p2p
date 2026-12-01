@@ -153,6 +153,18 @@ impl Metrics {
             self.slow_samples = 0;
         }
 
+        if sample.capture_fps > sample.encoded_fps + 1 {
+            let dropped = sample.capture_fps - sample.encoded_fps;
+            let cause = if sample.encoded_fps < fps {
+                "encoder_lento"
+            } else {
+                "fila_cheia"
+            };
+            log.info(
+                "mídia",
+                format_args!("frames_dropados={dropped} · motivo={cause}"),
+            );
+        }
         if !self.has_audio {
             return;
         }

@@ -122,8 +122,13 @@ pub struct PeerTelemetry {
     pub decoded_fps: u32,
     pub buffer_ms: u32,
     pub rtt_ms: Option<f64>,
+    pub kbps: Option<u32>,
+    pub loss_frac: Option<f64>,
     pub lost_groups_local: u64,
     pub sent_groups_local: u64,
+    prev_acked_bytes: u64,
+    prev_dropped_groups: u64,
+    prev_sent_groups: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -624,7 +629,24 @@ impl Publisher {
                             }
                             let rtt_ms = conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0);
                             if let Ok(mut t) = peer.telemetry.lock() {
-                                t.sampled_at = Some(Instant::now());
+                                let now = Instant::now();
+                                if let Some(prev) = t.sampled_at {
+                                    let dt = now.duration_since(prev).as_secs_f64().max(0.1);
+                                    let delta_bytes = acked_bytes.saturating_sub(t.prev_acked_bytes);
+                                    t.kbps = Some(((delta_bytes as f64 * 8.0 / dt) / 1000.0).round() as u32);
+                                    let delta_drop = dropped_groups.saturating_sub(t.prev_dropped_groups);
+                                    let delta_sent = t.sent_groups_local.saturating_sub(t.prev_sent_groups);
+                                    let total = delta_sent + delta_drop;
+                                    t.loss_frac = Some(if total > 0 {
+                                        (delta_drop as f64 / total as f64).clamp(0.0, 1.0)
+                                    } else {
+                                        0.0
+                                    });
+                                }
+                                t.prev_acked_bytes = acked_bytes;
+                                t.prev_dropped_groups = dropped_groups;
+                                t.prev_sent_groups = t.sent_groups_local;
+                                t.sampled_at = Some(now);
                                 t.decoded_fps = decoded_fps;
                                 t.buffer_ms = buffer_ms;
                                 t.acked_bytes = acked_bytes;
