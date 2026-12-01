@@ -73,9 +73,9 @@ fn verify_registration(reg: &Registration, expected_username: &str) -> Result<Pu
 
 pub fn register(input: &str, secret: &SecretKey) -> Result<String> {
     let username = username(input)?;
-    let relays = relays();
+    let read = read_relays();
     let d_tag = format!("janjinha:user:{username}");
-    if let Ok(Some((existing_key, _))) = fetch_account(&relays, &username) {
+    if let Ok(Some((existing_key, _))) = fetch_account(&read, &username) {
         if existing_key != secret.public() {
             bail!("Este nome de usuário já pertence a outra identidade.");
         }
@@ -91,13 +91,13 @@ pub fn register(input: &str, secret: &SecretKey) -> Result<String> {
         serde_json::to_string(&claim)?,
         now_ms / 1000,
     )?;
-    nostr::block_on(nostr::publish(&relays, &event))??;
+    nostr::block_on(nostr::publish(&write_relays(), &event))??;
     Ok(username)
 }
 
 pub fn lookup(input: &str) -> Result<Contact> {
     let username = username(input)?;
-    let relays = relays();
+    let relays = read_relays();
     let (public, hint) = fetch_account(&relays, &username)?
         .context("Conta não encontrada na rede Nostr.")?;
     if let Some(hint) = hint
@@ -197,7 +197,7 @@ pub fn create_invite(link: &str) -> Result<String> {
         serde_json::to_string(&publication)?,
         now,
     )?;
-    nostr::block_on(nostr::publish(&relays(), &event))??;
+    nostr::block_on(nostr::publish(&write_relays(), &event))??;
     Ok(keyword
         .as_bytes()
         .chunks(6)
@@ -220,7 +220,7 @@ pub fn resolve_invite(input: &str) -> Result<String> {
     );
     let token = invite_token(&keyword);
     let d_tag = format!("janjinha:invite:{token}");
-    let mut events = nostr::block_on(nostr::query(&relays(), &d_tag, 3))??;
+    let mut events = nostr::block_on(nostr::query(&read_relays(), &d_tag, 3))??;
     events.sort_by_key(|ev| std::cmp::Reverse(ev.created_at));
     let expected_tag = room_tag(&keyword);
     for ev in events {
@@ -315,7 +315,15 @@ pub fn validate_endpoint(value: &str) -> Result<url::Url> {
     Ok(url)
 }
 
-fn relays() -> Vec<String> {
+fn write_relays() -> Vec<String> {
+    relays_with_defaults(nostr::WRITE_RELAYS)
+}
+
+fn read_relays() -> Vec<String> {
+    relays_with_defaults(nostr::READ_RELAYS)
+}
+
+fn relays_with_defaults(defaults: &[&str]) -> Vec<String> {
     let mut list: Vec<String> = Vec::new();
     let custom = std::env::var("JANJINHA_NOSTR_RELAY")
         .ok()
@@ -328,7 +336,7 @@ fn relays() -> Vec<String> {
             }
         }
     }
-    for &relay in nostr::DEFAULT_RELAYS {
+    for &relay in defaults {
         if !list.iter().any(|existing| existing == relay) {
             list.push(relay.to_owned());
         }

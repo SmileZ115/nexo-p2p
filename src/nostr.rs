@@ -12,11 +12,17 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::diagnostics::Diagnostics;
 
-pub const DEFAULT_RELAYS: &[&str] = &[
+pub const WRITE_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
     "wss://nos.lol",
-    "wss://relay.primal.net",
     "wss://offchain.pub",
+];
+
+pub const READ_RELAYS: &[&str] = &[
+    "wss://relay.damus.io",
+    "wss://nos.lol",
+    "wss://offchain.pub",
+    "wss://relay.primal.net",
 ];
 
 pub const KIND_APP_DATA: u16 = 30078;
@@ -464,7 +470,7 @@ mod tests {
         )?;
         let payload = serde_json::to_string(&("EVENT", &ev))?;
         let mut ok_count = 0usize;
-        for &relay in DEFAULT_RELAYS {
+        for &relay in WRITE_RELAYS {
             let t0 = Instant::now();
             match timeout(Duration::from_secs(10), publish_one(relay, &payload, &ev.id)).await {
                 Ok(Ok(())) => {
@@ -480,7 +486,12 @@ mod tests {
                 }
             }
         }
-        println!("NOSTR_WRITE_SUMMARY published_to={ok_count}/{}", DEFAULT_RELAYS.len());
+        // Sonda de diagnóstico no relay.primal.net: kind 1 vs kind 30078.
+        let k1 = Event::signed(&key, 1, vec![], "janjinha-probe".into(), now as i64)?;
+        let k1_payload = serde_json::to_string(&("EVENT", &k1))?;
+        let k1_res = timeout(Duration::from_secs(5), publish_one("wss://relay.primal.net", &k1_payload, &k1.id)).await;
+        println!("PRIMAL_KIND1_PROBE {k1_res:?}");
+        println!("NOSTR_WRITE_SUMMARY published_to={ok_count}/{}", WRITE_RELAYS.len());
         ensure!(ok_count > 0, "Nenhum relay aceitou escrita kind 30078");
         Ok(())
     }
