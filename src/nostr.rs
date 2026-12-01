@@ -4,14 +4,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
 use futures_util::{SinkExt, StreamExt};
-use k256::schnorr::{
-    Signature, SigningKey, VerifyingKey,
-    signature::{Signer, Verifier},
-};
+use k256::schnorr::{Signature, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{runtime::Handle, task::JoinSet, time::timeout};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+use crate::diagnostics::Diagnostics;
 
 pub const DEFAULT_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
@@ -102,7 +101,11 @@ impl Event {
         let pubkey = hex_lower(&key.verifying_key().to_bytes());
         let id_bytes = event_hash(&pubkey, created_at, kind, &tags, &content)?;
         let id = hex_lower(&id_bytes);
-        let sig: Signature = key.sign(&id_bytes);
+        let mut aux = [0u8; 32];
+        crate::directory::random_bytes(&mut aux)?;
+        let sig: Signature = key
+            .sign_raw(&id_bytes, &aux)
+            .map_err(|_| anyhow!("Falha ao assinar evento Nostr."))?;
         Ok(Self {
             id,
             pubkey,
@@ -126,7 +129,7 @@ impl Event {
         let sig_bytes = decode_hex::<64>(&self.sig)?;
         let sig = Signature::try_from(sig_bytes.as_slice())
             .map_err(|_| anyhow!("Assinatura Nostr inválida."))?;
-        vk.verify(&id_bytes, &sig)
+        vk.verify_raw(&id_bytes, &sig)
             .map_err(|_| anyhow!("Assinatura Nostr rejeitada."))?;
         Ok(())
     }
@@ -157,15 +160,39 @@ fn event_hash(
 }
 
 pub async fn publish(relays: &[String], event: &Event) -> Result<()> {
+    publish_with_log(relays, event, None).await
+}
+
+pub async fn publish_with_log(
+    relays: &[String],
+    event: &Event,
+    log: Option<&Diagnostics>,
+) -> Result<()> {
     let payload = serde_json::to_string(&("EVENT", event))?;
     let event_id = event.id.clone();
     let candidates = active_relays(relays);
+    let mut tried = 0usize;
+    let mut failed = 0usize;
+    let mut latencies = Vec::<String>::new();
     let mut last_err = None;
 
     for (idx, relay) in candidates.iter().enumerate() {
+        tried += 1;
+        let t0 = Instant::now();
         match timeout(RELAY_TIMEOUT, publish_one(relay, &payload, &event_id)).await {
             Ok(Ok(())) => {
+                let ms = t0.elapsed().as_millis();
+                latencies.push(format!("{relay}:{ms}ms:ok"));
                 mark_relay_ok(relay);
+                if let Some(log) = log {
+                    log.info(
+                        "nostr_publish",
+                        format_args!(
+                            "relays_tried={tried} relays_ok=1 relays_failed={failed} published_to=1/{} latency_ms_per_relay={latencies:?}",
+                            candidates.len()
+                        ),
+                    );
+                }
                 // Replica em background para os demais relays saudáveis sem travar o chamador.
                 let rest: Vec<String> = candidates.iter().skip(idx + 1).cloned().collect();
                 if !rest.is_empty()
@@ -173,28 +200,62 @@ pub async fn publish(relays: &[String], event: &Event) -> Result<()> {
                 {
                     let payload = payload.clone();
                     let event_id = event_id.clone();
+                    let bg_log = log.cloned();
+                    let mut bg_latencies = latencies.clone();
+                    let mut bg_ok = 1usize;
+                    let mut bg_failed = failed;
+                    let total = candidates.len();
                     handle.spawn(async move {
                         for other in rest {
+                            let bt0 = Instant::now();
                             match timeout(RELAY_TIMEOUT, publish_one(&other, &payload, &event_id)).await {
-                                Ok(Ok(())) => mark_relay_ok(&other),
-                                _ => mark_relay_failed(&other),
+                                Ok(Ok(())) => {
+                                    bg_ok += 1;
+                                    bg_latencies.push(format!("{other}:{}ms:ok", bt0.elapsed().as_millis()));
+                                    mark_relay_ok(&other);
+                                }
+                                Ok(Err(_)) | Err(_) => {
+                                    bg_failed += 1;
+                                    bg_latencies.push(format!("{other}:{}ms:err", bt0.elapsed().as_millis()));
+                                    mark_relay_failed(&other);
+                                }
                             }
+                        }
+                        if let Some(log) = bg_log {
+                            log.info(
+                                "nostr_publish",
+                                format_args!(
+                                    "relays_tried={total} relays_ok={bg_ok} relays_failed={bg_failed} published_to={bg_ok}/{total} latency_ms_per_relay={bg_latencies:?}"
+                                ),
+                            );
                         }
                     });
                 }
                 return Ok(());
             }
             Ok(Err(e)) => {
+                failed += 1;
+                latencies.push(format!("{relay}:{}ms:err", t0.elapsed().as_millis()));
                 mark_relay_failed(relay);
                 last_err = Some(e);
             }
             Err(_) => {
+                failed += 1;
+                latencies.push(format!("{relay}:{}ms:timeout", t0.elapsed().as_millis()));
                 mark_relay_failed(relay);
                 last_err = Some(anyhow!("Timeout ({}s) no relay {relay}", RELAY_TIMEOUT.as_secs()));
             }
         }
     }
 
+    if let Some(log) = log {
+        log.warn(
+            "nostr_publish",
+            format_args!(
+                "relays_tried={tried} relays_ok=0 relays_failed={failed} published_to=0/{tried} latency_ms_per_relay={latencies:?}"
+            ),
+        );
+    }
     Err(anyhow!(
         "{}",
         last_err.map_or_else(
@@ -345,6 +406,46 @@ mod tests {
         let mut tampered = ev.clone();
         tampered.content = "evil".into();
         assert!(tampered.verify().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn nostr_relays_accept_kind_30078_writes() -> Result<()> {
+        let key = random_signing_key()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let ev = Event::signed(
+            &key,
+            KIND_APP_DATA,
+            vec![
+                vec!["d".into(), format!("janjinha:probe:{}", uuid::Uuid::new_v4())],
+                vec!["expiration".into(), (now + 120).to_string()],
+            ],
+            "{\"probe\":true}".into(),
+            now as i64,
+        )?;
+        let payload = serde_json::to_string(&("EVENT", &ev))?;
+        let mut ok_count = 0usize;
+        for &relay in DEFAULT_RELAYS {
+            let t0 = Instant::now();
+            match timeout(RELAY_TIMEOUT, publish_one(relay, &payload, &ev.id)).await {
+                Ok(Ok(())) => {
+                    ok_count += 1;
+                    println!("RELAY_OK {relay} latency_ms={}", t0.elapsed().as_millis());
+                }
+                Ok(Err(e)) => {
+                    println!("RELAY_ERR {relay} latency_ms={} err={e:#}", t0.elapsed().as_millis());
+                }
+                Err(_) => {
+                    println!("RELAY_TIMEOUT {relay} latency_ms={}", t0.elapsed().as_millis());
+                }
+            }
+        }
+        println!("NOSTR_WRITE_SUMMARY published_to={ok_count}/{}", DEFAULT_RELAYS.len());
+        ensure!(ok_count > 0, "Nenhum relay aceitou escrita kind 30078");
         Ok(())
     }
 }
