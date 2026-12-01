@@ -1119,16 +1119,23 @@ impl Rooms {
                             && attempt < MAX_RECONNECT_ATTEMPTS
                         {
                             let wait_secs = (1u64 << attempt.min(4)).min(15);
+                            let jitter_ms = (std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .subsec_nanos()
+                                % 1500) as u64;
                             self.host.log.warn(
                                 "sala",
                                 format_args!(
-                                    "Reconexão falhou · nova tentativa em {wait_secs}s ({attempt}/{MAX_RECONNECT_ATTEMPTS})"
+                                    "Reconexão falhou · nova tentativa em {wait_secs}s (+{jitter_ms}ms jitter) ({attempt}/{MAX_RECONNECT_ATTEMPTS})"
                                 ),
                             );
                             self.reconnect = Some(ReconnectState {
                                 target,
                                 attempt,
-                                next_at: Instant::now() + Duration::from_secs(wait_secs),
+                                next_at: Instant::now()
+                                    + Duration::from_secs(wait_secs)
+                                    + Duration::from_millis(jitter_ms),
                             });
                             self.error = Some(format!(
                                 "Conexão com a sala perdida · tentando novamente em {wait_secs}s..."

@@ -574,6 +574,7 @@ impl Publisher {
         });
 
         let kf_ctrl = self.keyframe_trigger.clone();
+        let mut last_kf_ctrl = Instant::now() - Duration::from_secs(1);
         loop {
             tokio::select! {
                 _ = stop_rx.changed() => {
@@ -584,7 +585,10 @@ impl Publisher {
                 msg = read_control(&mut ctrl_recv) => {
                     match msg {
                         Ok(ControlMsg::RequestKeyframe) => {
-                            (kf_ctrl)();
+                            if last_kf_ctrl.elapsed() >= Duration::from_millis(300) {
+                                last_kf_ctrl = Instant::now();
+                                (kf_ctrl)();
+                            }
                         }
                         Ok(ControlMsg::Telemetry {
                             decoded_fps,
@@ -594,7 +598,10 @@ impl Publisher {
                             dropped_groups,
                             request_keyframe,
                         }) => {
-                            if request_keyframe || buffer_ms > BUFFER_KEYFRAME_THRESHOLD_MS {
+                            if (request_keyframe || buffer_ms > BUFFER_KEYFRAME_THRESHOLD_MS)
+                                && last_kf_ctrl.elapsed() >= Duration::from_millis(300)
+                            {
+                                last_kf_ctrl = Instant::now();
                                 (kf_ctrl)();
                             }
                             let rtt_ms = conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0);
