@@ -991,7 +991,7 @@ mod pcc_tests {
 
         // Any loss resets back to 10s hysteresis.
         controller.last_update -= Duration::from_secs(3);
-        let _ = controller.adjust_pcc(1, 1, Some(0.05), Some(40.0), false, false, Some(30), 30);
+        let _ = controller.adjust_pcc(1, 1, Some(0.01), Some(40.0), false, false, Some(30), 30);
         controller.clean_since = Some(Instant::now() - Duration::from_secs(6));
         controller.last_update -= Duration::from_secs(3);
         assert!(

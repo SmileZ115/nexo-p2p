@@ -1,5 +1,11 @@
 # Changelog
 
+## Janjinha 0.22.9
+
+- **Correção de build `--locked` e testes:** sincronizado `Cargo.lock` com a versão do `Cargo.toml` (corrigindo a falha do `cargo build --release --locked` no GitHub Actions Linux e Windows), corrigido o teste `pcc_uses_10s_after_drop_then_5s_for_consecutive_recovery_steps` e adicionado skip limpo nos testes opcionais de GStreamer quando `jpegenc`/`vp8enc` não estão instalados no host local.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.8
 
 - **Slow-start na Internet (`4500 kb/s`) e recuperação em `5s` por degrau consecutivo:** transmissões fora da LAN agora iniciam em `4500 kb/s` (evitando saturar a fila QUIC/relay com picos de `8000 kb/s` na entrada) e escalam conforme a rede responde; após a primeira janela limpa de `10s`, os degraus consecutivos de subida do PCC passam a usar `5s`, reduzindo pela metade o tempo de retorno para `720p30+`.

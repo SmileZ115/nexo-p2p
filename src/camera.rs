@@ -259,6 +259,10 @@ impl Drop for Feed {
 #[test]
 fn a_camera_can_feed_two_overlapping_captures() -> Result<()> {
     gst::init()?;
+    if gst::ElementFactory::find("jpegenc").is_none() {
+        eprintln!("skipping a_camera_can_feed_two_overlapping_captures: jpegenc not found");
+        return Ok(());
+    }
     let source = gst::parse::bin_from_description("videotestsrc is-live=true ! jpegenc", true)?;
     let caps = "image/jpeg,width=160,height=90,framerate=30/1".parse::<gst::Caps>()?;
     let camera = Feed::from_source(source.upcast(), caps, Effects::default())?;

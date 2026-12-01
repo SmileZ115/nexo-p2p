@@ -197,9 +197,13 @@ async fn gstreamer_moq_in_process_pipeline() -> Result<()> {
     };
 
     gst::init()?;
+    let real_capture = std::env::var_os("JANJINHA_TEST_REAL_CAPTURE").is_some();
+    if !real_capture && gst::ElementFactory::find("vp8enc").is_none() {
+        eprintln!("skipping gstreamer_moq_in_process_pipeline: vp8enc not found");
+        return Ok(());
+    }
     crate::moq::init_runtime(tokio::runtime::Handle::current());
     let log = Diagnostics::default();
-    let real_capture = std::env::var_os("JANJINHA_TEST_REAL_CAPTURE").is_some();
     let display = display::list(!real_capture).remove(0);
     let source = Capture::prepare(display, None, &log).await?;
     let preset = PRESETS[0];
