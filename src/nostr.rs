@@ -159,6 +159,25 @@ fn event_hash(
     Ok(hasher.finalize().into())
 }
 
+fn classify_relay_error(err: &anyhow::Error) -> &'static str {
+    let text = err.to_string().to_ascii_lowercase();
+    for code in [
+        "auth-required",
+        "restricted",
+        "invalid",
+        "rate-limited",
+        "blocked",
+        "duplicate",
+        "pow",
+        "notice",
+    ] {
+        if text.contains(code) {
+            return code;
+        }
+    }
+    "err"
+}
+
 pub async fn publish(relays: &[String], event: &Event) -> Result<()> {
     publish_with_log(relays, event, None).await
 }
@@ -182,7 +201,7 @@ pub async fn publish_with_log(
         match timeout(RELAY_TIMEOUT, publish_one(relay, &payload, &event_id)).await {
             Ok(Ok(())) => {
                 let ms = t0.elapsed().as_millis();
-                latencies.push(format!("{relay}:{ms}ms:ok"));
+                latencies.push(format!("{relay}:{ms}ms:OK"));
                 mark_relay_ok(relay);
                 if let Some(log) = log {
                     log.info(
@@ -211,12 +230,18 @@ pub async fn publish_with_log(
                             match timeout(RELAY_TIMEOUT, publish_one(&other, &payload, &event_id)).await {
                                 Ok(Ok(())) => {
                                     bg_ok += 1;
-                                    bg_latencies.push(format!("{other}:{}ms:ok", bt0.elapsed().as_millis()));
+                                    bg_latencies.push(format!("{other}:{}ms:OK", bt0.elapsed().as_millis()));
                                     mark_relay_ok(&other);
                                 }
-                                Ok(Err(_)) | Err(_) => {
+                                Ok(Err(e)) => {
                                     bg_failed += 1;
-                                    bg_latencies.push(format!("{other}:{}ms:err", bt0.elapsed().as_millis()));
+                                    let code = classify_relay_error(&e);
+                                    bg_latencies.push(format!("{other}:{}ms:{code}", bt0.elapsed().as_millis()));
+                                    mark_relay_failed(&other);
+                                }
+                                Err(_) => {
+                                    bg_failed += 1;
+                                    bg_latencies.push(format!("{other}:{}ms:timeout", bt0.elapsed().as_millis()));
                                     mark_relay_failed(&other);
                                 }
                             }
@@ -235,7 +260,8 @@ pub async fn publish_with_log(
             }
             Ok(Err(e)) => {
                 failed += 1;
-                latencies.push(format!("{relay}:{}ms:err", t0.elapsed().as_millis()));
+                let code = classify_relay_error(&e);
+                latencies.push(format!("{relay}:{}ms:{code}", t0.elapsed().as_millis()));
                 mark_relay_failed(relay);
                 last_err = Some(e);
             }
@@ -291,6 +317,15 @@ async fn publish_one(relay: &str, payload: &str, event_id: &str) -> Result<()> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("rejeitado pelo relay");
             return Err(anyhow!("{reason}"));
+        }
+        if arr.first().and_then(|v| v.as_str()) == Some("AUTH") {
+            let _ = ws.close(None).await;
+            return Err(anyhow!("auth-required: relay solicitou NIP-42 AUTH"));
+        }
+        if arr.first().and_then(|v| v.as_str()) == Some("NOTICE") {
+            let notice = arr.get(1).and_then(|v| v.as_str()).unwrap_or("notice");
+            let _ = ws.close(None).await;
+            return Err(anyhow!("notice: {notice}"));
         }
     }
     Err(anyhow!("Relay encerrou antes de confirmar"))
@@ -431,16 +466,17 @@ mod tests {
         let mut ok_count = 0usize;
         for &relay in DEFAULT_RELAYS {
             let t0 = Instant::now();
-            match timeout(RELAY_TIMEOUT, publish_one(relay, &payload, &ev.id)).await {
+            match timeout(Duration::from_secs(10), publish_one(relay, &payload, &ev.id)).await {
                 Ok(Ok(())) => {
                     ok_count += 1;
-                    println!("RELAY_OK {relay} latency_ms={}", t0.elapsed().as_millis());
+                    println!("RELAY_OK {relay} latency_ms={} status=OK", t0.elapsed().as_millis());
                 }
                 Ok(Err(e)) => {
-                    println!("RELAY_ERR {relay} latency_ms={} err={e:#}", t0.elapsed().as_millis());
+                    let code = classify_relay_error(&e);
+                    println!("RELAY_ERR {relay} latency_ms={} status={code} err={e:#}", t0.elapsed().as_millis());
                 }
                 Err(_) => {
-                    println!("RELAY_TIMEOUT {relay} latency_ms={}", t0.elapsed().as_millis());
+                    println!("RELAY_TIMEOUT {relay} latency_ms={} status=timeout", t0.elapsed().as_millis());
                 }
             }
         }
