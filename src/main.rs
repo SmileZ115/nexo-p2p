@@ -295,18 +295,27 @@ fn run(log: Diagnostics, preferences: Preferences) -> Result<()> {
         display::enable_dpi_awareness();
         media::configure_portable_runtime()?;
     }
+    if std::env::var_os("GST_DEBUG").is_none()
+        && let Some(level) = std::env::var_os("JANJINHA_GST_DEBUG").filter(|v| !v.is_empty())
+    {
+        // Executed before gst::init() spawns GStreamer threads.
+        unsafe {
+            std::env::set_var("GST_DEBUG", level);
+        }
+    }
     gst::init().context("Falha ao iniciar o GStreamer")?;
     let (major, minor, micro, _) = gst::version();
+    let gst_debug = std::env::var("GST_DEBUG").ok().filter(|v| !v.trim().is_empty());
     log.environment(
         "ambiente",
         format_args!(
-            "GStreamer {major}.{minor}.{micro} · rede={} · mídia={}",
-            if options.lan { "LAN" } else { "P2P com STUN" },
+            "GStreamer {major}.{minor}.{micro} · transporte=MoQ/Iroh · mídia={}{}",
             if options.test_pattern {
                 "sintética"
             } else {
                 "desktop"
             },
+            gst_debug.map_or_else(String::new, |d| format!(" · GST_DEBUG={d}")),
         ),
     );
     media::record_runtime(&log);

@@ -991,3 +991,121 @@ pub fn spawn_subscriber(
 
     Ok(state)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    fn process_cpu_ms() -> f64 {
+        let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } == 0 {
+            let u = unsafe { usage.assume_init() };
+            let user = u.ru_utime.tv_sec as f64 * 1000.0 + u.ru_utime.tv_usec as f64 / 1000.0;
+            let sys = u.ru_stime.tv_sec as f64 * 1000.0 + u.ru_stime.tv_usec as f64 / 1000.0;
+            user + sys
+        } else {
+            0.0
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn process_cpu_ms() -> f64 {
+        0.0
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn in_process_moq_loopback_baseline() -> Result<()> {
+        init_runtime(Handle::current());
+        let log = Diagnostics::default();
+        let kf_count = Arc::new(AtomicU64::new(0));
+        let kf_clone = kf_count.clone();
+        let pub_log = log.clone();
+        let publisher = tokio::task::spawn_blocking(move || {
+            Publisher::start(
+                Uuid::new_v4(),
+                true,
+                "H264".into(),
+                1920,
+                1080,
+                60,
+                true,
+                pub_log,
+                Arc::new(move || {
+                    kf_clone.fetch_add(1, Relaxed);
+                }),
+            )
+        })
+        .await??;
+
+        let offer = publisher.create_invite(4)?;
+        let recv_video = Arc::new(AtomicU64::new(0));
+        let recv_audio = Arc::new(AtomicU64::new(0));
+        let first_frame_ms = Arc::new(Mutex::new(None::<f64>));
+        let t0 = Instant::now();
+        let cpu0 = process_cpu_ms();
+
+        let rv = recv_video.clone();
+        let ra = recv_audio.clone();
+        let ff = first_frame_ms.clone();
+        let net: metrics::SharedNetwork = Default::default();
+        let sub = spawn_subscriber(
+            offer,
+            true,
+            "Loopback".into(),
+            log,
+            net.clone(),
+            SubscriberCallbacks {
+                on_video: Arc::new(move |_, _, _| {
+                    if let Ok(mut slot) = ff.lock() {
+                        if slot.is_none() {
+                            *slot = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                    rv.fetch_add(1, Relaxed);
+                }),
+                on_audio: Arc::new(move |_, _| {
+                    ra.fetch_add(1, Relaxed);
+                }),
+            },
+        )?;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sub.conn_state() != ConnState::Connected {
+            ensure!(Instant::now() < deadline, "MoQ loopback did not connect");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let connect_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let send_start = Instant::now();
+        let video_payload = vec![0xABu8; 8 * 1024];
+        let audio_payload = vec![0xCDu8; 160];
+        for i in 0..60u64 {
+            publisher.push_video(i * 16, i % 30 == 0, video_payload.clone());
+            if i % 6 != 5 {
+                publisher.push_audio(i * 20, audio_payload.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(16)).await;
+        }
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while recv_video.load(Relaxed) < 60 && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let total_elapsed = send_start.elapsed().as_secs_f64();
+        let cpu_delta_ms = process_cpu_ms() - cpu0;
+        let v_got = recv_video.load(Relaxed);
+        let a_got = recv_audio.load(Relaxed);
+        let rtt = net.lock().unwrap().video.rtt_ms;
+        let fps = v_got as f64 / total_elapsed;
+        let cpu_pct = (cpu_delta_ms / (t0.elapsed().as_secs_f64() * 1000.0)) * 100.0;
+        let ff_ms = first_frame_ms.lock().unwrap().unwrap_or(0.0);
+
+        println!(
+            "BASELINE_MOQ_LOOPBACK connect_ms={connect_ms:.2} first_frame_ms={ff_ms:.2} video_frames={v_got}/60 audio_frames={a_got}/50 fps={fps:.1} rtt_ms={rtt:?} cpu_ms={cpu_delta_ms:.2} cpu_pct={cpu_pct:.1}%"
+        );
+        assert_eq!(v_got, 60);
+        assert_eq!(a_got, 50);
+        Ok(())
+    }
+}

@@ -31,6 +31,7 @@ struct Log {
 struct DiskLog {
     path: PathBuf,
     file: File,
+    jsonl: File,
     bytes: u64,
 }
 
@@ -130,10 +131,19 @@ impl Diagnostics {
     ) {
         let time =
             DateTime::<Utc>::from(SystemTime::now()).to_rfc3339_opts(SecondsFormat::Millis, true);
+        let detail_text = detail.to_string();
         let entry = match &self.1 {
-            Some(scope) => format!("{time} {level} [{event}] {scope} · {detail}"),
-            None => format!("{time} {level} [{event}] {detail}"),
+            Some(scope) => format!("{time} {level} [{event}] {scope} · {detail_text}"),
+            None => format!("{time} {level} [{event}] {detail_text}"),
         };
+        let json_line = serde_json::json!({
+            "ts": time,
+            "level": level,
+            "event": event,
+            "scope": self.1.as_deref(),
+            "detail": detail_text,
+        })
+        .to_string();
         let mut log = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if environment {
             log.environment.push(entry.clone());
@@ -142,7 +152,10 @@ impl Diagnostics {
             log.recent.pop_front();
         }
         if let Some(disk) = &mut log.disk {
-            if disk.write(&entry).is_err() || (flush && disk.file.flush().is_err()) {
+            if disk.write(&entry).is_err()
+                || disk.write_json(&json_line).is_err()
+                || (flush && (disk.file.flush().is_err() || disk.jsonl.flush().is_err()))
+            {
                 log.disk = None;
             }
         }
@@ -241,9 +254,14 @@ impl DiskLog {
             .create_new(true)
             .write(true)
             .open(&path)?;
+        let jsonl = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path.with_extension("jsonl"))?;
         Ok(Self {
             path,
             file,
+            jsonl,
             bytes: 0,
         })
     }
@@ -253,11 +271,16 @@ impl DiskLog {
             // Copy before truncating so the same open-file behavior works on Windows.
             fs::copy(&self.path, self.path.with_extension("log.1"))?;
             self.file = File::create(&self.path)?;
+            self.jsonl = File::create(self.path.with_extension("jsonl"))?;
             self.bytes = 0;
         }
         writeln!(self.file, "{entry}")?;
         self.bytes += entry.len() as u64 + 1;
         Ok(())
+    }
+
+    fn write_json(&mut self, line: &str) -> std::io::Result<()> {
+        writeln!(self.jsonl, "{line}")
     }
 }
 
@@ -302,7 +325,9 @@ fn prune_old_logs(dir: &Path, current_name: &str) {
             .metadata()
             .and_then(|meta| meta.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        if name.starts_with("janjinha-") && (name.ends_with(".log") || name.ends_with(".log.1")) {
+        if name.starts_with("janjinha-")
+            && (name.ends_with(".log") || name.ends_with(".log.1") || name.ends_with(".jsonl"))
+        {
             logs.push((modified, path));
         } else if name.starts_with("relatorio-janjinha-") && name.ends_with(".txt") {
             reports.push((modified, path));
