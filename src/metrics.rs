@@ -212,8 +212,8 @@ pub struct Link {
     pub late: Option<u64>,
     pub nack: Option<u32>,
     pub pli: Option<u32>,
-    packets: Option<u64>,
-    bytes: Option<u64>,
+    pub packets: Option<u64>,
+    pub bytes: Option<u64>,
 }
 
 #[derive(Clone, Copy, Default)]

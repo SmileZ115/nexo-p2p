@@ -1,5 +1,15 @@
 # Changelog
 
+## Janjinha 0.22.0
+
+- **Novo transporte MoQ sobre Iroh QUIC:** substituído o WebRTC por Media over QUIC (MoQ) usando o Iroh como camada P2P com fallback automático via relay HTTPS/WebSocket — eliminando configurações de STUN/TURN e quedas de ICE.
+- **Priorização áudio > vídeo e fim do vídeo derretido:** áudio Opus trafega em streams QUIC de prioridade máxima separados do vídeo; o vídeo usa 1 stream por GOP com descarte limpo de grupos atrasados e keyframe sob demanda via telemetria.
+- **Controle de congestionamento PCC:** ajuste contínuo de bitrate baseado em função de utilidade (taxa de entrega, gradiente de RTT e descarte de grupos MoQ) antes de saturar filas.
+- **Diretório descentralizado via Nostr:** registro de `@username` e convites criptografados por palavra-chave agora usam relays Nostr (NIP-78 / Schnorr), eliminando o servidor centralizado.
+- **Captura Windows via `scap`:** captura nativa por `Windows.Graphics.Capture` via `scap` com fallback automático para `d3d11screencapturesrc`.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.21.6
 
 - **Correção definitiva do vídeo "derretendo" após perda de pacotes:** adicionada emissão periódica garantida de quadros-chave (IDR com SPS/PPS) a cada 4 segundos (ou a cada 2 segundos quando há perda de pacotes), corrigindo drivers de GPU no Windows (`amfh264enc` / `mfh264enc`) que ignoravam `gop-size` em modo `low-latency` e ficavam minutos sem enviar nenhum quadro-chave.

@@ -10,15 +10,11 @@ use anyhow::{Context, Result, bail};
 use eframe::egui;
 use gst::prelude::*;
 use gst_video::prelude::*;
-use gst_webrtc::{
-    WebRTCICEConnectionState, WebRTCKind, WebRTCPeerConnectionState, WebRTCRTPTransceiver,
-    WebRTCSDPType, WebRTCSessionDescription,
-};
 
 use crate::{
     diagnostics::Diagnostics,
-    media::{self, rtc_request},
     metrics,
+    moq::{self, ConnState, MoqAnswer, MoqOffer, SubscriberCallbacks, SubscriberState},
     signal::{Kind, Signal},
 };
 
@@ -100,10 +96,10 @@ impl AudioOutput {
 
 pub struct Viewer {
     pipeline: gst::Pipeline,
-    rtc: gst::Element,
+    subscriber: Arc<SubscriberState>,
     playback: Arc<Playback>,
     id: String,
-    last_state: Option<(WebRTCPeerConnectionState, WebRTCICEConnectionState)>,
+    last_state: Option<ConnState>,
     last_stats: Instant,
     video_waiting_since: Option<Instant>,
     disconnected_since: Option<Instant>,
@@ -190,7 +186,7 @@ fn playout_buffer_grows_with_jitter_and_recovers_gradually() {
 
 #[cfg(test)]
 #[tokio::test]
-async fn vp8_receiver_decodes_video_over_webrtc() -> Result<()> {
+async fn vp8_receiver_decodes_video_over_moq() -> Result<()> {
     use crate::{
         capture::Capture,
         display,
@@ -256,68 +252,60 @@ impl Viewer {
         ui: egui::Context,
         log: Diagnostics,
     ) -> Result<(Self, String)> {
-        let sdp = gst_sdp::SDPMessage::parse_buffer(signal.sdp.as_bytes())
-            .context("O convite contém dados de conexão inválidos.")?;
-        let has_audio = sdp.medias().any(|media| media.media() == Some("audio"));
-        let description = WebRTCSessionDescription::new(WebRTCSDPType::Offer, sdp);
+        let offer: MoqOffer = serde_json::from_str(&signal.sdp)
+            .context("O convite contém dados de conexão MoQ inválidos.")?;
+        let has_audio = offer.has_audio;
+        let codec = offer.codec.clone();
         let pipeline = gst::Pipeline::builder().name("viewer").build();
         let playout = Playout::new(signal.lan);
-        let rtc = gst::ElementFactory::make("webrtcbin")
-            .property_from_str("bundle-policy", "max-bundle")
-            .property("latency", playout.latency)
-            .build()?;
-        if let Some(rtpbin) = rtc
-            .downcast_ref::<gst::Bin>()
-            .and_then(|bin| bin.by_name("rtpbin"))
-        {
-            rtpbin.set_property("drop-on-latency", signal.lan);
-        }
-        // The viewer starts ICE before the answer has been pasted on the host.
-        // Keep the libnice agent available during that manual exchange.
-        let ice = rtc.property::<gst::glib::Object>("ice-agent");
-        if ice.has_property("agent") {
-            let agent = ice.property::<gst::glib::Object>("agent");
-            if agent.has_property("idle-timeout") {
-                agent.set_property("idle-timeout", 60_000_u32);
-            }
-        }
-        media::configure_ice(&rtc, signal.lan, &log);
-        pipeline.add(&rtc)?;
-
         let playback = Arc::new(Playback::default());
-        let weak = pipeline.downgrade();
-        let output = playback.clone();
         let id = signal.id.simple().to_string()[..8].to_owned();
-        let receive_log = log.clone();
-        let peer = id.clone();
-        rtc.connect("on-new-transceiver", false, |values| {
-            if let Ok(media) = values[1].get::<WebRTCRTPTransceiver>()
-                && media.kind() != WebRTCKind::Audio
-            {
-                media.set_property("do-nack", true);
-            }
-            None
-        });
-        rtc.connect_pad_added(move |_, pad| {
-            if pad.direction() != gst::PadDirection::Src {
-                return;
-            }
-            if let Some(pipeline) = weak.upgrade() {
-                if let Err(error) = attach(&pipeline, pad, &output, &ui, &receive_log, &peer) {
-                    receive_log.warn(
-                        "recepção",
-                        format_args!(
-                            "amigo={peer} · conexão de {} ao receptor: {error:#}",
-                            pad.name(),
-                        ),
-                    );
-                    *output.error.lock().unwrap() = Some(format!("{error:#}"));
-                }
-            }
-        });
+        let network: metrics::SharedNetwork = Default::default();
+
+        let (video_src, audio_src) =
+            build_playback_branches(&pipeline, &codec, has_audio, &playback, &ui, &log, &id)?;
+
+        let v_src = video_src.clone();
+        let v_pb = playback.clone();
+        let a_src = audio_src.clone();
+
+        let subscriber = moq::spawn_subscriber(
+            offer,
+            signal.lan,
+            nick.clone(),
+            log.clone(),
+            network.clone(),
+            SubscriberCallbacks {
+                on_video: Arc::new(move |pts_ms, keyframe, payload| {
+                    v_pb.compressed_frames.fetch_add(1, Relaxed);
+                    if keyframe {
+                        v_pb.keyframes.fetch_add(1, Relaxed);
+                    }
+                    let mut buf = gst::Buffer::from_mut_slice(payload);
+                    {
+                        let buf_ref = buf.get_mut().unwrap();
+                        buf_ref.set_pts(gst::ClockTime::from_mseconds(pts_ms));
+                        if !keyframe {
+                            buf_ref.set_flags(gst::BufferFlags::DELTA_UNIT);
+                        }
+                    }
+                    let _ = v_src.push_buffer(buf);
+                }),
+                on_audio: Arc::new(move |pts_ms, payload| {
+                    if let Some(src) = &a_src {
+                        let mut buf = gst::Buffer::from_mut_slice(payload);
+                        buf.get_mut()
+                            .unwrap()
+                            .set_pts(gst::ClockTime::from_mseconds(pts_ms));
+                        let _ = src.push_buffer(buf);
+                    }
+                }),
+            },
+        )?;
+
         let mut viewer = Self {
             pipeline,
-            rtc,
+            subscriber,
             playback,
             id,
             last_state: None,
@@ -331,34 +319,22 @@ impl Viewer {
             audio_buffers: 0,
             audio_dbfs: None,
             skipped_frames: 0,
-            network: Default::default(),
+            network,
             playout,
         };
         viewer.log.info(
-            "recepção",
+            "moq",
             format_args!(
-                "amigo={} buffer WebRTC inicial={} ms · áudio negociado={has_audio}",
-                viewer.id, viewer.playout.latency,
+                "amigo={} iniciando conexão QUIC/MoQ · codec={codec} · áudio={has_audio}",
+                viewer.id,
             ),
         );
         viewer.pipeline.set_state(gst::State::Playing)?;
-        metrics::report_candidates(
-            "convite recebido",
-            &viewer.id,
-            &signal.sdp,
-            signal.lan,
-            &viewer.log,
-        );
-        rtc_request(&viewer.rtc, "set-remote-description", &description)?;
-        let reply = rtc_request(&viewer.rtc, "create-answer", &None::<gst::Structure>)?
-            .context("O WebRTC não gerou a resposta.")?;
-        let answer = reply.get::<WebRTCSessionDescription>("answer")?;
-        rtc_request(&viewer.rtc, "set-local-description", &answer)?;
-        let sdp = media::local_sdp(&viewer.rtc, signal.lan)?;
-        metrics::report_candidates("resposta", &viewer.id, &sdp, signal.lan, &viewer.log);
         let code = Signal {
             kind: Kind::Answer,
-            sdp,
+            sdp: serde_json::to_string(&MoqAnswer {
+                viewer_id: signal.id,
+            })?,
             nick: Some(nick),
             ..signal
         }
@@ -443,9 +419,7 @@ impl Viewer {
     }
 
     pub fn receiving_video(&self) -> bool {
-        self.rtc
-            .property::<WebRTCPeerConnectionState>("connection-state")
-            == WebRTCPeerConnectionState::Connected
+        self.subscriber.conn_state() == ConnState::Connected
             && self
                 .playback
                 .last_video_frame
@@ -456,23 +430,18 @@ impl Viewer {
     }
 
     pub fn state(&self) -> &'static str {
-        use WebRTCPeerConnectionState::*;
-        match self
-            .rtc
-            .property::<WebRTCPeerConnectionState>("connection-state")
-        {
-            Connected
+        match self.subscriber.conn_state() {
+            ConnState::Connected
                 if self
                     .video_waiting_since
                     .is_some_and(|time| time.elapsed() >= Duration::from_secs(3)) =>
             {
                 "Conectado · aguardando imagem"
             }
-            Connected => "Conectado",
-            Connecting => "Conectando…",
-            Disconnected => "Conexão interrompida",
-            Failed | Closed => "Conexão encerrada",
-            _ => "Aguardando o transmissor aceitar a resposta",
+            ConnState::Connected => "Conectado",
+            ConnState::Connecting => "Conectando…",
+            ConnState::Disconnected => "Conexão interrompida",
+            ConnState::Failed => "Conexão encerrada",
         }
     }
 
@@ -533,37 +502,24 @@ impl Viewer {
                 });
             }
         }
-        let state = self
-            .rtc
-            .property::<WebRTCPeerConnectionState>("connection-state");
-        let ice = self
-            .rtc
-            .property::<WebRTCICEConnectionState>("ice-connection-state");
-        if self.last_state != Some((state, ice)) {
-            if state == WebRTCPeerConnectionState::Connected
-                && self
-                    .last_state
-                    .is_none_or(|(previous, _)| previous != state)
-            {
+        if let Some(error) = self.subscriber.error.lock().unwrap().take() {
+            bail!("{error}");
+        }
+        let state = self.subscriber.conn_state();
+        if self.last_state != Some(state) {
+            if state == ConnState::Connected {
                 self.last_stats = Instant::now();
             }
             self.log.info(
-                "webrtc",
-                format_args!("amigo={} recepção={state:?} · ICE={ice:?}", self.id),
+                "moq",
+                format_args!("amigo={} recepção={}", self.id, state.label()),
             );
-            self.last_state = Some((state, ice));
+            self.last_state = Some(state);
         }
-        if ice == WebRTCICEConnectionState::Failed
-            || matches!(
-                state,
-                WebRTCPeerConnectionState::Failed | WebRTCPeerConnectionState::Closed
-            )
-        {
-            bail!(
-                "A conexão de mídia (ICE) falhou. Se a rede bloquear a conexão direta, configure TURN."
-            );
+        if state == ConnState::Failed {
+            bail!("A conexão MoQ/Iroh falhou.");
         }
-        if state == WebRTCPeerConnectionState::Connected {
+        if state == ConnState::Connected {
             self.disconnected_since = None;
         } else if self
             .disconnected_since
@@ -574,11 +530,12 @@ impl Viewer {
             self.log.warn(
                 "recepção",
                 format_args!(
-                    "amigo={} · tempo limite da mídia · estado={state:?} · ICE={ice:?}",
-                    self.id
+                    "amigo={} · tempo limite da mídia · estado={}",
+                    self.id,
+                    state.label()
                 ),
             );
-            bail!("A mídia não conectou em 35 segundos. Confira a rede ou configure TURN.");
+            bail!("A mídia MoQ não conectou em 35 segundos.");
         }
         let latency = self
             .network
@@ -586,17 +543,10 @@ impl Viewer {
             .ok()
             .and_then(|network| self.playout.adjust(*network));
         if let Some(latency) = latency {
-            self.rtc.set_property("latency", latency);
-            self.pipeline.call_async(|pipeline| {
-                let _ = pipeline.recalculate_latency();
-            });
-            self.log.info(
-                "recepção",
-                format_args!("amigo={} buffer WebRTC ajustado para {latency} ms", self.id,),
-            );
+            self.subscriber.buffer_ms.store(latency, Relaxed);
         }
         let elapsed = self.last_stats.elapsed();
-        if elapsed >= Duration::from_secs(3) && state == WebRTCPeerConnectionState::Connected {
+        if elapsed >= Duration::from_secs(3) && state == ConnState::Connected {
             let count = self.playback.frames.swap(0, Relaxed);
             let compressed = self.playback.compressed_frames.swap(0, Relaxed);
             let keys = self.playback.keyframes.swap(0, Relaxed);
@@ -609,36 +559,25 @@ impl Viewer {
             if count == 0 || video_loss >= 0.02 {
                 if count == 0 {
                     self.video_waiting_since.get_or_insert(self.last_stats);
+                    self.log.warn(
+                        "recepção",
+                        format_args!(
+                            "amigo={} · sem quadros decodificados · quadros MoQ={compressed} · quadros-chave={keys} · solicitando keyframe",
+                            self.id,
+                        ),
+                    );
                 } else {
                     self.video_waiting_since = None;
                 }
-                let feedback = self
-                    .playback
-                    .video_feedback
-                    .try_lock()
-                    .ok()
-                    .and_then(|pad| pad.clone());
-                if let Some(pad) = feedback {
-                    let requested = pad.push_event(
-                        gst_video::UpstreamForceKeyUnitEvent::builder()
-                            .all_headers(true)
-                            .build(),
-                    );
-                    if count == 0 {
-                        self.log.warn(
-                            "recepção",
-                            format_args!(
-                                "amigo={} · sem quadros decodificados · quadros após RTP={compressed} · quadros-chave={keys} · pedido de quadro-chave aceito={requested}",
-                                self.id,
-                            ),
-                        );
-                    }
-                }
+                self.subscriber.request_keyframe();
             } else {
                 self.video_waiting_since = None;
             }
             let rate = |count| (count as f64 / elapsed.as_secs_f64()).round() as u64;
             self.fps = rate(count);
+            self.subscriber
+                .decoded_fps
+                .store(self.fps as u32, Relaxed);
             self.render_fps = rate(self.playback.rendered.swap(0, Relaxed));
             let audio = self.playback.audio.swap(0, Relaxed);
             self.audio_buffers = audio;
@@ -661,16 +600,9 @@ impl Viewer {
             self.log.info(
                 "recepção",
                 format_args!(
-                    "amigo={} · vídeo={width}×{height} a {} fps · após RTP={compressed} quadros ({keys} quadros-chave) · interface={} fps · quadros substituídos={} · fila de vídeo cheia={video_overruns} · áudio={audio} buffers · fila de áudio cheia={audio_overruns} · nível={level}",
+                    "amigo={} · vídeo={width}×{height} a {} fps · MoQ={compressed} quadros ({keys} quadros-chave) · interface={} fps · quadros substituídos={} · fila de vídeo cheia={video_overruns} · áudio={audio} buffers · fila de áudio cheia={audio_overruns} · nível={level}",
                     self.id, self.fps, self.render_fps, self.skipped_frames,
                 ),
-            );
-            metrics::poll_network(
-                &self.rtc,
-                self.id.clone(),
-                self.log.clone(),
-                self.network.clone(),
-                true,
             );
             self.last_stats = Instant::now();
         }
@@ -693,7 +625,7 @@ fn audio_branch(sink: &str) -> String {
     // volume so the device can negotiate its own mix format and sample rate.
     format!(
         "queue name=playback_audio_queue max-size-buffers=32 max-size-bytes=0 max-size-time=320000000 leaky=downstream ! \
-         rtpopusdepay ! opusdec plc=true use-inband-fec=true ! volume name=playback_volume ! audioconvert ! audioresample ! {sink}"
+         opusparse ! opusdec plc=true use-inband-fec=true ! volume name=playback_volume ! audioconvert ! audioresample ! {sink}"
     )
 }
 
@@ -706,7 +638,7 @@ fn playback_audio_negotiates_the_output_device_format() -> Result<()> {
     );
     let pipeline = gst::parse::launch(&format!(
         "audiotestsrc is-live=true num-buffers=24 samplesperbuffer=480 ! \
-         audio/x-raw,format=S16LE,rate=48000,channels=2 ! opusenc frame-size=10 ! rtpopuspay ! {audio}"
+         audio/x-raw,format=S16LE,rate=48000,channels=2 ! opusenc frame-size=10 ! {audio}"
     ))?
     .downcast::<gst::Pipeline>()
     .expect("audio playback test pipeline");
@@ -744,112 +676,97 @@ fn playback_audio_negotiates_the_output_device_format() -> Result<()> {
     result
 }
 
-fn attach(
+fn build_playback_branches(
     pipeline: &gst::Pipeline,
-    pad: &gst::Pad,
+    codec: &str,
+    has_audio: bool,
+    output: &Arc<Playback>,
+    ui: &egui::Context,
+    log: &Diagnostics,
+    peer: &str,
+) -> Result<(gst_app::AppSrc, Option<gst_app::AppSrc>)> {
+    let (decode, decoder_name) = match codec {
+        "VP8" => ("vp8dec", "vp8dec"),
+        "H264"
+            if cfg!(windows)
+                && gst::ElementFactory::find("d3d11h264dec").is_some()
+                && gst::ElementFactory::find("d3d11download").is_some() =>
+        {
+            (
+                "video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! d3d11h264dec ! d3d11download",
+                "d3d11h264dec",
+            )
+        }
+        "H264" if gst::ElementFactory::find("avdec_h264").is_some() => (
+            "video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! avdec_h264",
+            "avdec_h264",
+        ),
+        "H264" if gst::ElementFactory::find("openh264dec").is_some() => (
+            "video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! openh264dec",
+            "openh264dec",
+        ),
+        "H264" => bail!(
+            "Decodificador H.264 indisponível. Use o pacote do Janjinha ou instale o plugin H.264 do GStreamer."
+        ),
+        _ => bail!("O convite trouxe um codec de mídia incompatível."),
+    };
+    log.info(
+        "recepção",
+        format_args!("amigo={peer} · decodificador={decoder_name}"),
+    );
+
+    let video_desc = format!(
+        "appsrc name=video_src is-live=true format=time do-timestamp=false ! \
+         queue name=playback_video_queue max-size-buffers=256 max-size-bytes=0 max-size-time=350000000 leaky=downstream ! \
+         {decode} ! \
+         valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
+         queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+         videoconvertscale ! capsfilter name=video_size ! \
+         appsink name=frames sync=false async=false max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false"
+    );
+    let video_bin = gst::parse::bin_from_description(&video_desc, false)
+        .context("Falha ao preparar a reprodução de vídeo.")?;
+    pipeline.add(&video_bin)?;
+    let video_src = video_bin
+        .by_name("video_src")
+        .and_downcast::<gst_app::AppSrc>()
+        .context("Entrada de vídeo MoQ indisponível.")?;
+    wire_playback_probes(&video_bin, false, output, ui, log, peer)?;
+
+    let audio_src = if has_audio {
+        let sink = if cfg!(windows) {
+            "wasapi2sink name=playback_audio async=false sync=false provide-clock=false low-latency=false buffer-time=100000 latency-time=20000"
+        } else {
+            "pulsesink name=playback_audio async=false sync=false buffer-time=80000 latency-time=20000"
+        };
+        let audio_desc = format!(
+            "appsrc name=audio_src is-live=true format=time do-timestamp=false ! {}",
+            audio_branch(sink)
+        );
+        let audio_bin = gst::parse::bin_from_description(&audio_desc, false)
+            .context("Falha ao preparar a reprodução de áudio.")?;
+        pipeline.add(&audio_bin)?;
+        let src = audio_bin
+            .by_name("audio_src")
+            .and_downcast::<gst_app::AppSrc>()
+            .context("Entrada de áudio MoQ indisponível.")?;
+        wire_playback_probes(&audio_bin, true, output, ui, log, peer)?;
+        Some(src)
+    } else {
+        None
+    };
+
+    Ok((video_src, audio_src))
+}
+
+fn wire_playback_probes(
+    bin: &gst::Bin,
+    audio_branch: bool,
     output: &Arc<Playback>,
     ui: &egui::Context,
     log: &Diagnostics,
     peer: &str,
 ) -> Result<()> {
-    let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-    let format = caps
-        .structure(0)
-        .context("O fluxo recebido não informou o formato.")?;
-    let codec = format
-        .get::<String>("encoding-name")
-        .context("O fluxo recebido não informou o codec.")?;
-    log.info(
-        "recepção",
-        format_args!(
-            "amigo={peer} · faixa RTP={} · codec={codec} · payload={:?} · clock={:?} Hz",
-            pad.name(),
-            format.get::<i32>("payload").ok(),
-            format.get::<i32>("clock-rate").ok(),
-        ),
-    );
-    let branch = if codec == "OPUS" {
-        let sink = if cfg!(windows) {
-            // RTP is already paced by the jitter buffer. Keep the device
-            // ring buffer independent of the timestamp and clock of the video.
-            "wasapi2sink name=playback_audio async=false sync=false provide-clock=false low-latency=false buffer-time=100000 latency-time=20000"
-        } else {
-            // RTP has already been paced by the WebRTC jitter buffer. Write PCM
-            // into the PulseAudio/PipeWire sink as it arrives.
-            "pulsesink name=playback_audio async=false sync=false buffer-time=80000 latency-time=20000"
-        };
-        audio_branch(sink)
-    } else {
-        let (decode, decoder_name) = match codec.as_str() {
-            "VP8" => ("rtpvp8depay name=playback_depay ! vp8dec", "vp8dec"),
-            "H264"
-                if cfg!(windows)
-                    && gst::ElementFactory::find("d3d11h264dec").is_some()
-                    && gst::ElementFactory::find("d3d11download").is_some() =>
-            {
-                (
-                    "rtph264depay name=playback_depay ! video/x-h264,alignment=au ! h264parse name=playback_parse ! d3d11h264dec ! d3d11download",
-                    "d3d11h264dec",
-                )
-            }
-            "H264" if gst::ElementFactory::find("avdec_h264").is_some() => (
-                "rtph264depay name=playback_depay ! video/x-h264,alignment=au ! h264parse name=playback_parse ! avdec_h264",
-                "avdec_h264",
-            ),
-            "H264" if gst::ElementFactory::find("openh264dec").is_some() => (
-                "rtph264depay name=playback_depay ! video/x-h264,alignment=au ! h264parse name=playback_parse ! openh264dec",
-                "openh264dec",
-            ),
-            "H264" => bail!(
-                "Decodificador H.264 indisponível. Use o pacote do Janjinha ou instale o plugin H.264 do GStreamer."
-            ),
-            _ => bail!("O convite trouxe um codec de mídia incompatível."),
-        };
-        log.info(
-            "recepção",
-            format_args!("amigo={peer} · decodificador={decoder_name}"),
-        );
-        format!(
-            "queue name=playback_video_queue max-size-buffers=1024 max-size-bytes=0 max-size-time=350000000 leaky=downstream ! {decode} ! \
-             valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
-             queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-             videoconvertscale ! capsfilter name=video_size ! \
-             appsink name=frames sync=false async=false max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false"
-        )
-    };
-    let bin = gst::parse::bin_from_description(&branch, true)
-        .context("Falha ao preparar a reprodução.")?;
-    if let Some(depay) = bin.by_name("playback_depay") {
-        if depay.has_property("request-keyframe") {
-            depay.set_property("request-keyframe", true);
-        }
-        // Do not stall indefinitely on partial keyframes under packet loss;
-        // let the decoder recover and display frames while PLI/NACK runs.
-        if depay.has_property("wait-for-keyframe") {
-            depay.set_property("wait-for-keyframe", false);
-        }
-        let counters = Arc::downgrade(output);
-        let probe_pad = bin
-            .by_name("playback_parse")
-            .and_then(|parse| parse.static_pad("src"))
-            .or_else(|| depay.static_pad("src"));
-        if let Some(pad) = probe_pad {
-            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
-                if let (Some(counters), Some(buffer)) = (counters.upgrade(), info.buffer()) {
-                    counters.compressed_frames.fetch_add(1, Relaxed);
-                    if !buffer
-                        .flags()
-                        .intersects(gst::BufferFlags::DELTA_UNIT | gst::BufferFlags::HEADER)
-                    {
-                        counters.keyframes.fetch_add(1, Relaxed);
-                    }
-                }
-                gst::PadProbeReturn::Ok
-            });
-        }
-        *output.video_feedback.lock().unwrap() = depay.static_pad("sink");
-    }
-    let audio_branch = codec == "OPUS";
     let queue_name = if audio_branch {
         "playback_audio_queue"
     } else {
@@ -979,12 +896,6 @@ fn attach(
             gst::PadProbeReturn::Ok
         });
     }
-    pipeline.add(&bin)?;
-    bin.sync_state_with_parent()?;
-    pad.link(
-        &bin.static_pad("sink")
-            .context("Entrada de reprodução indisponível.")?,
-    )?;
     Ok(())
 }
 

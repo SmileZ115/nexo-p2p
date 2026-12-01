@@ -5,42 +5,24 @@ use ring::{
     aead,
     rand::{SecureRandom, SystemRandom},
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{fmt::Write, sync::RwLock, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{fmt::Write, sync::RwLock};
 
-use crate::direct::Contact;
+use crate::{direct::Contact, nostr};
 
-const DEFAULT_ENDPOINT: &str = "https://janjinha-directory.arthuuu.workers.dev";
 const INVITE_DOMAIN: &[u8] = b"janjinha/encrypted-room/v1";
 const KEYWORD_ALPHABET: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
 const KEYWORD_LENGTH: usize = 24;
 const INVITE_TTL_SECONDS: i64 = 15 * 60;
-const REGISTER_ROUTE: &str = "v1/users/register";
-const USER_LOOKUP_ROUTE: &str = "v1/users/lookup";
-const INVITES_ROUTE: &str = "v1/invites";
-const INVITE_LOOKUP_ROUTE: &str = "v1/invites/lookup";
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Registration<'a> {
-    username: &'a str,
+struct Registration {
+    username: String,
     public_key: String,
     timestamp: i64,
     signature: String,
-    endpoint_hint: Option<&'a str>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Account {
-    username: String,
-    public_key: String,
     endpoint_hint: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Registered {
-    ok: bool,
 }
 
 pub fn username(value: &str) -> Result<String> {
@@ -59,11 +41,11 @@ pub fn username(value: &str) -> Result<String> {
     Ok(value)
 }
 
-fn registration<'a>(username: &'a str, secret: &SecretKey, timestamp: i64) -> Registration<'a> {
+fn registration(username: &str, secret: &SecretKey, timestamp: i64) -> Registration {
     let public_key = hex(secret.public().as_bytes());
     let message = format!("register_user:{username}:{public_key}:{timestamp}");
     Registration {
-        username,
+        username: username.to_owned(),
         public_key,
         timestamp,
         signature: hex(&secret.sign(message.as_bytes()).to_bytes()),
@@ -71,29 +53,54 @@ fn registration<'a>(username: &'a str, secret: &SecretKey, timestamp: i64) -> Re
     }
 }
 
+fn verify_registration(reg: &Registration, expected_username: &str) -> Result<PublicKey> {
+    ensure!(
+        reg.username == expected_username,
+        "Nome de usuário divergente."
+    );
+    let public = public_key(&reg.public_key)?;
+    let message = format!(
+        "register_user:{}:{}:{}",
+        reg.username, reg.public_key, reg.timestamp
+    );
+    let sig_bytes = decode_hex::<64>(&reg.signature)?;
+    let sig = iroh::Signature::from_bytes(&sig_bytes);
+    public
+        .verify(message.as_bytes(), &sig)
+        .map_err(|_| anyhow!("Assinatura da identidade inválida."))?;
+    Ok(public)
+}
+
 pub fn register(input: &str, secret: &SecretKey) -> Result<String> {
     let username = username(input)?;
-    let claim = registration(&username, secret, chrono::Utc::now().timestamp_millis());
-    let stored: Registered = request(REGISTER_ROUTE, &[], Some(&claim))?;
-    ensure!(stored.ok, "O diretório não confirmou o registro.");
-    let account = fetch_account(&username)?;
-    let public = public_key(&account.public_key)?;
-    ensure!(
-        account.username == username && public == secret.public(),
-        "O diretório retornou outra identidade."
-    );
+    let relays = relays();
+    let d_tag = format!("janjinha:user:{username}");
+    if let Ok(Some((existing_key, _))) = fetch_account(&relays, &username) {
+        if existing_key != secret.public() {
+            bail!("Este nome de usuário já pertence a outra identidade.");
+        }
+        return Ok(username);
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let claim = registration(&username, secret, now_ms);
+    let nostr_key = nostr::derived_signing_key(secret)?;
+    let event = nostr::Event::signed(
+        &nostr_key,
+        nostr::KIND_APP_DATA,
+        vec![vec!["d".into(), d_tag]],
+        serde_json::to_string(&claim)?,
+        now_ms / 1000,
+    )?;
+    nostr::block_on(nostr::publish(&relays, &event))??;
     Ok(username)
 }
 
 pub fn lookup(input: &str) -> Result<Contact> {
     let username = username(input)?;
-    let user = fetch_account(&username)?;
-    ensure!(
-        user.username == username,
-        "O diretório retornou outro nome de usuário."
-    );
-    let public = public_key(&user.public_key)?;
-    if let Some(hint) = user.endpoint_hint
+    let relays = relays();
+    let (public, hint) = fetch_account(&relays, &username)?
+        .context("Conta não encontrada na rede Nostr.")?;
+    if let Some(hint) = hint
         && let Ok(contact) = Contact::parse(&hint)
         && contact.address.id == public
     {
@@ -105,8 +112,21 @@ pub fn lookup(input: &str) -> Result<Contact> {
     })
 }
 
-fn fetch_account(username: &str) -> Result<Account> {
-    request::<(), Account>(USER_LOOKUP_ROUTE, &[("username", username)], None)
+fn fetch_account(relays: &[String], username: &str) -> Result<Option<(PublicKey, Option<String>)>> {
+    let d_tag = format!("janjinha:user:{username}");
+    let events = nostr::block_on(nostr::query(relays, &d_tag, 10))??;
+    let mut valid = Vec::new();
+    for ev in events {
+        let Ok(reg) = serde_json::from_str::<Registration>(&ev.content) else {
+            continue;
+        };
+        let Ok(public) = verify_registration(&reg, username) else {
+            continue;
+        };
+        valid.push((reg.timestamp, public, reg.endpoint_hint));
+    }
+    valid.sort_by_key(|(ts, _, _)| *ts);
+    Ok(valid.into_iter().next().map(|(_, pk, hint)| (pk, hint)))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -133,26 +153,9 @@ fn public_key(value: &str) -> Result<PublicKey> {
     Ok(PublicKey::from_bytes(&decode_hex::<32>(value)?)?)
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct InviteRegistration<'a> {
-    keyword: &'a str,
-    room_tag: String,
-    encrypted_invite: String,
-    ttl_seconds: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StoredInvite {
-    ok: bool,
-    keyword: String,
-    ttl_seconds: i64,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LocatedInvite {
+struct InviteRegistration {
     keyword: String,
     room_tag: String,
     encrypted_invite: String,
@@ -171,24 +174,30 @@ pub fn create_invite(link: &str) -> Result<String> {
         .into_iter()
         .map(|byte| KEYWORD_ALPHABET[(byte & 31) as usize] as char)
         .collect();
+    let now = chrono::Utc::now().timestamp();
+    let expires = now + INVITE_TTL_SECONDS;
     let payload = InvitePayload {
         link: link.to_owned(),
-        expires: chrono::Utc::now().timestamp() + INVITE_TTL_SECONDS,
+        expires,
     };
     let token = invite_token(&keyword);
     let publication = InviteRegistration {
-        keyword: &token,
+        keyword: token.clone(),
         room_tag: room_tag(&keyword),
         encrypted_invite: encrypt_invite(&keyword, &payload)?,
-        ttl_seconds: INVITE_TTL_SECONDS,
     };
-    let confirmation: StoredInvite = request(INVITES_ROUTE, &[], Some(&publication))?;
-    ensure!(
-        confirmation.ok
-            && confirmation.keyword == token
-            && confirmation.ttl_seconds == INVITE_TTL_SECONDS,
-        "O diretório não confirmou a validade do convite."
-    );
+    let nostr_key = nostr::random_signing_key()?;
+    let event = nostr::Event::signed(
+        &nostr_key,
+        nostr::KIND_APP_DATA,
+        vec![
+            vec!["d".into(), format!("janjinha:invite:{token}")],
+            vec!["expiration".into(), expires.to_string()],
+        ],
+        serde_json::to_string(&publication)?,
+        now,
+    )?;
+    nostr::block_on(nostr::publish(&relays(), &event))??;
     Ok(keyword
         .as_bytes()
         .chunks(6)
@@ -210,17 +219,23 @@ pub fn resolve_invite(input: &str) -> Result<String> {
         "Cole uma palavra-chave, um link completo do Janjinha ou abra uma sala recente."
     );
     let token = invite_token(&keyword);
-    let response: LocatedInvite =
-        request::<(), _>(INVITE_LOOKUP_ROUTE, &[("keyword", &token)], None)?;
-    ensure!(
-        response.keyword == token && response.room_tag == room_tag(&keyword),
-        "O diretório retornou outro convite."
-    );
-    decrypt_invite(
-        &keyword,
-        &response.encrypted_invite,
-        chrono::Utc::now().timestamp(),
-    )
+    let d_tag = format!("janjinha:invite:{token}");
+    let mut events = nostr::block_on(nostr::query(&relays(), &d_tag, 3))??;
+    events.sort_by_key(|ev| std::cmp::Reverse(ev.created_at));
+    let expected_tag = room_tag(&keyword);
+    for ev in events {
+        let Ok(item) = serde_json::from_str::<InviteRegistration>(&ev.content) else {
+            continue;
+        };
+        if item.keyword == token && item.room_tag == expected_tag {
+            return decrypt_invite(
+                &keyword,
+                &item.encrypted_invite,
+                chrono::Utc::now().timestamp(),
+            );
+        }
+    }
+    bail!("Convite não encontrado ou expirado na rede Nostr.")
 }
 
 fn encrypt_invite(keyword: &str, payload: &InvitePayload) -> Result<String> {
@@ -287,86 +302,38 @@ pub fn set_saved_endpoint(value: Option<String>) {
 }
 
 pub fn validate_endpoint(value: &str) -> Result<url::Url> {
-    let mut url = url::Url::parse(value.trim())?;
+    let url = url::Url::parse(value.trim())?;
     ensure!(
-        url.scheme() == "https"
+        matches!(url.scheme(), "wss" | "https")
             && url.host_str().is_some()
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "O diretório precisa de um endereço HTTPS válido."
+        "Informe um relay Nostr válido (wss://...)."
     );
-    if !url.path().ends_with('/') {
-        let path = format!("{}/", url.path());
-        url.set_path(&path);
-    }
     Ok(url)
 }
 
-fn endpoint() -> Result<url::Url> {
-    let configured = std::env::var("JANJINHA_DIRECTORY_URL").ok();
-    let saved = SAVED_ENDPOINT.read().ok().and_then(|value| value.clone());
-    let value = configured
-        .as_deref()
-        .filter(|value| !value.trim().is_empty())
-        .or(saved.as_deref())
-        .or(option_env!("JANJINHA_DIRECTORY_URL"))
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(DEFAULT_ENDPOINT);
-    validate_endpoint(value)
-}
-
-fn request<B: Serialize, T: DeserializeOwned>(
-    path: &str,
-    query: &[(&str, &str)],
-    body: Option<&B>,
-) -> Result<T> {
-    let mut url = endpoint()?.join(path)?;
-    if !query.is_empty() {
-        url.query_pairs_mut().extend_pairs(query.iter().copied());
-    }
-    let tls = ureq::tls::TlsConfig::builder()
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .build();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .max_redirects(0)
-        .user_agent(concat!("Janjinha/", env!("CARGO_PKG_VERSION")))
-        .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(10)))
-        .build()
-        .into();
-    let incoming = match body {
-        Some(body) => agent
-            .post(url.as_str())
-            .header("Content-Type", "application/json")
-            .send(serde_json::to_vec(body)?.as_slice()),
-        None => agent.get(url.as_str()).call(),
-    };
-    let mut response = incoming.map_err(|_| anyhow!("O diretório online não respondeu."))?;
-    let status = response.status().as_u16();
-    match status {
-        200 | 201 => {}
-        404 if body.is_some() => bail!(
-            "A rota de gravação do diretório está indisponível. Use o link ou o código completo."
-        ),
-        404 => bail!("Conta ou convite não encontrado. O convite pode ter expirado."),
-        409 if path == INVITES_ROUTE => {
-            bail!("A palavra-chave já está em uso. Gere outra ou use o link completo.")
+fn relays() -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    let custom = std::env::var("JANJINHA_NOSTR_RELAY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| SAVED_ENDPOINT.read().ok().and_then(|v| v.clone()));
+    if let Some(raw) = custom {
+        if let Ok(url) = validate_endpoint(&raw) {
+            if url.scheme() == "wss" {
+                list.push(url.to_string());
+            }
         }
-        409 => bail!(
-            "Este nome de usuário já pertence a uma identidade, ou sua conta já usa outro nome."
-        ),
-        429 => bail!("O diretório está ocupado. Tente novamente em alguns instantes."),
-        _ => bail!("O diretório recusou a operação (HTTP {status})."),
     }
-    let text = response
-        .body_mut()
-        .with_config()
-        .limit(24 * 1024)
-        .read_to_string()?;
-    Ok(serde_json::from_str(&text)?)
+    for &relay in nostr::DEFAULT_RELAYS {
+        if !list.iter().any(|existing| existing == relay) {
+            list.push(relay.to_owned());
+        }
+    }
+    list
 }
 
 #[cfg(test)]

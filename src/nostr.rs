@@ -1,0 +1,289 @@
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, ensure};
+use futures_util::{SinkExt, StreamExt};
+use k256::schnorr::{
+    Signature, SigningKey, VerifyingKey,
+    signature::{Signer, Verifier},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::{runtime::Handle, task::JoinSet, time::timeout};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+pub const DEFAULT_RELAYS: &[&str] = &[
+    "wss://relay.damus.io",
+    "wss://nos.lol",
+    "wss://relay.nostr.band",
+    "wss://nostr.wine",
+];
+
+pub const KIND_APP_DATA: u16 = 30078;
+const RELAY_TIMEOUT: Duration = Duration::from_secs(7);
+
+static RUNTIME: OnceLock<Handle> = OnceLock::new();
+
+pub fn init_runtime(handle: Handle) {
+    let _ = RUNTIME.set(handle);
+}
+
+pub fn block_on<F: std::future::Future>(fut: F) -> Result<F::Output> {
+    if let Some(handle) = RUNTIME.get() {
+        return Ok(handle.block_on(fut));
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    Ok(rt.block_on(fut))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Event {
+    pub id: String,
+    pub pubkey: String,
+    pub created_at: i64,
+    pub kind: u16,
+    pub tags: Vec<Vec<String>>,
+    pub content: String,
+    pub sig: String,
+}
+
+impl Event {
+    pub fn signed(
+        key: &SigningKey,
+        kind: u16,
+        tags: Vec<Vec<String>>,
+        content: String,
+        created_at: i64,
+    ) -> Result<Self> {
+        let pubkey = hex_lower(&key.verifying_key().to_bytes());
+        let id_bytes = event_hash(&pubkey, created_at, kind, &tags, &content)?;
+        let id = hex_lower(&id_bytes);
+        let sig: Signature = key.sign(&id_bytes);
+        Ok(Self {
+            id,
+            pubkey,
+            created_at,
+            kind,
+            tags,
+            content,
+            sig: hex_lower(&sig.to_bytes()),
+        })
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        let pubkey_bytes = decode_hex::<32>(&self.pubkey)?;
+        let vk = VerifyingKey::from_bytes(&pubkey_bytes)
+            .map_err(|_| anyhow!("Chave pública Nostr inválida."))?;
+        let id_bytes = event_hash(&self.pubkey, self.created_at, self.kind, &self.tags, &self.content)?;
+        ensure!(
+            hex_lower(&id_bytes) == self.id,
+            "ID do evento Nostr não confere."
+        );
+        let sig_bytes = decode_hex::<64>(&self.sig)?;
+        let sig = Signature::try_from(sig_bytes.as_slice())
+            .map_err(|_| anyhow!("Assinatura Nostr inválida."))?;
+        vk.verify(&id_bytes, &sig)
+            .map_err(|_| anyhow!("Assinatura Nostr rejeitada."))?;
+        Ok(())
+    }
+}
+
+pub fn random_signing_key() -> Result<SigningKey> {
+    let mut seed = [0u8; 32];
+    crate::directory::random_bytes(&mut seed)?;
+    SigningKey::from_bytes(&seed).map_err(|_| anyhow!("Falha ao gerar chave Nostr."))
+}
+
+pub fn derived_signing_key(iroh_secret: &iroh::SecretKey) -> Result<SigningKey> {
+    let derived = blake3::derive_key("janjinha/nostr-directory/v1", &iroh_secret.to_bytes());
+    SigningKey::from_bytes(&derived).map_err(|_| anyhow!("Falha ao derivar chave Nostr."))
+}
+
+fn event_hash(
+    pubkey: &str,
+    created_at: i64,
+    kind: u16,
+    tags: &[Vec<String>],
+    content: &str,
+) -> Result<[u8; 32]> {
+    let serialized = serde_json::to_string(&(0u8, pubkey, created_at, kind, tags, content))?;
+    let mut hasher = Sha256::new();
+    hasher.update(serialized.as_bytes());
+    Ok(hasher.finalize().into())
+}
+
+pub async fn publish(relays: &[String], event: &Event) -> Result<()> {
+    let payload = serde_json::to_string(&("EVENT", event))?;
+    let event_id = event.id.clone();
+    let mut set = JoinSet::new();
+    for relay in relays {
+        let relay = relay.clone();
+        let payload = payload.clone();
+        let event_id = event_id.clone();
+        set.spawn(async move {
+            timeout(RELAY_TIMEOUT, publish_one(&relay, &payload, &event_id))
+                .await
+                .map_err(|_| anyhow!("Timeout no relay {relay}"))?
+        });
+    }
+    let mut successes = 0usize;
+    let mut last_err = None;
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(Ok(())) => successes += 1,
+            Ok(Err(e)) => last_err = Some(e),
+            Err(e) => last_err = Some(anyhow!(e)),
+        }
+    }
+    ensure!(
+        successes > 0,
+        "{}",
+        last_err.map_or_else(
+            || "Nenhum relay Nostr respondeu.".to_owned(),
+            |e| format!("Falha ao publicar no Nostr: {e:#}")
+        )
+    );
+    Ok(())
+}
+
+async fn publish_one(relay: &str, payload: &str, event_id: &str) -> Result<()> {
+    let (mut ws, _) = connect_async(relay).await?;
+    ws.send(Message::Text(payload.to_owned().into())).await?;
+    while let Some(msg) = ws.next().await {
+        let Message::Text(text) = msg? else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        if arr.first().and_then(|v| v.as_str()) == Some("OK")
+            && arr.get(1).and_then(|v| v.as_str()) == Some(event_id)
+        {
+            let accepted = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+            let _ = ws.close(None).await;
+            if accepted {
+                return Ok(());
+            }
+            let reason = arr
+                .get(3)
+                .and_then(|v| v.as_str())
+                .unwrap_or("rejeitado pelo relay");
+            return Err(anyhow!("{reason}"));
+        }
+    }
+    Err(anyhow!("Relay encerrou antes de confirmar"))
+}
+
+pub async fn query(relays: &[String], d_tag: &str, limit: usize) -> Result<Vec<Event>> {
+    let filter = serde_json::json!({
+        "kinds": [KIND_APP_DATA],
+        "#d": [d_tag],
+        "limit": limit,
+    });
+    let sub_id = format!("jnj-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let req = serde_json::to_string(&("REQ", &sub_id, filter))?;
+    let mut set = JoinSet::new();
+    for relay in relays {
+        let relay = relay.clone();
+        let req = req.clone();
+        let sub_id = sub_id.clone();
+        set.spawn(async move {
+            timeout(RELAY_TIMEOUT, query_one(&relay, &sub_id, &req))
+                .await
+                .unwrap_or_else(|_| Ok(Vec::new()))
+                .unwrap_or_default()
+        });
+    }
+    let mut events = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(list) = res {
+            for ev in list {
+                if ev.verify().is_ok() && !events.iter().any(|e: &Event| e.id == ev.id) {
+                    events.push(ev);
+                }
+            }
+        }
+    }
+    Ok(events)
+}
+
+async fn query_one(relay: &str, sub_id: &str, req: &str) -> Result<Vec<Event>> {
+    let (mut ws, _) = connect_async(relay).await?;
+    ws.send(Message::Text(req.to_owned().into())).await?;
+    let mut out = Vec::new();
+    while let Some(msg) = ws.next().await {
+        let Message::Text(text) = msg? else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        match arr.first().and_then(|v| v.as_str()) {
+            Some("EVENT") if arr.get(1).and_then(|v| v.as_str()) == Some(sub_id) => {
+                if let Some(ev) = arr.get(2).and_then(|v| serde_json::from_value::<Event>(v.clone()).ok()) {
+                    out.push(ev);
+                }
+            }
+            Some("EOSE") if arr.get(1).and_then(|v| v.as_str()) == Some(sub_id) => {
+                let close_req = serde_json::to_string(&("CLOSE", sub_id))?;
+                let _ = ws.send(Message::Text(close_req.into())).await;
+                let _ = ws.close(None).await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_hex<const N: usize>(value: &str) -> Result<[u8; N]> {
+    ensure!(
+        value.len() == N * 2 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Hexadecimal inválido."
+    );
+    let mut out = [0u8; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nostr_event_signs_and_verifies_schnorr() -> Result<()> {
+        let secret = iroh::SecretKey::generate();
+        let key = derived_signing_key(&secret)?;
+        let ev = Event::signed(
+            &key,
+            KIND_APP_DATA,
+            vec![vec!["d".into(), "janjinha:test".into()]],
+            "hello".into(),
+            1_700_000_000,
+        )?;
+        ev.verify()?;
+        let mut tampered = ev.clone();
+        tampered.content = "evil".into();
+        assert!(tampered.verify().is_err());
+        Ok(())
+    }
+}

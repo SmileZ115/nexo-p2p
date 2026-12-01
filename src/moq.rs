@@ -1,0 +1,993 @@
+use std::{
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use iroh::{
+    Endpoint, EndpointAddr, RelayMode,
+    endpoint::{Connection, PathId, QuicTransportConfig, presets},
+};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    runtime::Handle,
+    sync::{mpsc, watch},
+    time::timeout,
+};
+use uuid::Uuid;
+
+use crate::{diagnostics::Diagnostics, metrics, room::hybrid_dns_resolver};
+
+pub const ALPN: &[u8] = b"janjinha/moq/1";
+pub const AUDIO_PRIORITY: i32 = 100;
+pub const VIDEO_PRIORITY: i32 = 0;
+
+const TRACK_AUDIO: u8 = 1;
+const TRACK_VIDEO: u8 = 2;
+const FLAG_KEYFRAME: u8 = 1 << 0;
+const MAX_CONTROL_BYTES: usize = 64 * 1024;
+const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
+const GOP_WRITE_TIMEOUT: Duration = Duration::from_millis(650);
+const AUDIO_GROUP_FRAMES: usize = 5;
+
+static RUNTIME: OnceLock<Handle> = OnceLock::new();
+
+pub fn init_runtime(handle: Handle) {
+    let _ = RUNTIME.set(handle);
+}
+
+fn runtime() -> Result<Handle> {
+    if let Ok(handle) = Handle::try_current() {
+        return Ok(handle);
+    }
+    RUNTIME
+        .get()
+        .cloned()
+        .context("Runtime assíncrono não inicializado.")
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoqOffer {
+    pub addr: EndpointAddr,
+    pub stream_id: Uuid,
+    pub token: Uuid,
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub has_audio: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MoqAnswer {
+    pub viewer_id: Uuid,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlMsg {
+    Subscribe {
+        stream_id: Uuid,
+        token: Uuid,
+        nick: String,
+    },
+    SubscribeOk {
+        codec: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        has_audio: bool,
+    },
+    SubscribeError {
+        message: String,
+    },
+    TrackMeta {
+        codec: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        has_audio: bool,
+    },
+    Telemetry {
+        decoded_fps: u32,
+        buffer_ms: u32,
+        acked_bytes: u64,
+        acked_frames: u64,
+        dropped_groups: u64,
+        request_keyframe: bool,
+    },
+    RequestKeyframe,
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaFrame {
+    pub track: u8,
+    pub group_id: u64,
+    pub object_id: u32,
+    pub pts_ms: u64,
+    pub keyframe: bool,
+    pub payload: Arc<[u8]>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PeerTelemetry {
+    pub sampled_at: Option<Instant>,
+    pub acked_bytes: u64,
+    pub acked_frames: u64,
+    pub dropped_groups: u64,
+    pub decoded_fps: u32,
+    pub buffer_ms: u32,
+    pub rtt_ms: Option<f64>,
+    pub lost_groups_local: u64,
+    pub sent_groups_local: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ConnState {
+    Connecting = 0,
+    Connected = 1,
+    Disconnected = 2,
+    Failed = 3,
+}
+
+impl ConnState {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Connected,
+            2 => Self::Disconnected,
+            3 => Self::Failed,
+            _ => Self::Connecting,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Connected => "connected",
+            Self::Disconnected => "disconnected",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
+    let transport = QuicTransportConfig::builder()
+        .keep_alive_interval(Duration::from_secs(5))
+        .build();
+    let mut builder = Endpoint::builder(presets::Minimal)
+        .transport_config(transport)
+        .relay_mode(if lan {
+            RelayMode::Disabled
+        } else {
+            RelayMode::Default
+        });
+    if !lan {
+        builder = builder.dns_resolver(hybrid_dns_resolver()).proxy_from_env();
+    }
+    if accept_alpn {
+        builder = builder.alpns(vec![ALPN.to_vec()]);
+    }
+    let endpoint = builder.bind().await?;
+    if !lan {
+        let _ = timeout(Duration::from_secs(4), endpoint.online()).await;
+    }
+    Ok(endpoint)
+}
+
+async fn write_control(send: &mut iroh::endpoint::SendStream, msg: &ControlMsg) -> Result<()> {
+    let bytes = serde_json::to_vec(msg)?;
+    ensure!(bytes.len() <= MAX_CONTROL_BYTES, "Mensagem de controle grande demais.");
+    let len = (bytes.len() as u32).to_be_bytes();
+    send.write_all(&len).await?;
+    send.write_all(&bytes).await?;
+    Ok(())
+}
+
+async fn read_control(recv: &mut iroh::endpoint::RecvStream) -> Result<ControlMsg> {
+    let mut len_buf = [0u8; 4];
+    recv.read_exact(&mut len_buf).await?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    ensure!(len <= MAX_CONTROL_BYTES, "Mensagem de controle excedeu o limite.");
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await?;
+    Ok(serde_json::from_slice(&buf)?)
+}
+
+async fn write_uni_header(
+    send: &mut iroh::endpoint::SendStream,
+    track: u8,
+    group_id: u64,
+) -> Result<()> {
+    let mut header = [0u8; 9];
+    header[0] = track;
+    header[1..9].copy_from_slice(&group_id.to_be_bytes());
+    send.write_all(&header).await?;
+    Ok(())
+}
+
+async fn read_uni_header(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, u64)> {
+    let mut header = [0u8; 9];
+    recv.read_exact(&mut header).await?;
+    let track = header[0];
+    let group_id = u64::from_be_bytes(header[1..9].try_into().unwrap());
+    Ok((track, group_id))
+}
+
+async fn write_object(
+    send: &mut iroh::endpoint::SendStream,
+    object_id: u32,
+    pts_ms: u64,
+    keyframe: bool,
+    payload: &[u8],
+) -> Result<()> {
+    ensure!(payload.len() <= MAX_OBJECT_BYTES, "Objeto MoQ grande demais.");
+    let mut hdr = [0u8; 17];
+    hdr[0..4].copy_from_slice(&object_id.to_be_bytes());
+    hdr[4..12].copy_from_slice(&pts_ms.to_be_bytes());
+    hdr[12] = if keyframe { FLAG_KEYFRAME } else { 0 };
+    hdr[13..17].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    send.write_all(&hdr).await?;
+    send.write_all(payload).await?;
+    Ok(())
+}
+
+async fn read_object(
+    recv: &mut iroh::endpoint::RecvStream,
+) -> Result<Option<(u32, u64, bool, Vec<u8>)>> {
+    let mut hdr = [0u8; 17];
+    match recv.read_exact(&mut hdr).await {
+        Ok(()) => {}
+        Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    }
+    let object_id = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+    let pts_ms = u64::from_be_bytes(hdr[4..12].try_into().unwrap());
+    let keyframe = (hdr[12] & FLAG_KEYFRAME) != 0;
+    let len = u32::from_be_bytes(hdr[13..17].try_into().unwrap()) as usize;
+    ensure!(len <= MAX_OBJECT_BYTES, "Objeto MoQ excedeu o limite.");
+    let mut buf = vec![0u8; len];
+    recv.read_exact(&mut buf).await?;
+    Ok(Some((object_id, pts_ms, keyframe, buf)))
+}
+
+pub struct PeerInvite {
+    pub id: Uuid,
+    pub token: Uuid,
+    pub created: Instant,
+    pub nick: Mutex<Option<String>>,
+    pub state: AtomicU8,
+    pub ended_at: Mutex<Option<Instant>>,
+    pub telemetry: Mutex<PeerTelemetry>,
+    pub video_tx: Mutex<Option<mpsc::Sender<MediaFrame>>>,
+    pub audio_tx: Mutex<Option<mpsc::Sender<MediaFrame>>>,
+    pub stop: watch::Sender<bool>,
+}
+
+impl PeerInvite {
+    pub fn label(&self) -> String {
+        let short = &self.id.simple().to_string()[..8];
+        self.nick
+            .lock()
+            .ok()
+            .and_then(|n| n.clone())
+            .map_or_else(|| short.to_owned(), |nick| format!("{nick} ({short})"))
+    }
+
+    pub fn conn_state(&self) -> ConnState {
+        ConnState::from_u8(self.state.load(Relaxed))
+    }
+}
+
+pub struct Publisher {
+    pub stream_id: Uuid,
+    endpoint: Endpoint,
+    pub addr: EndpointAddr,
+    codec: Mutex<String>,
+    width: AtomicU32,
+    height: AtomicU32,
+    fps: AtomicU32,
+    has_audio: AtomicBool,
+    peers: Arc<Mutex<Vec<Arc<PeerInvite>>>>,
+    keyframe_trigger: Arc<dyn Fn() + Send + Sync>,
+    video_group_id: AtomicU64,
+    video_object_id: AtomicU32,
+    audio_group_id: AtomicU64,
+    audio_object_id: AtomicU32,
+    shutdown: watch::Sender<bool>,
+}
+
+impl Publisher {
+    pub fn start(
+        stream_id: Uuid,
+        lan: bool,
+        codec: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        has_audio: bool,
+        log: Diagnostics,
+        keyframe_trigger: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Arc<Self>> {
+        let handle = runtime()?;
+        let endpoint = handle.block_on(bind_endpoint(lan, true))?;
+        let addr = endpoint.addr();
+        let (shutdown, mut shutdown_rx) = watch::channel(false);
+        let peers: Arc<Mutex<Vec<Arc<PeerInvite>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let publisher = Arc::new(Self {
+            stream_id,
+            endpoint: endpoint.clone(),
+            addr,
+            codec: Mutex::new(codec),
+            width: AtomicU32::new(width),
+            height: AtomicU32::new(height),
+            fps: AtomicU32::new(fps),
+            has_audio: AtomicBool::new(has_audio),
+            peers: peers.clone(),
+            keyframe_trigger,
+            video_group_id: AtomicU64::new(0),
+            video_object_id: AtomicU32::new(0),
+            audio_group_id: AtomicU64::new(0),
+            audio_object_id: AtomicU32::new(0),
+            shutdown,
+        });
+
+        let weak = Arc::downgrade(&publisher);
+        handle.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    incoming = endpoint.accept() => {
+                        let Some(incoming) = incoming else { break };
+                        let Some(pub_ref) = weak.upgrade() else { break };
+                        let log = log.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = pub_ref.handle_incoming(incoming, log.clone()).await {
+                                log.warn("moq", format_args!("Conexão MoQ encerrada · {err:#}"));
+                            }
+                        });
+                    }
+                }
+            }
+            endpoint.close().await;
+        });
+
+        Ok(publisher)
+    }
+
+    pub fn update_meta(&self, width: u32, height: u32, fps: u32) {
+        self.width.store(width, Relaxed);
+        self.height.store(height, Relaxed);
+        self.fps.store(fps, Relaxed);
+    }
+
+    pub fn create_invite(&self, max_peers: usize) -> Result<MoqOffer> {
+        let mut peers = self.peers.lock().unwrap();
+        peers.retain(|p| {
+            let s = p.conn_state();
+            if s == ConnState::Failed || s == ConnState::Disconnected {
+                p.ended_at
+                    .lock()
+                    .ok()
+                    .and_then(|t| *t)
+                    .is_none_or(|t| t.elapsed() < Duration::from_secs(30))
+            } else if s == ConnState::Connecting {
+                p.created.elapsed() < Duration::from_secs(90)
+            } else {
+                true
+            }
+        });
+        ensure!(
+            peers.len() < max_peers,
+            "A transmissão aceita até {max_peers} conexões."
+        );
+        let (stop, _) = watch::channel(false);
+        let peer = Arc::new(PeerInvite {
+            id: Uuid::new_v4(),
+            token: Uuid::new_v4(),
+            created: Instant::now(),
+            nick: Mutex::new(None),
+            state: AtomicU8::new(ConnState::Connecting as u8),
+            ended_at: Mutex::new(None),
+            telemetry: Mutex::new(PeerTelemetry::default()),
+            video_tx: Mutex::new(None),
+            audio_tx: Mutex::new(None),
+            stop,
+        });
+        let token = peer.token;
+        peers.push(peer);
+        Ok(MoqOffer {
+            addr: self.endpoint.addr(),
+            stream_id: self.stream_id,
+            token,
+            codec: self.codec.lock().unwrap().clone(),
+            width: self.width.load(Relaxed),
+            height: self.height.load(Relaxed),
+            fps: self.fps.load(Relaxed),
+            has_audio: self.has_audio.load(Relaxed),
+        })
+    }
+
+    pub fn remove_peer(&self, id: Uuid) {
+        let mut peers = self.peers.lock().unwrap();
+        peers.retain(|p| {
+            if p.id == id {
+                let _ = p.stop.send(true);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub fn peers_snapshot(&self) -> Vec<Arc<PeerInvite>> {
+        self.peers.lock().unwrap().clone()
+    }
+
+    pub fn push_video(&self, pts_ms: u64, keyframe: bool, payload: Vec<u8>) {
+        let (group_id, object_id) = if keyframe || self.video_group_id.load(Relaxed) == 0 {
+            let g = self.video_group_id.fetch_add(1, Relaxed) + 1;
+            self.video_object_id.store(1, Relaxed);
+            (g, 0)
+        } else {
+            let g = self.video_group_id.load(Relaxed);
+            let o = self.video_object_id.fetch_add(1, Relaxed);
+            (g, o)
+        };
+        let frame = MediaFrame {
+            track: TRACK_VIDEO,
+            group_id,
+            object_id,
+            pts_ms,
+            keyframe,
+            payload: Arc::from(payload),
+        };
+        let peers = self.peers.lock().unwrap();
+        for peer in peers.iter() {
+            if peer.conn_state() != ConnState::Connected {
+                continue;
+            }
+            if let Some(tx) = peer.video_tx.lock().unwrap().as_ref() {
+                if tx.try_send(frame.clone()).is_err() {
+                    if let Ok(mut t) = peer.telemetry.try_lock() {
+                        t.lost_groups_local += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn push_audio(&self, pts_ms: u64, payload: Vec<u8>) {
+        let prev_obj = self.audio_object_id.fetch_add(1, Relaxed);
+        let (group_id, object_id) = if prev_obj == 0 || prev_obj as usize >= AUDIO_GROUP_FRAMES {
+            let g = self.audio_group_id.fetch_add(1, Relaxed) + 1;
+            self.audio_object_id.store(1, Relaxed);
+            (g, 0)
+        } else {
+            (self.audio_group_id.load(Relaxed), prev_obj)
+        };
+        let frame = MediaFrame {
+            track: TRACK_AUDIO,
+            group_id,
+            object_id,
+            pts_ms,
+            keyframe: object_id == 0,
+            payload: Arc::from(payload),
+        };
+        let peers = self.peers.lock().unwrap();
+        for peer in peers.iter() {
+            if peer.conn_state() != ConnState::Connected {
+                continue;
+            }
+            if let Some(tx) = peer.audio_tx.lock().unwrap().as_ref() {
+                let _ = tx.try_send(frame.clone());
+            }
+        }
+    }
+
+    async fn handle_incoming(
+        self: Arc<Self>,
+        incoming: iroh::endpoint::Incoming,
+        log: Diagnostics,
+    ) -> Result<()> {
+        let conn = incoming.await?;
+        let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
+        ctrl_send.set_priority(i32::MAX)?;
+        let ControlMsg::Subscribe {
+            stream_id,
+            token,
+            nick,
+        } = timeout(Duration::from_secs(10), read_control(&mut ctrl_recv)).await??
+        else {
+            bail!("Mensagem inicial inválida.");
+        };
+
+        let peer = {
+            let peers = self.peers.lock().unwrap();
+            peers
+                .iter()
+                .find(|p| p.token == token && stream_id == self.stream_id)
+                .cloned()
+        };
+        let Some(peer) = peer else {
+            let _ = write_control(
+                &mut ctrl_send,
+                &ControlMsg::SubscribeError {
+                    message: "Convite MoQ inválido ou expirado.".into(),
+                },
+            )
+            .await;
+            bail!("Token inválido de inscrição MoQ.");
+        };
+
+        *peer.nick.lock().unwrap() = Some(nick);
+        let ok = ControlMsg::SubscribeOk {
+            codec: self.codec.lock().unwrap().clone(),
+            width: self.width.load(Relaxed),
+            height: self.height.load(Relaxed),
+            fps: self.fps.load(Relaxed),
+            has_audio: self.has_audio.load(Relaxed),
+        };
+        write_control(&mut ctrl_send, &ok).await?;
+
+        let (vtx, vrx) = mpsc::channel::<MediaFrame>(120);
+        let (atx, arx) = mpsc::channel::<MediaFrame>(64);
+        *peer.video_tx.lock().unwrap() = Some(vtx);
+        *peer.audio_tx.lock().unwrap() = Some(atx);
+        peer.state.store(ConnState::Connected as u8, Relaxed);
+        log.info(
+            "moq",
+            format_args!("amigo={} conectado via QUIC/MoQ", peer.label()),
+        );
+        (self.keyframe_trigger)();
+
+        let mut stop_rx = peer.stop.subscribe();
+        let conn_v = conn.clone();
+        let peer_v = peer.clone();
+        let kf_trigger = self.keyframe_trigger.clone();
+        let mut stop_v = peer.stop.subscribe();
+        let video_task = tokio::spawn(async move {
+            Self::run_video_sender(conn_v, vrx, peer_v, kf_trigger, &mut stop_v).await;
+        });
+
+        let conn_a = conn.clone();
+        let mut stop_a = peer.stop.subscribe();
+        let audio_task = tokio::spawn(async move {
+            Self::run_audio_sender(conn_a, arx, &mut stop_a).await;
+        });
+
+        let kf_ctrl = self.keyframe_trigger.clone();
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                msg = read_control(&mut ctrl_recv) => {
+                    match msg {
+                        Ok(ControlMsg::RequestKeyframe) => {
+                            (kf_ctrl)();
+                        }
+                        Ok(ControlMsg::Telemetry {
+                            decoded_fps,
+                            buffer_ms,
+                            acked_bytes,
+                            acked_frames,
+                            dropped_groups,
+                            request_keyframe,
+                        }) => {
+                            if request_keyframe {
+                                (kf_ctrl)();
+                            }
+                            let rtt_ms = conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0);
+                            if let Ok(mut t) = peer.telemetry.lock() {
+                                t.sampled_at = Some(Instant::now());
+                                t.decoded_fps = decoded_fps;
+                                t.buffer_ms = buffer_ms;
+                                t.acked_bytes = acked_bytes;
+                                t.acked_frames = acked_frames;
+                                t.dropped_groups = dropped_groups;
+                                t.rtt_ms = rtt_ms;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        let _ = peer.stop.send(true);
+        video_task.abort();
+        audio_task.abort();
+        peer.state.store(ConnState::Disconnected as u8, Relaxed);
+        *peer.ended_at.lock().unwrap() = Some(Instant::now());
+        conn.close(0u32.into(), b"done");
+        log.info("moq", format_args!("amigo={} desconectado", peer.label()));
+        Ok(())
+    }
+
+    async fn run_video_sender(
+        conn: Connection,
+        mut rx: mpsc::Receiver<MediaFrame>,
+        peer: Arc<PeerInvite>,
+        kf_trigger: Arc<dyn Fn() + Send + Sync>,
+        stop: &mut watch::Receiver<bool>,
+    ) {
+        let mut current: Option<(u64, iroh::endpoint::SendStream)> = None;
+        let mut skip_until_keyframe = true;
+        loop {
+            let frame = tokio::select! {
+                _ = stop.changed() => break,
+                item = rx.recv() => match item {
+                    Some(f) => f,
+                    None => break,
+                }
+            };
+            if skip_until_keyframe && !frame.keyframe {
+                continue;
+            }
+            if frame.keyframe {
+                skip_until_keyframe = false;
+                if let Some((_, mut prev)) = current.take() {
+                    let _ = prev.finish();
+                }
+                if let Ok(mut t) = peer.telemetry.try_lock() {
+                    t.sent_groups_local += 1;
+                }
+                match conn.open_uni().await {
+                    Ok(mut stream) => {
+                        let _ = stream.set_priority(VIDEO_PRIORITY);
+                        if write_uni_header(&mut stream, TRACK_VIDEO, frame.group_id)
+                            .await
+                            .is_ok()
+                        {
+                            current = Some((frame.group_id, stream));
+                        } else {
+                            skip_until_keyframe = true;
+                            continue;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let Some((group_id, stream)) = current.as_mut() else {
+                skip_until_keyframe = true;
+                continue;
+            };
+            if *group_id != frame.group_id {
+                skip_until_keyframe = true;
+                continue;
+            }
+            let res = timeout(
+                GOP_WRITE_TIMEOUT,
+                write_object(
+                    stream,
+                    frame.object_id,
+                    frame.pts_ms,
+                    frame.keyframe,
+                    &frame.payload,
+                ),
+            )
+            .await;
+            if !matches!(res, Ok(Ok(()))) {
+                if let Some((_, mut old)) = current.take() {
+                    let _ = old.reset(1u32.into());
+                }
+                if let Ok(mut t) = peer.telemetry.try_lock() {
+                    t.lost_groups_local += 1;
+                }
+                skip_until_keyframe = true;
+                (kf_trigger)();
+            }
+        }
+        if let Some((_, mut prev)) = current.take() {
+            let _ = prev.finish();
+        }
+    }
+
+    async fn run_audio_sender(
+        conn: Connection,
+        mut rx: mpsc::Receiver<MediaFrame>,
+        stop: &mut watch::Receiver<bool>,
+    ) {
+        let mut current: Option<(u64, iroh::endpoint::SendStream)> = None;
+        loop {
+            let frame = tokio::select! {
+                _ = stop.changed() => break,
+                item = rx.recv() => match item {
+                    Some(f) => f,
+                    None => break,
+                }
+            };
+            if frame.object_id == 0 || current.as_ref().is_none_or(|(g, _)| *g != frame.group_id) {
+                if let Some((_, mut prev)) = current.take() {
+                    let _ = prev.finish();
+                }
+                if let Ok(mut stream) = conn.open_uni().await {
+                    let _ = stream.set_priority(AUDIO_PRIORITY);
+                    if write_uni_header(&mut stream, TRACK_AUDIO, frame.group_id)
+                        .await
+                        .is_ok()
+                    {
+                        current = Some((frame.group_id, stream));
+                    }
+                } else {
+                    break;
+                }
+            }
+            if let Some((_, stream)) = current.as_mut() {
+                let res = timeout(
+                    Duration::from_millis(250),
+                    write_object(
+                        stream,
+                        frame.object_id,
+                        frame.pts_ms,
+                        frame.keyframe,
+                        &frame.payload,
+                    ),
+                )
+                .await;
+                if !matches!(res, Ok(Ok(()))) {
+                    if let Some((_, mut old)) = current.take() {
+                        let _ = old.reset(2u32.into());
+                    }
+                }
+            }
+        }
+        if let Some((_, mut prev)) = current.take() {
+            let _ = prev.finish();
+        }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
+    }
+}
+
+pub struct SubscriberState {
+    pub state: AtomicU8,
+    pub error: Mutex<Option<String>>,
+    pub keyframe_needed: AtomicBool,
+    pub decoded_fps: AtomicU32,
+    pub buffer_ms: AtomicU32,
+    pub acked_bytes: AtomicU64,
+    pub acked_frames: AtomicU64,
+    pub dropped_groups: AtomicU64,
+    pub network: metrics::SharedNetwork,
+    stop: watch::Sender<bool>,
+}
+
+impl SubscriberState {
+    pub fn conn_state(&self) -> ConnState {
+        ConnState::from_u8(self.state.load(Relaxed))
+    }
+
+    pub fn request_keyframe(&self) {
+        self.keyframe_needed.store(true, Relaxed);
+    }
+}
+
+impl Drop for SubscriberState {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+pub struct SubscriberCallbacks {
+    pub on_video: Arc<dyn Fn(u64, bool, Vec<u8>) + Send + Sync>,
+    pub on_audio: Arc<dyn Fn(u64, Vec<u8>) + Send + Sync>,
+}
+
+pub fn spawn_subscriber(
+    offer: MoqOffer,
+    lan: bool,
+    nick: String,
+    log: Diagnostics,
+    network: metrics::SharedNetwork,
+    callbacks: SubscriberCallbacks,
+) -> Result<Arc<SubscriberState>> {
+    let handle = runtime()?;
+    let (stop, mut stop_rx) = watch::channel(false);
+    let state = Arc::new(SubscriberState {
+        state: AtomicU8::new(ConnState::Connecting as u8),
+        error: Mutex::new(None),
+        keyframe_needed: AtomicBool::new(false),
+        decoded_fps: AtomicU32::new(0),
+        buffer_ms: AtomicU32::new(if lan { 35 } else { 85 }),
+        acked_bytes: AtomicU64::new(0),
+        acked_frames: AtomicU64::new(0),
+        dropped_groups: AtomicU64::new(0),
+        network,
+        stop,
+    });
+
+    let sub = state.clone();
+    let id = offer.stream_id.simple().to_string()[..8].to_owned();
+    handle.spawn(async move {
+        let endpoint = match bind_endpoint(lan, false).await {
+            Ok(ep) => ep,
+            Err(err) => {
+                *sub.error.lock().unwrap() = Some(format!("{err:#}"));
+                sub.state.store(ConnState::Failed as u8, Relaxed);
+                return;
+            }
+        };
+        let conn = match timeout(Duration::from_secs(20), endpoint.connect(offer.addr.clone(), ALPN)).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
+                *sub.error.lock().unwrap() = Some(format!("Falha ao conectar via MoQ/Iroh: {err:#}"));
+                sub.state.store(ConnState::Failed as u8, Relaxed);
+                endpoint.close().await;
+                return;
+            }
+            Err(_) => {
+                *sub.error.lock().unwrap() = Some("Tempo limite ao conectar na transmissão via MoQ.".into());
+                sub.state.store(ConnState::Failed as u8, Relaxed);
+                endpoint.close().await;
+                return;
+            }
+        };
+
+        let Ok((mut ctrl_send, mut ctrl_recv)) = conn.open_bi().await else {
+            *sub.error.lock().unwrap() = Some("Falha ao abrir canal de controle MoQ.".into());
+            sub.state.store(ConnState::Failed as u8, Relaxed);
+            endpoint.close().await;
+            return;
+        };
+        let _ = ctrl_send.set_priority(i32::MAX);
+        if write_control(
+            &mut ctrl_send,
+            &ControlMsg::Subscribe {
+                stream_id: offer.stream_id,
+                token: offer.token,
+                nick,
+            },
+        )
+        .await
+        .is_err()
+        {
+            *sub.error.lock().unwrap() = Some("Falha ao enviar assinatura MoQ.".into());
+            sub.state.store(ConnState::Failed as u8, Relaxed);
+            endpoint.close().await;
+            return;
+        }
+
+        match timeout(Duration::from_secs(10), read_control(&mut ctrl_recv)).await {
+            Ok(Ok(ControlMsg::SubscribeOk { .. })) => {
+                sub.state.store(ConnState::Connected as u8, Relaxed);
+                log.info("moq", format_args!("amigo={id} conectado via QUIC/MoQ"));
+            }
+            Ok(Ok(ControlMsg::SubscribeError { message })) => {
+                *sub.error.lock().unwrap() = Some(message);
+                sub.state.store(ConnState::Failed as u8, Relaxed);
+                endpoint.close().await;
+                return;
+            }
+            _ => {
+                *sub.error.lock().unwrap() = Some("Transmissor não respondeu ao handshake MoQ.".into());
+                sub.state.store(ConnState::Failed as u8, Relaxed);
+                endpoint.close().await;
+                return;
+            }
+        }
+
+        let latest_video_group = Arc::new(AtomicU64::new(0));
+        let mut telemetry_tick = tokio::time::interval(Duration::from_secs(1));
+        let mut prev_bytes = 0u64;
+        let mut prev_tick = Instant::now();
+        let mut prev_groups_seen = 0u64;
+        let mut prev_dropped = 0u64;
+
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = telemetry_tick.tick() => {
+                    let req_kf = sub.keyframe_needed.swap(false, Relaxed);
+                    let acked_bytes = sub.acked_bytes.load(Relaxed);
+                    let acked_frames = sub.acked_frames.load(Relaxed);
+                    let dropped = sub.dropped_groups.load(Relaxed);
+                    let msg = ControlMsg::Telemetry {
+                        decoded_fps: sub.decoded_fps.load(Relaxed),
+                        buffer_ms: sub.buffer_ms.load(Relaxed),
+                        acked_bytes,
+                        acked_frames,
+                        dropped_groups: dropped,
+                        request_keyframe: req_kf,
+                    };
+                    if write_control(&mut ctrl_send, &msg).await.is_err() {
+                        break;
+                    }
+                    let dt = prev_tick.elapsed().as_secs_f64().max(0.1);
+                    let delta_bytes = acked_bytes.saturating_sub(prev_bytes);
+                    prev_bytes = acked_bytes;
+                    prev_tick = Instant::now();
+                    let cur_groups = latest_video_group.load(Relaxed);
+                    let delta_groups = cur_groups.saturating_sub(prev_groups_seen);
+                    let delta_drop = dropped.saturating_sub(prev_dropped);
+                    prev_groups_seen = cur_groups;
+                    prev_dropped = dropped;
+                    let loss_frac = if delta_groups + delta_drop > 0 {
+                        Some((delta_drop as f64 / (delta_groups + delta_drop) as f64).clamp(0.0, 1.0))
+                    } else {
+                        Some(0.0)
+                    };
+                    let rtt_ms = conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0);
+                    if let Ok(mut net) = sub.network.lock() {
+                        net.sampled_at = Some(Instant::now());
+                        net.kbps = Some(((delta_bytes as f64 * 8.0 / dt) / 1000.0).round() as u32);
+                        net.video.bytes = Some(acked_bytes);
+                        net.video.packets = Some(acked_frames);
+                        net.video.lost_packets = Some(dropped as i64);
+                        net.video.fraction_lost = loss_frac;
+                        net.video.rtt_ms = rtt_ms;
+                        net.video.jitter_ms = rtt_ms.map(|r| (r * 0.1).min(50.0));
+                    }
+                }
+                uni = conn.accept_uni() => {
+                    let Ok(mut recv) = uni else { break };
+                    let sub_c = sub.clone();
+                    let cb_v = callbacks.on_video.clone();
+                    let cb_a = callbacks.on_audio.clone();
+                    let latest_vg = latest_video_group.clone();
+                    tokio::spawn(async move {
+                        let Ok((track, group_id)) = read_uni_header(&mut recv).await else {
+                            return;
+                        };
+                        if track == TRACK_VIDEO {
+                            let prev = latest_vg.fetch_max(group_id, Relaxed);
+                            if group_id < prev {
+                                return;
+                            }
+                            let mut received_any = false;
+                            while let Ok(Some((_, pts_ms, keyframe, payload))) = read_object(&mut recv).await {
+                                if latest_vg.load(Relaxed) > group_id {
+                                    // A newer GOP has already started; drop the stale one cleanly.
+                                    sub_c.dropped_groups.fetch_add(1, Relaxed);
+                                    sub_c.request_keyframe();
+                                    return;
+                                }
+                                received_any = true;
+                                sub_c.acked_bytes.fetch_add(payload.len() as u64, Relaxed);
+                                sub_c.acked_frames.fetch_add(1, Relaxed);
+                                (cb_v)(pts_ms, keyframe, payload);
+                            }
+                            if !received_any {
+                                sub_c.dropped_groups.fetch_add(1, Relaxed);
+                                sub_c.request_keyframe();
+                            }
+                        } else if track == TRACK_AUDIO {
+                            while let Ok(Some((_, pts_ms, _, payload))) = read_object(&mut recv).await {
+                                sub_c.acked_bytes.fetch_add(payload.len() as u64, Relaxed);
+                                (cb_a)(pts_ms, payload);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        if sub.conn_state() == ConnState::Connected {
+            sub.state.store(ConnState::Disconnected as u8, Relaxed);
+        }
+        conn.close(0u32.into(), b"closed");
+        endpoint.close().await;
+    });
+
+    Ok(state)
+}

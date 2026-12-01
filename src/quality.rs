@@ -161,6 +161,9 @@ pub struct Adaptive {
     loss_samples: u8,
     stable_samples: u8,
     last_update: Instant,
+    prev_rtt_ms: Option<f64>,
+    prev_utility: Option<f64>,
+    pcc_dir: i8,
 }
 
 pub struct Adaptation {
@@ -211,7 +214,123 @@ impl Adaptive {
             loss_samples: 0,
             stable_samples: 0,
             last_update: Instant::now(),
+            prev_rtt_ms: None,
+            prev_utility: None,
+            pcc_dir: 1,
         }
+    }
+
+    /// PCC (Performance-oriented Congestion Control) utility-based rate controller.
+    /// Evaluates delivery rate vs RTT gradient and MoQ group loss/reset rate.
+    pub fn adjust_pcc(
+        &mut self,
+        viewers: usize,
+        total_viewers: usize,
+        loss_rate: Option<f64>,
+        rtt_ms: Option<f64>,
+        congested: bool,
+        below_fps_floor: bool,
+    ) -> Option<Adaptation> {
+        let elapsed = self.last_update.elapsed();
+        if elapsed < Duration::from_secs(2) {
+            return None;
+        }
+        let dt = elapsed.as_secs_f64().max(0.5);
+        self.last_update = Instant::now();
+        let limit = if self.network {
+            self.initial_kbps
+                .min(video_budget(self.upload_kbps, total_viewers))
+        } else {
+            self.initial_kbps
+        };
+        let loss = loss_rate.unwrap_or(0.0).clamp(0.0, 1.0);
+        let rtt_gradient = match (rtt_ms, self.prev_rtt_ms) {
+            (Some(cur), Some(prev)) => ((cur - prev) / dt / 100.0).clamp(-1.0, 1.0),
+            _ => 0.0,
+        };
+        if let Some(cur) = rtt_ms {
+            self.prev_rtt_ms = Some(cur);
+        }
+
+        let r = f64::from(self.target_kbps);
+        let utility = r * (1.0 - 10.0 * loss.min(0.5)) - 4.0 * r * rtt_gradient.max(0.0);
+        let prev_u = self.prev_utility.replace(utility);
+
+        let congested = self.network && congested;
+        let mut reason = "PCC · estabilidade";
+        let target_raw = if self.target_kbps > limit {
+            reason = "orçamento de upload por espectador";
+            limit
+        } else if !self.network || viewers == 0 {
+            self.initial_kbps
+        } else if congested || loss >= 0.04 || rtt_gradient > 0.25 {
+            self.pcc_dir = -1;
+            reason = if congested {
+                "PCC · fila MoQ saturada"
+            } else if loss >= 0.04 {
+                "PCC · descarte de grupos MoQ"
+            } else {
+                "PCC · gradiente de RTT elevado"
+            };
+            let cut = if loss >= 0.12 { 62 } else { 76 };
+            self.target_kbps * cut / 100
+        } else {
+            if let Some(pu) = prev_u {
+                if utility + 1.0 < pu {
+                    self.pcc_dir = -self.pcc_dir;
+                }
+            }
+            if self.pcc_dir > 0 {
+                reason = "PCC · sondagem de aumento";
+                let step = (self.target_kbps / 10).max(200);
+                self.target_kbps + step
+            } else {
+                reason = "PCC · ajuste fino";
+                (self.target_kbps * 95 / 100).max(MIN_VIDEO_KBPS)
+            }
+        };
+
+        let target = target_raw.max(MIN_VIDEO_KBPS).min(limit);
+        let previous_step = self.step;
+        let available = target * 100 / self.initial_kbps;
+        let constrained = self.scale_for_network && available < PROFILE_STEPS[self.step].2;
+        if below_fps_floor || constrained {
+            self.stable_samples = 0;
+            self.pressure_samples = self.pressure_samples.saturating_add(1);
+            if self.pressure_samples >= 2 && self.step + 1 < PROFILE_STEPS.len() {
+                self.step += 1;
+                self.pressure_samples = 0;
+                reason = if below_fps_floor {
+                    self.step = self.step.max(2);
+                    "FPS abaixo de 30 · resolução reduzida"
+                } else {
+                    "orçamento de vídeo reduzido"
+                };
+            }
+        } else {
+            self.pressure_samples = 0;
+            let can_raise = self.step > 0
+                && (!self.scale_for_network || available >= PROFILE_STEPS[self.step - 1].2 + 14);
+            if can_raise && !congested && loss < 0.02 {
+                self.stable_samples += 1;
+                if self.stable_samples >= 3 {
+                    self.step -= 1;
+                    self.stable_samples = 0;
+                    reason = "recuperação do perfil de vídeo";
+                }
+            } else {
+                self.stable_samples = 0;
+            }
+        }
+        if target == self.target_kbps && self.step == previous_step {
+            return None;
+        }
+        self.target_kbps = target;
+        Some(Adaptation {
+            kbps: target,
+            step: self.step,
+            reason,
+        })
     }
 
     pub fn adjust(

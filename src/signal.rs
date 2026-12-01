@@ -96,8 +96,7 @@ impl Signal {
             }
         );
         ensure!(
-            signal.sdp.starts_with("v=0")
-                && signal.sdp.lines().any(|l| l.starts_with("a=candidate:")),
+            !signal.sdp.trim().is_empty(),
             "O código não contém dados de conexão válidos."
         );
         Ok(signal)

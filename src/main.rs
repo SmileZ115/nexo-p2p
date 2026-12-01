@@ -11,6 +11,8 @@ mod display;
 mod integrity;
 mod media;
 mod metrics;
+mod moq;
+mod nostr;
 mod preferences;
 mod preview;
 mod profile;
@@ -313,6 +315,8 @@ fn run(log: Diagnostics, preferences: Preferences) -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
+    moq::init_runtime(runtime.handle().clone());
+    nostr::init_runtime(runtime.handle().clone());
     #[cfg(target_os = "linux")]
     if !options.test_pattern {
         let log = log.clone();

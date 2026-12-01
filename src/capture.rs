@@ -15,6 +15,8 @@ pub struct Capture {
     pub display: Display,
     pub camera: Option<Arc<camera::Feed>>,
     camera_device: Option<gst::Device>,
+    #[cfg(windows)]
+    pub scap: Option<Arc<ScapFeed>>,
     #[cfg(target_os = "linux")]
     portal: Option<Portal>,
 }
@@ -32,6 +34,8 @@ impl CaptureSource {
             display: self.display,
             camera: self.camera,
             camera_device: None,
+            #[cfg(windows)]
+            scap: None,
             #[cfg(target_os = "linux")]
             portal: match self.portal {
                 Some((session, node_id)) => {
@@ -73,6 +77,8 @@ impl Capture {
             display,
             camera: None,
             camera_device: None,
+            #[cfg(windows)]
+            scap: None,
             #[cfg(target_os = "linux")]
             portal: None,
         };
@@ -126,6 +132,23 @@ impl Capture {
         Ok(())
     }
 
+    #[cfg(windows)]
+    pub fn start_scap(&mut self, fps: u32, log: &Diagnostics) {
+        if let Target::Windows { handle, window } = self.display.target {
+            if self.scap.is_none() && scap::is_supported() && scap::has_permission() {
+                match ScapFeed::open(handle, window, fps) {
+                    Ok(feed) => {
+                        self.scap = Some(Arc::new(feed));
+                        log.info("captura", "Captura Windows iniciada via scap (WGC).");
+                    }
+                    Err(err) => {
+                        log.warn("captura", format_args!("scap indisponível ({err:#}); usando d3d11screencapturesrc."));
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub fn linux_video(&self) -> Result<String> {
         match self.display.target {
@@ -174,6 +197,89 @@ pub fn require(component: &str) -> Result<()> {
         "Componente GStreamer indisponível: {component}. Veja os requisitos para sua sessão gráfica no README."
     );
     Ok(())
+}
+
+#[cfg(windows)]
+pub struct ScapFeed {
+    target: scap::Target,
+    fps: u32,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(windows)]
+impl ScapFeed {
+    pub fn open(handle: usize, window: bool, fps: u32) -> Result<Self> {
+        let targets = scap::get_all_targets();
+        let target = targets
+            .into_iter()
+            .find(|item| match (item, window) {
+                (scap::Target::Window(w), true) => w.raw_handle.0 as usize == handle,
+                (scap::Target::Display(d), false) => d.raw_handle.0 as usize == handle,
+                _ => false,
+            })
+            .context("Alvo não encontrado no scap.")?;
+        Ok(Self {
+            target,
+            fps: fps.clamp(1, 120),
+            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    pub fn subscribe(&self, source: &gst_app::AppSrc) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let options = scap::capturer::Options {
+            fps: self.fps,
+            show_cursor: true,
+            target: Some(self.target.clone()),
+            output_type: scap::frame::FrameType::BGRAFrame,
+            ..Default::default()
+        };
+        let mut capturer = scap::capturer::Capturer::build(options)
+            .map_err(|err| anyhow::anyhow!("Falha ao iniciar scap: {err}"))?;
+        let stop = self.stop.clone();
+        let src = source.clone();
+        let fps = self.fps as i32;
+        std::thread::Builder::new()
+            .name("janjinha-scap".into())
+            .spawn(move || {
+                capturer.start_capture();
+                let mut current_dims = (0i32, 0i32);
+                while !stop.load(Relaxed) {
+                    let Ok(frame) = capturer.get_next_frame() else {
+                        break;
+                    };
+                    if let scap::frame::Frame::Video(scap::frame::VideoFrame::BGRA(bgra)) = frame {
+                        if bgra.width <= 0 || bgra.height <= 0 {
+                            continue;
+                        }
+                        if (bgra.width, bgra.height) != current_dims {
+                            current_dims = (bgra.width, bgra.height);
+                            let caps = gst::Caps::builder("video/x-raw")
+                                .field("format", "BGRA")
+                                .field("width", bgra.width)
+                                .field("height", bgra.height)
+                                .field("framerate", gst::Fraction::new(fps, 1))
+                                .build();
+                            src.set_caps(Some(&caps));
+                        }
+                        let buffer = gst::Buffer::from_mut_slice(bgra.data);
+                        if src.push_buffer(buffer).is_err() {
+                            break;
+                        }
+                    }
+                }
+                capturer.stop_capture();
+            })?;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ScapFeed {
+    fn drop(&mut self) {
+        self.stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 #[cfg(target_os = "linux")]

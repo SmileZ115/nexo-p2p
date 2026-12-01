@@ -1534,10 +1534,10 @@ impl Desktop {
             ui.heading("O que há de novo");
             ui.weak(format!("Janjinha {}", env!("CARGO_PKG_VERSION")));
             ui.separator();
-            ui.label("• Correção definitiva do vídeo \"derretendo\" (quadros-chave periódicos garantidos).");
-            ui.label("• Recuperação automática da imagem quando há perda de pacotes na rede.");
-            ui.label("• Decodificação H.264 acelerada por GPU (Direct3D 11) ao assistir no Windows.");
-            ui.label("• Opção em Áudio para ignorar o som do Discord ao transmitir o sistema inteiro.");
+            ui.label("• Novo transporte MoQ sobre Iroh QUIC (com fallback automático por relay WebSocket).");
+            ui.label("• Prioridade estrita áudio > vídeo, GOPs limpos (sem derretimento) e PCC.");
+            ui.label("• Diretório de @usuário e palavras-chave descentralizado via rede Nostr.");
+            ui.label("• Captura Windows via scap (WGC) e opção de ignorar áudio do Discord.");
             ui.add_space(8.0);
             ui.add(primary_button(ui, "Fechar")).clicked()
         });
