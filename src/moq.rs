@@ -22,8 +22,9 @@ use uuid::Uuid;
 use crate::{diagnostics::Diagnostics, metrics, room::hybrid_dns_resolver};
 
 pub const ALPN: &[u8] = b"janjinha/moq/1";
-pub const AUDIO_PRIORITY: i32 = 100;
+pub const AUDIO_PRIORITY: i32 = 1000;
 pub const VIDEO_PRIORITY: i32 = 0;
+pub const BUFFER_KEYFRAME_THRESHOLD_MS: u32 = 200;
 
 const TRACK_AUDIO: u8 = 1;
 const TRACK_VIDEO: u8 = 2;
@@ -378,13 +379,21 @@ impl Publisher {
                     .lock()
                     .ok()
                     .and_then(|t| *t)
-                    .is_none_or(|t| t.elapsed() < Duration::from_secs(30))
+                    .is_none_or(|t| t.elapsed() < Duration::from_secs(5))
             } else if s == ConnState::Connecting {
-                p.created.elapsed() < Duration::from_secs(90)
+                p.created.elapsed() < Duration::from_secs(30)
             } else {
                 true
             }
         });
+        if peers.len() >= max_peers {
+            peers.retain(|p| {
+                !matches!(
+                    p.conn_state(),
+                    ConnState::Failed | ConnState::Disconnected | ConnState::Connecting
+                )
+            });
+        }
         ensure!(
             peers.len() < max_peers,
             "A transmissão aceita até {max_peers} conexões."
@@ -585,7 +594,7 @@ impl Publisher {
                             dropped_groups,
                             request_keyframe,
                         }) => {
-                            if request_keyframe {
+                            if request_keyframe || buffer_ms > BUFFER_KEYFRAME_THRESHOLD_MS {
                                 (kf_ctrl)();
                             }
                             let rtt_ms = conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0);
@@ -634,6 +643,16 @@ impl Publisher {
                 }
             };
             if skip_until_keyframe && !frame.keyframe {
+                continue;
+            }
+            if !frame.keyframe && rx.len() > 8 {
+                // Congestion backlog: drop delta frames so audio keeps QUIC priority
+                // and jump cleanly to the next keyframe.
+                if let Some((_, mut old)) = current.take() {
+                    let _ = old.reset(1u32.into());
+                }
+                skip_until_keyframe = true;
+                (kf_trigger)();
                 continue;
             }
             if frame.keyframe {
@@ -760,6 +779,7 @@ pub struct SubscriberState {
     pub state: AtomicU8,
     pub error: Mutex<Option<String>>,
     pub keyframe_needed: AtomicBool,
+    pub keyframe_notify: Arc<tokio::sync::Notify>,
     pub decoded_fps: AtomicU32,
     pub buffer_ms: AtomicU32,
     pub acked_bytes: AtomicU64,
@@ -776,6 +796,7 @@ impl SubscriberState {
 
     pub fn request_keyframe(&self) {
         self.keyframe_needed.store(true, Relaxed);
+        self.keyframe_notify.notify_one();
     }
 }
 
@@ -804,6 +825,7 @@ pub fn spawn_subscriber(
         state: AtomicU8::new(ConnState::Connecting as u8),
         error: Mutex::new(None),
         keyframe_needed: AtomicBool::new(false),
+        keyframe_notify: Arc::new(tokio::sync::Notify::new()),
         decoded_fps: AtomicU32::new(0),
         buffer_ms: AtomicU32::new(if lan { 35 } else { 85 }),
         acked_bytes: AtomicU64::new(0),
@@ -889,6 +911,7 @@ pub fn spawn_subscriber(
         let mut prev_tick = Instant::now();
         let mut prev_groups_seen = 0u64;
         let mut prev_dropped = 0u64;
+        let mut last_kf_sent = Instant::now() - Duration::from_secs(1);
 
         loop {
             tokio::select! {
@@ -897,14 +920,45 @@ pub fn spawn_subscriber(
                         break;
                     }
                 }
+                _ = sub.keyframe_notify.notified() => {
+                    if last_kf_sent.elapsed() >= Duration::from_millis(300)
+                        && sub.keyframe_needed.swap(false, Relaxed)
+                    {
+                        last_kf_sent = Instant::now();
+                        log.info(
+                            "moq",
+                            format_args!(
+                                "amigo={id} · RequestKeyframe imediato (buffer_ms={}, dropped_groups={})",
+                                sub.buffer_ms.load(Relaxed),
+                                sub.dropped_groups.load(Relaxed),
+                            ),
+                        );
+                        if write_control(&mut ctrl_send, &ControlMsg::RequestKeyframe).await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 _ = telemetry_tick.tick() => {
-                    let req_kf = sub.keyframe_needed.swap(false, Relaxed);
+                    let buffer_ms = sub.buffer_ms.load(Relaxed);
+                    let dropped = sub.dropped_groups.load(Relaxed);
+                    let dropped_increased = dropped > prev_dropped;
+                    let high_buffer = buffer_ms > BUFFER_KEYFRAME_THRESHOLD_MS;
+                    let req_kf = (sub.keyframe_needed.swap(false, Relaxed) || dropped_increased || high_buffer)
+                        && last_kf_sent.elapsed() >= Duration::from_millis(300);
+                    if req_kf {
+                        last_kf_sent = Instant::now();
+                        log.info(
+                            "moq",
+                            format_args!(
+                                "amigo={id} · RequestKeyframe (buffer_ms={buffer_ms}, dropped_groups={dropped})"
+                            ),
+                        );
+                    }
                     let acked_bytes = sub.acked_bytes.load(Relaxed);
                     let acked_frames = sub.acked_frames.load(Relaxed);
-                    let dropped = sub.dropped_groups.load(Relaxed);
                     let msg = ControlMsg::Telemetry {
                         decoded_fps: sub.decoded_fps.load(Relaxed),
-                        buffer_ms: sub.buffer_ms.load(Relaxed),
+                        buffer_ms,
                         acked_bytes,
                         acked_frames,
                         dropped_groups: dropped,

@@ -15,10 +15,10 @@ APP_ID = "io.github.SmileZ115.Janjinha"
 MULTIARCH = "x86_64-linux-gnu"
 NSS_MODULES = ("libsoftokn3.so", "libfreeblpriv3.so", "libfreebl3.so", "libnssdbm3.so", "libnssckbi.so")
 PLUGINS = (
-    "app", "audioconvert", "audiomixer", "audioresample", "audiotestsrc", "coreelements", "dtls",
-    "jpeg", "nice", "openh264", "opus",
-    "pipewire", "pulseaudio", "rtp", "rtpmanager", "sctp", "srtp", "typefindfunctions",
-    "va", "video4linux2", "videoconvertscale", "videofilter", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx", "webrtc", "ximagesrc",
+    "app", "audioconvert", "audiomixer", "audioresample", "audiotestsrc", "coreelements",
+    "jpeg", "openh264", "opus", "opusparse",
+    "pipewire", "pulseaudio", "typefindfunctions",
+    "va", "video4linux2", "videoconvertscale", "videofilter", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx", "ximagesrc",
 )
 # Audio/video servers and the display belong to the desktop session. Their
 # client libraries stay with the host to match the system's own configuration.

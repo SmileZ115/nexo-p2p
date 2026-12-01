@@ -1,6 +1,6 @@
 # Janjinha
 
-Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop em Rust para Windows 11 e Linux x86-64. Todos entram na mesma sala com um link de convite. O vídeo e o áudio seguem diretamente entre quem transmite e quem assiste por WebRTC.
+Compartilhe a tela e o som do PC com amigos. O Janjinha é um aplicativo desktop em Rust para Windows 11 e Linux x86-64. Todos entram na mesma sala com um link de convite. O vídeo e o áudio seguem diretamente entre quem transmite e quem assiste por **MoQ (Media over QUIC)** sobre **Iroh**, sem servidor centralizado.
 
 ## Abrir
 
@@ -47,7 +47,7 @@ Abra **Amigos** no canto inferior direito para registrar um **@username** vincul
 
 Na sala, abra **Arquivos da sala**, escolha um participante e selecione o arquivo. Fora da sala, use **Escolher arquivo…** na conversa com um amigo. O destinatário pode aceitar, escolher o destino ou recusar. As transferências têm progresso, velocidade e cancelamento. O Janjinha envia os arquivos em blocos e verifica BLAKE3 antes de gravar o resultado final. O destino precisa estar em um sistema de arquivos que suporte hard links, como NTFS ou ext4.
 
-As duas pessoas precisam estar online ao mesmo tempo. Se uma sair, reenvie quando ela voltar. O Janjinha usa conexões Iroh criptografadas e não armazena mensagens ou arquivos na nuvem. Em redes restritivas, a transferência pode usar um relay comunitário Iroh e depender da disponibilidade e velocidade dessa rota. O TURN opcional serve apenas para a mídia WebRTC. O modo `--lan` desativa o diretório online e os relays.
+As duas pessoas precisam estar online ao mesmo tempo. Se uma sair, reenvie quando ela voltar. O Janjinha usa conexões Iroh criptografadas e não armazena mensagens ou arquivos na nuvem. Em redes restritivas, a sala e a mídia MoQ fazem fallback automático para os relays do Iroh (WebSocket/HTTPS). O modo `--lan` desativa o diretório Nostr online e os relays.
 
 ### Convites e diretório
 
@@ -95,11 +95,9 @@ Quem transmite pode clicar com o botão direito na própria prévia e abrir **Qu
 
 Em **Configurações → Áudio**, escolha o perfil Opus, o bitrate, mono ou estéreo, correção de perdas (FEC) e economia durante o silêncio (DTX). Em **Vídeo**, escolha VP8, OpenH264 ou Automático. O modo automático tenta H.264 por VA-API no Linux e tenta AMD AMF e Media Foundation no Windows antes do VP8. Em **Interface**, escolha um dos temas claros ou escuros.
 
-O Janjinha limita a fila de quadros antes da codificação e usa blocos de áudio Opus de 10 ms. O receptor ajusta o buffer WebRTC conforme o jitter e os pacotes que chegam depois do prazo. Ao detectar perda, o receptor solicita um quadro completo para recuperar a imagem. O painel **Estatísticas** mostra o tamanho desse buffer e os FPS decodificados e exibidos. O atraso até aparecer na tela também depende da captura, da rede, da decodificação e da saída do espectador.
+O Janjinha limita a fila de quadros antes da codificação, usa blocos de áudio Opus de 10 ms e envia cada faixa em streams QUIC independentes com **priorização real de áudio sobre vídeo** (`AUDIO_PRIORITY > VIDEO_PRIORITY`). O controle de congestionamento PCC ajusta o bitrate pela telemetria do receptor, e ao detectar atraso (`buffer_ms > 200 ms`) ou descarte de grupos, o receptor envia `RequestKeyframe` imediato para recuperar a imagem. O painel **Estatísticas** mostra o tamanho desse buffer, RTT e os FPS decodificados e exibidos.
 
-Os relays comunitários do Iroh conectam os participantes à sala quando necessário. A comunicação da sala é criptografada e transporta presença, catálogo e negociação. O vídeo e o áudio usam a conexão direta WebRTC com auxílio de STUN. O aplicativo dispensa VPN, conta, domínio e hospedagem própria. Alguns NATs, CGNATs ou firewalls podem impedir a conexão direta de mídia. Use `--lan` para montar uma sala na mesma rede e testar sem consultar os serviços externos. [Iroh](https://www.iroh.computer/)
-
-Em redes onde a sala conecta, mas o vídeo falha em `ICE=Failed`, confira se o firewall permite o Janjinha e tente outra rede para isolar o problema. Se a conexão direta continuar indisponível, é possível configurar um servidor TURN próprio ou autorizado nos dois computadores. Salve o endereço `turns://USUARIO:SENHA@SERVIDOR:5349` em **Configurações → Geral → Configurações avançadas** e tente assistir novamente. Você também pode definir `JANJINHA_TURN_SERVER` no ambiente, que tem prioridade sobre a configuração salva. O Janjinha mantém os candidatos diretos e acrescenta a opção de retransmitir mídia via TURN. O modo LAN ignora essa configuração. O instalador não inclui um servidor TURN.
+A descoberta de salas online usa eventos **Nostr** assinados (`kind 30078`) em relays públicos, dispensando servidor centralizado, VPN, conta, domínio e hospedagem própria. A conectividade P2P da sala e da mídia MoQ é feita pelo **Iroh** (QUIC direto com hole-punching e fallback automático via relay quando há NAT/CGNAT restritivo), com reconexão automática da sala usando backoff exponencial. Use `--lan` para montar uma sala na mesma rede sem consultar relays externos. [Iroh](https://www.iroh.computer/)
 
 ## Logs e estatísticas
 
@@ -115,7 +113,7 @@ Abra **Estatísticas** no cartão da grade ou nas opções de uma captura ativa 
 | Wayland autoriza a tela e não aparece vídeo | Procure o nó PipeWire em `[portal]` e o primeiro erro em `[gstreamer]`. Confira o backend ScreenCast da sessão gráfica e a tela escolhida. |
 | Imagem travando | Compare o FPS de captura, codificação e recepção. Confira as perdas e o upload disponível. |
 | Áudio ausente | Veja o pico de áudio do transmissor e se o espectador recebe buffers. Em **Aplicativos específicos**, confirme se o programa está marcado e se o som chegou a tocar ao menos uma vez. |
-| Conexão falha | Se a sala não abrir, confira os eventos `[sala]`. Se ela abrir e o vídeo falhar, compare os candidatos e os estados ICE nos dois logs. |
+| Conexão falha | Se a sala não abrir, confira os eventos `[sala]`. Se ela abrir e o vídeo falhar, confira os eventos `[moq]` e `[recepção]` nos dois logs. |
 
 Os arquivos ficam em `${XDG_STATE_HOME:-~/.local/state}/janjinha/` no Linux e em `%LOCALAPPDATA%\Janjinha\Logs\` no Windows. Em **Configurações → Geral**, você pode salvar outro caminho absoluto. `JANJINHA_LOG_DIR` também permite definir um caminho padrão.
 
@@ -123,7 +121,7 @@ Os arquivos ficam em `${XDG_STATE_HOME:-~/.local/state}/janjinha/` no Linux e em
 
 - `src/desktop.rs` e `src/desktop/` contêm a interface, a grade e os controles. `src/viewer.rs` apresenta vídeo e áudio de outras pessoas e `src/preview.rs` exibe a prévia local.
 - `src/capture.rs` e `src/display.rs` selecionam a fonte de vídeo. `src/audio/` contém o isolamento de áudio por plataforma.
-- `src/room.rs` conecta os participantes e distribui o catálogo e os endereços assinados dos participantes. `src/direct.rs` gerencia mensagens diretas e arquivos P2P. `src/media.rs` e `src/signal.rs` controlam a codificação e a negociação WebRTC.
+- `src/room.rs` conecta os participantes e distribui o catálogo e os endereços assinados dos participantes. `src/nostr.rs` e `src/directory.rs` gerenciam a descoberta descentralizada via Nostr. `src/direct.rs` gerencia mensagens diretas e arquivos P2P. `src/moq.rs`, `src/media.rs` e `src/signal.rs` controlam o transporte MoQ sobre Iroh QUIC, codificação e telemetria.
 - `src/diagnostics.rs` e `src/metrics.rs` registram os diagnósticos.
 
 ### Compilar e testar

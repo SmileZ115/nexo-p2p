@@ -109,11 +109,20 @@ enum RoomAction {
     Clear(bool),
 }
 
+#[derive(Clone)]
 enum RoomTarget {
     Create(String),
     Invite(String),
     Recent(RecentRoom),
 }
+
+struct ReconnectState {
+    target: RoomTarget,
+    attempt: u32,
+    next_at: Instant,
+}
+
+const MAX_RECONNECT_ATTEMPTS: u32 = 6;
 
 #[derive(Default)]
 struct PublishedProfile {
@@ -232,6 +241,8 @@ pub struct Rooms {
     title: String,
     link: String,
     error: Option<String>,
+    reconnect: Option<ReconnectState>,
+    reconnecting: Option<(RoomTarget, u32)>,
 }
 
 impl Rooms {
@@ -268,6 +279,8 @@ impl Rooms {
             title: String::new(),
             link: String::new(),
             error: None,
+            reconnect: None,
+            reconnecting: None,
         }
     }
 
@@ -276,7 +289,7 @@ impl Rooms {
     }
 
     pub fn needs_poll(&self) -> bool {
-        self.room.is_some() || self.busy
+        self.room.is_some() || self.busy || self.reconnect.is_some()
     }
 
     pub fn active(&self) -> bool {
@@ -385,6 +398,8 @@ impl Rooms {
     }
 
     pub fn close_room(&mut self, ctx: &egui::Context, watch: &mut WatchGrid) {
+        self.reconnect = None;
+        self.reconnecting = None;
         let room = self.room.take();
         self.participants_open = false;
         self.profile_card = ProfileCard::default();
@@ -433,6 +448,24 @@ impl Rooms {
             self.task(ctx, generation == self.generation, task);
         }
         let Some(room) = &mut self.room else {
+            if self.opening.is_none()
+                && let Some(pending) = &self.reconnect
+                && Instant::now() >= pending.next_at
+            {
+                let pending = self.reconnect.take().unwrap();
+                let next_attempt = pending.attempt + 1;
+                self.reconnecting = Some((pending.target.clone(), next_attempt));
+                self.host.log.info(
+                    "sala",
+                    format_args!(
+                        "Tentando reconectar à sala (tentativa {next_attempt}/{MAX_RECONNECT_ATTEMPTS})..."
+                    ),
+                );
+                self.open_room(ctx, preferences.nick.as_str(), pending.target);
+                self.error = Some(format!(
+                    "Conexão com a sala perdida · reconectando ({next_attempt}/{MAX_RECONNECT_ATTEMPTS})..."
+                ));
+            }
             watch.take_events();
             return;
         };
@@ -462,8 +495,28 @@ impl Rooms {
             self.room_event(ctx, status, watch, nick, room_sounds, event);
         }
         if self.room.as_ref().is_some_and(Room::disconnected) {
+            let target = self.room.as_ref().and_then(|room| {
+                if room.creator {
+                    Some(RoomTarget::Recent(room.bookmark()))
+                } else {
+                    room.invite_link().ok().map(RoomTarget::Invite)
+                }
+            });
             self.close_room(ctx, watch);
-            self.error = Some("A conexão com a sala foi encerrada.".into());
+            if let Some(target) = target {
+                self.host.log.warn(
+                    "sala",
+                    "Conexão com a sala perdida · iniciando reconexão automática com backoff.",
+                );
+                self.reconnect = Some(ReconnectState {
+                    target,
+                    attempt: 0,
+                    next_at: Instant::now() + Duration::from_secs(1),
+                });
+                self.error = Some("Conexão com a sala perdida · reconectando...".into());
+            } else {
+                self.error = Some("A conexão com a sala foi encerrada.".into());
+            }
             return;
         }
         self.viewer_cues(status, room_sounds);
@@ -1047,6 +1100,8 @@ impl Rooms {
                 self.opening = None;
                 match result {
                     Ok(room) => {
+                        self.reconnect = None;
+                        self.reconnecting = None;
                         let bookmark = room.bookmark();
                         self.update_recent(|recent| {
                             recent.retain(|item| !item.same_room(&bookmark));
@@ -1060,7 +1115,27 @@ impl Rooms {
                     }
                     Err(error) => {
                         self.host.log.warn("sala", format_args!("{error:#}"));
-                        self.error = Some(error.to_string());
+                        if let Some((target, attempt)) = self.reconnecting.take()
+                            && attempt < MAX_RECONNECT_ATTEMPTS
+                        {
+                            let wait_secs = (1u64 << attempt.min(4)).min(15);
+                            self.host.log.warn(
+                                "sala",
+                                format_args!(
+                                    "Reconexão falhou · nova tentativa em {wait_secs}s ({attempt}/{MAX_RECONNECT_ATTEMPTS})"
+                                ),
+                            );
+                            self.reconnect = Some(ReconnectState {
+                                target,
+                                attempt,
+                                next_at: Instant::now() + Duration::from_secs(wait_secs),
+                            });
+                            self.error = Some(format!(
+                                "Conexão com a sala perdida · tentando novamente em {wait_secs}s..."
+                            ));
+                        } else {
+                            self.error = Some(error.to_string());
+                        }
                     }
                 }
                 ctx.request_repaint();

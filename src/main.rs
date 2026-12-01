@@ -819,7 +819,7 @@ async fn invite_stream(host: Arc<Host>, stream: Option<Uuid>) -> ApiResult<Invit
     operation(host, move |session, host| {
         let (id, code) = session.active(stream)?.invite().inspect_err(|_| {
             host.log.warn(
-                "webrtc",
+                "moq",
                 "Falha ao gerar um convite. Verifique o estado da captura e a rede.",
             );
         })?;
@@ -839,14 +839,14 @@ async fn answer(State(host): State<Arc<Host>>, Json(answer): Json<Answer>) -> Ap
         });
         let signal = decoded.inspect_err(|_| {
             host.log
-                .warn("webrtc", "Código de resposta inválido ou de outro convite.");
+                .warn("moq", "Código de resposta inválido ou de outro convite.");
         })?;
         session
             .active(answer.stream)?
             .answer(signal)
             .inspect_err(|_| {
                 host.log
-                    .warn("webrtc", "Não foi possível aplicar a resposta ao convite.");
+                    .warn("moq", "Não foi possível aplicar a resposta ao convite.");
             })
     })
     .await

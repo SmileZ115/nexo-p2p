@@ -11,10 +11,10 @@ import subprocess
 PROJECT = Path(__file__).resolve().parents[2]
 PLUGINS = (
     "amfcodec", "app", "audioconvert", "audiomixer", "audioresample", "audiotestsrc", "coreelements", "d3d11",
-    "dtls", "jpeg", "mediafoundation", "nice", "ogg",
-    "openh264", "opus", "rtp", "rtpmanager", "sctp", "srtp", "typefindfunctions",
+    "jpeg", "mediafoundation", "ogg",
+    "openh264", "opus", "opusparse", "typefindfunctions",
     "videoconvertscale", "videofilter", "videoparsersbad", "videorate", "videotestsrc", "volume", "vpx",
-    "wasapi", "wasapi2", "webrtc",
+    "wasapi", "wasapi2",
 )
 
 

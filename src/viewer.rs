@@ -571,6 +571,9 @@ impl Viewer {
             .and_then(|network| self.playout.adjust(*network));
         if let Some(latency) = latency {
             self.subscriber.buffer_ms.store(latency, Relaxed);
+            if latency > crate::moq::BUFFER_KEYFRAME_THRESHOLD_MS {
+                self.subscriber.request_keyframe();
+            }
         }
         let elapsed = self.last_stats.elapsed();
         if elapsed >= Duration::from_secs(3) && state == ConnState::Connected {
@@ -650,9 +653,15 @@ impl Drop for Viewer {
 fn audio_branch(sink: &str) -> String {
     // Meter and adjust the Opus decoder's S16LE output. Convert after the
     // volume so the device can negotiate its own mix format and sample rate.
+    let parser = if gst::ElementFactory::find("opusparse").is_some() {
+        "opusparse ! "
+    } else {
+        ""
+    };
     format!(
-        "queue name=playback_audio_queue max-size-buffers=32 max-size-bytes=0 max-size-time=320000000 leaky=downstream ! \
-         opusparse ! opusdec plc=true use-inband-fec=true ! volume name=playback_volume ! audioconvert ! audioresample ! {sink}"
+        "audio/x-opus,rate=48000,channels=2,channel-mapping-family=0 ! \
+         queue name=playback_audio_queue max-size-buffers=32 max-size-bytes=0 max-size-time=320000000 leaky=downstream ! \
+         {parser}opusdec plc=true use-inband-fec=true ! volume name=playback_volume ! audioconvert ! audioresample ! {sink}"
     )
 }
 
@@ -713,7 +722,7 @@ fn build_playback_branches(
     peer: &str,
 ) -> Result<(gst_app::AppSrc, Option<gst_app::AppSrc>)> {
     let (decode, decoder_name) = match codec {
-        "VP8" => ("vp8dec", "vp8dec"),
+        "VP8" => ("video/x-vp8 ! vp8dec", "vp8dec"),
         "H264"
             if cfg!(windows)
                 && gst::ElementFactory::find("d3d11h264dec").is_some()
