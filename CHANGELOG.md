@@ -1,5 +1,11 @@
 # Changelog
 
+## Janjinha 0.22.2
+
+- **Correção da exibição da foto de perfil (`88–100 KiB`):** corrigido o limite de decodificação de textura e miniatura em `avatar::decode` (`FULL_AVATAR_BYTES = 100 KiB` em vez de `ASSET_BYTES = 88 KiB`), que fazia fotos válidas entre `88 KiB` e `100 KiB` serem salvas mas não renderizadas na interface nem enviadas na miniatura da sala.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.1
 
 - **Correção definitiva da recepção H.264/VP8/Opus via MoQ:** definidas caps fixas diretamente nos elementos `appsrc` de vídeo e áudio (removendo `capsfilter` intermediários sem evento `CAPS`), eliminando o erro `Filter caps do not completely specify the output format` (`capsfilterN`) ao abrir transmissões.

@@ -224,9 +224,12 @@ pub(super) fn thumbnail(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn decode(data: &[u8], count: usize) -> Result<Vec<Frame>> {
-    ensure!(data.len() <= ASSET_BYTES, "Imagem de perfil grande demais.");
+    ensure!(
+        data.len() <= FULL_AVATAR_BYTES.max(ASSET_BYTES),
+        "Imagem de perfil grande demais."
+    );
     let format = image::guess_format(data)?;
-    let limits = limits(1024, 8 * 1024 * 1024);
+    let limits = limits(2048, 32 * 1024 * 1024);
     if format == ImageFormat::Gif {
         let mut decoder = gif::GifDecoder::new(Cursor::new(data))?;
         decoder.set_limits(limits)?;
@@ -542,5 +545,32 @@ fn processes_png_webp_and_serializes_preferences() -> Result<()> {
     let decoded: crate::preferences::Preferences = serde_json::from_slice(&json)?;
     assert_eq!(decoded.avatar.as_deref(), Some(processed_avatar.as_slice()));
     assert_eq!(decoded.banner.as_deref(), Some(processed_banner.as_slice()));
+    Ok(())
+}
+
+#[test]
+fn decodes_and_thumbnails_avatar_between_asset_and_full_avatar_limit() -> Result<()> {
+    // Regression test: ImageKind::Avatar encodes up to FULL_AVATAR_BYTES (100 KiB),
+    // while ASSET_BYTES is 88 KiB. A ~95 KiB avatar must decode and thumbnail cleanly!
+    let mut noisy = image::RgbImage::new(512, 512);
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    for p in noisy.pixels_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *p = image::Rgb([state as u8, (state >> 8) as u8, (state >> 16) as u8]);
+    }
+    let avatar_bytes = (1..=100)
+        .find_map(|q| {
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, q)
+                .encode_image(&noisy)
+                .ok()?;
+            (bytes.len() > ASSET_BYTES && bytes.len() <= FULL_AVATAR_BYTES).then_some(bytes)
+        })
+        .context("Could not synthesize JPEG in (88 KiB..=100 KiB]")?;
+    let frames = decode(&avatar_bytes, MAX_FRAMES)?;
+    assert_eq!(frames.len(), 1);
+    assert!(thumbnail(&avatar_bytes).is_some());
     Ok(())
 }
