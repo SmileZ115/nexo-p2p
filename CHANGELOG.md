@@ -1,5 +1,13 @@
 # Changelog
 
+## Janjinha 0.22.1
+
+- **Correção definitiva da recepção H.264/VP8/Opus via MoQ:** definidas caps fixas diretamente nos elementos `appsrc` de vídeo e áudio (removendo `capsfilter` intermediários sem evento `CAPS`), eliminando o erro `Filter caps do not completely specify the output format` (`capsfilterN`) ao abrir transmissões.
+- **Detecção de quadros-chave H.264 no transmissor:** corrigida a identificação de keyframes quando o `h264parse` anexa SPS/PPS (`GST_BUFFER_FLAG_HEADER`) aos buffers IDR, eliminando a tela presa em "Aguardando imagem".
+- **Estabilidade de sala, Nostr e perfil:** reconexão automática da sala com backoff exponencial, jitter e timeouts adaptativos (`5s` LAN / `15s` relay Internet), correção de assinatura Schnorr NIP-01 (`sign_raw`), separação `WRITE_RELAYS`/`READ_RELAYS`, empacotamento do `opusparse` e persistência imediata de avatar/banner nas Configurações.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.0
 
 - **Novo transporte MoQ sobre Iroh QUIC:** substituído o WebRTC por Media over QUIC (MoQ) usando o Iroh como camada P2P com fallback automático via relay HTTPS/WebSocket — eliminando configurações de STUN/TURN e quedas de ICE.

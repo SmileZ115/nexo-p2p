@@ -291,7 +291,7 @@ impl Viewer {
         let network: metrics::SharedNetwork = Default::default();
 
         let (video_src, audio_src) =
-            build_playback_branches(&pipeline, &codec, has_audio, &playback, &ui, &log, &id)?;
+            build_playback_branches(&pipeline, &offer, &playback, &ui, &log, &id)?;
 
         let v_src = video_src.clone();
         let v_pb = playback.clone();
@@ -660,8 +660,7 @@ fn audio_branch(sink: &str) -> String {
         ""
     };
     format!(
-        "audio/x-opus,rate=48000,channels=2,channel-mapping-family=0 ! \
-         queue name=playback_audio_queue max-size-buffers=32 max-size-bytes=0 max-size-time=320000000 leaky=downstream ! \
+        "queue name=playback_audio_queue max-size-buffers=32 max-size-bytes=0 max-size-time=320000000 leaky=downstream ! \
          {parser}opusdec plc=true use-inband-fec=true ! volume name=playback_volume ! audioconvert ! audioresample ! {sink}"
     )
 }
@@ -719,32 +718,63 @@ fn playback_audio_negotiates_the_output_device_format() -> Result<()> {
 
 fn build_playback_branches(
     pipeline: &gst::Pipeline,
-    codec: &str,
-    has_audio: bool,
+    offer: &MoqOffer,
     output: &Arc<Playback>,
     ui: &egui::Context,
     log: &Diagnostics,
     peer: &str,
 ) -> Result<(gst_app::AppSrc, Option<gst_app::AppSrc>)> {
-    let (decode, decoder_name) = match codec {
-        "VP8" => ("video/x-vp8 ! vp8dec", "vp8dec"),
+    let width = offer.width.max(1) as i32;
+    let height = offer.height.max(1) as i32;
+    let fps = offer.fps.max(1) as i32;
+    let (decode, decoder_name, video_caps) = match offer.codec.as_str() {
+        "VP8" => (
+            "vp8dec",
+            "vp8dec",
+            gst::Caps::builder("video/x-vp8")
+                .field("width", width)
+                .field("height", height)
+                .field("framerate", gst::Fraction::new(fps, 1))
+                .build(),
+        ),
         "H264"
             if cfg!(windows)
                 && gst::ElementFactory::find("d3d11h264dec").is_some()
                 && gst::ElementFactory::find("d3d11download").is_some() =>
         {
             (
-                "video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! d3d11h264dec ! d3d11download",
+                "h264parse ! d3d11h264dec ! d3d11download",
                 "d3d11h264dec",
+                gst::Caps::builder("video/x-h264")
+                    .field("stream-format", "byte-stream")
+                    .field("alignment", "au")
+                    .field("width", width)
+                    .field("height", height)
+                    .field("framerate", gst::Fraction::new(fps, 1))
+                    .build(),
             )
         }
         "H264" if gst::ElementFactory::find("avdec_h264").is_some() => (
-            "video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! avdec_h264",
+            "h264parse ! avdec_h264",
             "avdec_h264",
+            gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .field("width", width)
+                .field("height", height)
+                .field("framerate", gst::Fraction::new(fps, 1))
+                .build(),
         ),
         "H264" if gst::ElementFactory::find("openh264dec").is_some() => (
-            "video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! openh264dec",
+            "h264parse ! openh264dec",
             "openh264dec",
+            gst::Caps::builder("video/x-h264")
+                .field("stream-format", "byte-stream")
+                .field("alignment", "au")
+                .field("width", width)
+                .field("height", height)
+                .field("framerate", gst::Fraction::new(fps, 1))
+                .build(),
         ),
         "H264" => bail!(
             "Decodificador H.264 indisponível. Use o pacote do Janjinha ou instale o plugin H.264 do GStreamer."
@@ -772,9 +802,10 @@ fn build_playback_branches(
         .by_name("video_src")
         .and_downcast::<gst_app::AppSrc>()
         .context("Entrada de vídeo MoQ indisponível.")?;
+    video_src.set_caps(Some(&video_caps));
     wire_playback_probes(&video_bin, false, output, ui, log, peer)?;
 
-    let audio_src = if has_audio {
+    let audio_src = if offer.has_audio {
         let sink = if cfg!(windows) {
             "wasapi2sink name=playback_audio async=false sync=false provide-clock=false low-latency=false buffer-time=100000 latency-time=20000"
         } else {
@@ -791,6 +822,12 @@ fn build_playback_branches(
             .by_name("audio_src")
             .and_downcast::<gst_app::AppSrc>()
             .context("Entrada de áudio MoQ indisponível.")?;
+        let audio_caps = gst::Caps::builder("audio/x-opus")
+            .field("rate", 48_000i32)
+            .field("channels", 2i32)
+            .field("channel-mapping-family", 0i32)
+            .build();
+        src.set_caps(Some(&audio_caps));
         wire_playback_probes(&audio_bin, true, output, ui, log, peer)?;
         Some(src)
     } else {
@@ -965,4 +1002,82 @@ pub(crate) fn image(sample: &gst::Sample) -> Result<egui::ColorImage> {
         );
     }
     Ok(egui::ColorImage::from_rgba_premultiplied(size, &pixels))
+}
+
+#[cfg(test)]
+#[test]
+fn h264_appsrc_negotiates_without_capsfilter_error() -> Result<()> {
+    gst::init()?;
+    let encoder = if gst::ElementFactory::find("openh264enc").is_some() {
+        "openh264enc usage-type=screen gop-size=5"
+    } else if gst::ElementFactory::find("x264enc").is_some() {
+        "x264enc tune=zerolatency speed-preset=ultrafast key-int-max=5"
+    } else {
+        eprintln!("skipping h264_appsrc_negotiates_without_capsfilter_error: no H.264 encoder");
+        return Ok(());
+    };
+    if gst::ElementFactory::find("h264parse").is_none() {
+        eprintln!("skipping h264_appsrc_negotiates_without_capsfilter_error: h264parse missing");
+        return Ok(());
+    }
+
+    let rx_pipeline = gst::parse::launch(
+        "appsrc name=video_src is-live=true format=time do-timestamp=false ! \
+         queue name=playback_video_queue ! \
+         h264parse ! \
+         fakesink name=out sync=false async=false",
+    )?
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let video_src = rx_pipeline
+        .by_name("video_src")
+        .and_downcast::<gst_app::AppSrc>()
+        .unwrap();
+    let video_caps = gst::Caps::builder("video/x-h264")
+        .field("stream-format", "byte-stream")
+        .field("alignment", "au")
+        .field("width", 320i32)
+        .field("height", 240i32)
+        .field("framerate", gst::Fraction::new(30, 1))
+        .build();
+    video_src.set_caps(Some(&video_caps));
+    rx_pipeline.set_state(gst::State::Playing)?;
+
+    let tx_pipeline = gst::parse::launch(&format!(
+        "videotestsrc num-buffers=8 ! video/x-raw,format=I420,width=320,height=240,framerate=30/1 ! \
+         {encoder} ! h264parse config-interval=-1 ! \
+         video/x-h264,stream-format=byte-stream,alignment=au ! \
+         appsink name=enc_out sync=false async=false"
+    ))?
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    let enc_out = tx_pipeline
+        .by_name("enc_out")
+        .and_downcast::<gst_app::AppSink>()
+        .unwrap();
+    tx_pipeline.set_state(gst::State::Playing)?;
+
+    let mut pushed = 0usize;
+    while let Ok(sample) = enc_out.pull_sample() {
+        if let Some(buf) = sample.buffer() {
+            let copy = buf.copy_deep()?;
+            assert_eq!(video_src.push_buffer(copy), Ok(gst::FlowSuccess::Ok));
+            pushed += 1;
+        }
+    }
+    let _ = video_src.end_of_stream();
+    let bus = rx_pipeline.bus().unwrap();
+    let msg = bus
+        .timed_pop_filtered(
+            gst::ClockTime::from_seconds(5),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        )
+        .context("Timeout waiting for rx_pipeline EOS")?;
+    if let gst::MessageView::Error(err) = msg.view() {
+        bail!("rx_pipeline error: {} ({:?})", err.error(), err.debug());
+    }
+    let _ = tx_pipeline.set_state(gst::State::Null);
+    let _ = rx_pipeline.set_state(gst::State::Null);
+    assert!(pushed >= 5);
+    Ok(())
 }
