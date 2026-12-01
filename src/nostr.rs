@@ -1,5 +1,6 @@
-use std::sync::OnceLock;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, ensure};
 use futures_util::{SinkExt, StreamExt};
@@ -15,14 +16,55 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 pub const DEFAULT_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
     "wss://nos.lol",
-    "wss://relay.nostr.band",
-    "wss://nostr.wine",
+    "wss://relay.primal.net",
+    "wss://offchain.pub",
 ];
 
 pub const KIND_APP_DATA: u16 = 30078;
-const RELAY_TIMEOUT: Duration = Duration::from_secs(7);
+const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_RELAY_BACKOFF_SECS: u64 = 120;
 
 static RUNTIME: OnceLock<Handle> = OnceLock::new();
+static RELAY_HEALTH: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> = OnceLock::new();
+
+fn relay_health() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
+    RELAY_HEALTH.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn active_relays(relays: &[String]) -> Vec<String> {
+    let now = Instant::now();
+    let Ok(mut map) = relay_health().lock() else {
+        return relays.to_vec();
+    };
+    let available: Vec<String> = relays
+        .iter()
+        .filter(|r| map.get(*r).is_none_or(|(_, until)| now >= *until))
+        .cloned()
+        .collect();
+    if available.is_empty() {
+        // Todos os relays entraram em backoff; limpa para tentar novamente.
+        for r in relays {
+            map.remove(r);
+        }
+        relays.to_vec()
+    } else {
+        available
+    }
+}
+
+fn mark_relay_failed(relay: &str) {
+    if let Ok(mut map) = relay_health().lock() {
+        let fails = map.get(relay).map_or(1, |(n, _)| n.saturating_add(1));
+        let secs = (5u64 << (fails - 1).min(5)).min(MAX_RELAY_BACKOFF_SECS);
+        map.insert(relay.to_owned(), (fails, Instant::now() + Duration::from_secs(secs)));
+    }
+}
+
+fn mark_relay_ok(relay: &str) {
+    if let Ok(mut map) = relay_health().lock() {
+        map.remove(relay);
+    }
+}
 
 pub fn init_runtime(handle: Handle) {
     let _ = RUNTIME.set(handle);
@@ -117,35 +159,49 @@ fn event_hash(
 pub async fn publish(relays: &[String], event: &Event) -> Result<()> {
     let payload = serde_json::to_string(&("EVENT", event))?;
     let event_id = event.id.clone();
-    let mut set = JoinSet::new();
-    for relay in relays {
-        let relay = relay.clone();
-        let payload = payload.clone();
-        let event_id = event_id.clone();
-        set.spawn(async move {
-            timeout(RELAY_TIMEOUT, publish_one(&relay, &payload, &event_id))
-                .await
-                .map_err(|_| anyhow!("Timeout no relay {relay}"))?
-        });
-    }
-    let mut successes = 0usize;
+    let candidates = active_relays(relays);
     let mut last_err = None;
-    while let Some(res) = set.join_next().await {
-        match res {
-            Ok(Ok(())) => successes += 1,
-            Ok(Err(e)) => last_err = Some(e),
-            Err(e) => last_err = Some(anyhow!(e)),
+
+    for (idx, relay) in candidates.iter().enumerate() {
+        match timeout(RELAY_TIMEOUT, publish_one(relay, &payload, &event_id)).await {
+            Ok(Ok(())) => {
+                mark_relay_ok(relay);
+                // Replica em background para os demais relays saudáveis sem travar o chamador.
+                let rest: Vec<String> = candidates.iter().skip(idx + 1).cloned().collect();
+                if !rest.is_empty()
+                    && let Some(handle) = RUNTIME.get()
+                {
+                    let payload = payload.clone();
+                    let event_id = event_id.clone();
+                    handle.spawn(async move {
+                        for other in rest {
+                            match timeout(RELAY_TIMEOUT, publish_one(&other, &payload, &event_id)).await {
+                                Ok(Ok(())) => mark_relay_ok(&other),
+                                _ => mark_relay_failed(&other),
+                            }
+                        }
+                    });
+                }
+                return Ok(());
+            }
+            Ok(Err(e)) => {
+                mark_relay_failed(relay);
+                last_err = Some(e);
+            }
+            Err(_) => {
+                mark_relay_failed(relay);
+                last_err = Some(anyhow!("Timeout ({}s) no relay {relay}", RELAY_TIMEOUT.as_secs()));
+            }
         }
     }
-    ensure!(
-        successes > 0,
+
+    Err(anyhow!(
         "{}",
         last_err.map_or_else(
             || "Nenhum relay Nostr respondeu.".to_owned(),
             |e| format!("Falha ao publicar no Nostr: {e:#}")
         )
-    );
-    Ok(())
+    ))
 }
 
 async fn publish_one(relay: &str, payload: &str, event_id: &str) -> Result<()> {
@@ -188,15 +244,20 @@ pub async fn query(relays: &[String], d_tag: &str, limit: usize) -> Result<Vec<E
     let sub_id = format!("jnj-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let req = serde_json::to_string(&("REQ", &sub_id, filter))?;
     let mut set = JoinSet::new();
-    for relay in relays {
-        let relay = relay.clone();
+    for relay in active_relays(relays) {
         let req = req.clone();
         let sub_id = sub_id.clone();
         set.spawn(async move {
-            timeout(RELAY_TIMEOUT, query_one(&relay, &sub_id, &req))
-                .await
-                .unwrap_or_else(|_| Ok(Vec::new()))
-                .unwrap_or_default()
+            match timeout(RELAY_TIMEOUT, query_one(&relay, &sub_id, &req)).await {
+                Ok(Ok(list)) => {
+                    mark_relay_ok(&relay);
+                    list
+                }
+                _ => {
+                    mark_relay_failed(&relay);
+                    Vec::new()
+                }
+            }
         });
     }
     let mut events = Vec::new();
