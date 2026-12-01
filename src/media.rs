@@ -785,6 +785,17 @@ impl Broadcast {
             );
         }
 
+        let mut adaptive = Adaptive::new(options.quality, preset.kbps);
+        let mut active_preset = preset;
+        if !options.lan {
+            let start_kbps = adaptive.enable_internet_slow_start();
+            if start_kbps != preset.kbps {
+                if let Some(encoder) = pipeline.by_name("video_encoder") {
+                    codec.set_bitrate(&encoder, start_kbps);
+                }
+                active_preset.kbps = start_kbps;
+            }
+        }
         let mut broadcast = Self {
             id: options.id,
             title: options.title.clone(),
@@ -795,7 +806,7 @@ impl Broadcast {
             captured_audio: audio.cloned(),
             pipeline,
             codec,
-            preset,
+            preset: active_preset,
             requested: preset,
             nominal: preset,
             display: capture.display.id,
@@ -806,7 +817,7 @@ impl Broadcast {
             target: capture.display.target,
             audio_source,
             nick: options.nick.clone(),
-            adaptive: Adaptive::new(options.quality, preset.kbps),
+            adaptive,
             app_audio: None,
             _capture: None,
             started: Instant::now(),
@@ -969,7 +980,7 @@ impl Broadcast {
             let adaptive = &mut self.adaptive;
             let snapshot = self.publisher.peers_snapshot();
             let mut viewers = 0;
-            let mut congested = true;
+            let mut congested = false;
             let mut losses = Vec::new();
             let mut rtts = Vec::new();
             for peer in snapshot.iter().filter(|peer| {
@@ -980,7 +991,7 @@ impl Broadcast {
             }) {
                 viewers += 1;
                 if let Ok(t) = peer.telemetry.try_lock() {
-                    congested &= t.is_locally_congested();
+                    congested |= t.is_locally_congested();
                     if t.sampled_at
                         .is_some_and(|time| time.elapsed() < Duration::from_secs(9))
                         && let Some(loss) = t.loss_frac
@@ -990,8 +1001,6 @@ impl Broadcast {
                     if let Some(rtt) = t.rtt_ms {
                         rtts.push(rtt);
                     }
-                } else {
-                    congested = false;
                 }
             }
             let keyframe_interval = if losses.iter().any(|&l| l >= 0.01) {
@@ -1009,28 +1018,17 @@ impl Broadcast {
                 }
                 self.last_keyframe = Instant::now();
             }
-            let min_loss = (viewers > 0 && losses.len() == viewers)
-                .then(|| losses.iter().copied().reduce(f64::min))
-                .flatten();
-            let severe_loss = losses
-                .iter()
-                .copied()
-                .reduce(f64::max)
-                .filter(|&max_loss| max_loss >= 0.12);
-            let loss = match (min_loss, severe_loss) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
+            let loss = losses.iter().copied().reduce(f64::max);
             let max_rtt = rtts.into_iter().reduce(f64::max);
-            congested &= viewers > 0;
+            let encoded_fps = self.metrics.latest.map(|sample| sample.encoded_fps);
+            let target_fps = self.preset.fps;
+            let fps_floor = (target_fps * 2) / 3;
             let slow = self.metrics.latest.is_some_and(|sample| {
-                sample.encoded_fps < 28
-                    && (sample.capture_fps >= 29
+                sample.encoded_fps < fps_floor
+                    && (sample.capture_fps >= fps_floor
                         || (sample.capture_fps >= 8
                             && sample.encoded_fps * 5 < sample.capture_fps * 4))
             });
-            let encoded_fps = self.metrics.latest.map(|sample| sample.encoded_fps);
-            let target_fps = self.preset.fps;
             if let Some(change) = adaptive.adjust_pcc(
                 viewers,
                 total_viewers.max(viewers),
@@ -1049,8 +1047,10 @@ impl Broadcast {
                 self.log.info(
                     "pcc",
                     format_args!(
-                        "alvo: {prev_kbps}->{} kb/s · motivo={} · sinais={{rtt={max_rtt:?}, loss={loss:?}, congested={congested}, fps={encoded_fps:?}/{target_fps}}}",
-                        change.kbps, change.reason,
+                        "alvo: {prev_kbps}->{} kb/s · motivo={} · sinais={{rtt={max_rtt:?}, gradient={:.2}, loss={loss:?}, congested={congested}, fps={encoded_fps:?}/{target_fps}}}",
+                        change.kbps,
+                        change.reason,
+                        adaptive.last_rtt_gradient(),
                     ),
                 );
                 let profile = smaller_profile(self.nominal, change.step);

@@ -1,9 +1,15 @@
 # Changelog
 
+## Janjinha 0.22.8
+
+- **Slow-start na Internet (`4500 kb/s`) e recuperação em `5s` por degrau consecutivo:** transmissões fora da LAN agora iniciam em `4500 kb/s` (evitando saturar a fila QUIC/relay com picos de `8000 kb/s` na entrada) e escalam conforme a rede responde; após a primeira janela limpa de `10s`, os degraus consecutivos de subida do PCC passam a usar `5s`, reduzindo pela metade o tempo de retorno para `720p30+`.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.7
 
 - **Correção do travamento permanente em 270p/420 kb/s após congestão:** `PeerTelemetry` agora mede perda e congestão local por janela recente (`is_locally_congested()` com decaimento de 3s e `loss_frac` por delta de grupos) em vez de contadores cumulativos da sessão inteira, permitindo que o PCC volte a subir assim que a rede estabiliza.
-- **Recuperação estável para 720p30+:** adicionada tolerância de jitter de `±2 fps` (ex.: `29/30`, `59/60`) na detecção de encoder saudável e na trava de FPS, exigido `rtt >= 120 ms` para corte por gradiente de RTT, e evitado salto de `1080p30` para `720p60` quando o bitrate já está abaixo de `2500 kb/s` (descendo direto para `720p30`).
+- **Recuperação estável para 720p30+ e proteção de CPU/pior peer:** adicionada tolerância de jitter de `±2 fps` (ex.: `29/30`, `59/60`) na detecção de encoder saudável, floor proporcional ao alvo (`2/3` de `target_fps`, ex.: `40` para `60 fps` e `20` para `30 fps`), descida forçada de resolução após `30s` contínuos de saturação crítica de CPU (`< target_fps / 2`), exigido `rtt >= 120 ms` para corte por gradiente de RTT, agregação de perda/congestão pelo pior peer (`max(loss_frac)` e `any(congested)`), log de `gradient` em `[pcc]` e descida direta para `720p30` sem salto para `60 fps`.
 
 Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
 

@@ -9,6 +9,9 @@ const DEFAULT_UPLOAD_KBPS: u32 = 5_500;
 const AUDIO_WITH_OVERHEAD_KBPS: u32 = 160;
 const MIN_VIDEO_KBPS: u32 = 420;
 const HYSTERESIS_DURATION: Duration = Duration::from_secs(10);
+const RECOVERY_STEP_DURATION: Duration = Duration::from_secs(5);
+const CRITICAL_FPS_DURATION: Duration = Duration::from_secs(30);
+pub const INTERNET_SLOW_START_KBPS: u32 = 4_500;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Resolution {
@@ -155,15 +158,19 @@ pub struct Adaptive {
     pub upload_kbps: Option<u32>,
     pub target_kbps: u32,
     initial_kbps: u32,
+    start_kbps: u32,
     pub network: bool,
     scale_for_network: bool,
     step: usize,
+    recovering: bool,
     pressure_samples: u8,
     loss_samples: u8,
     stable_samples: u8,
     last_update: Instant,
     clean_since: Option<Instant>,
+    critical_fps_since: Option<Instant>,
     prev_rtt_ms: Option<f64>,
+    last_rtt_gradient: f64,
     prev_utility: Option<f64>,
     pcc_dir: i8,
 }
@@ -211,18 +218,35 @@ impl Adaptive {
             upload_kbps,
             target_kbps: initial_kbps,
             initial_kbps,
+            start_kbps: initial_kbps,
             network,
             scale_for_network: matches!(quality, Quality::Auto { .. }),
             step: 0,
+            recovering: false,
             pressure_samples: 0,
             loss_samples: 0,
             stable_samples: 0,
             last_update: Instant::now(),
             clean_since: None,
+            critical_fps_since: None,
             prev_rtt_ms: None,
+            last_rtt_gradient: 0.0,
             prev_utility: None,
             pcc_dir: 1,
         }
+    }
+
+    pub fn last_rtt_gradient(&self) -> f64 {
+        self.last_rtt_gradient
+    }
+
+    pub fn enable_internet_slow_start(&mut self) -> u32 {
+        if self.network && self.initial_kbps > INTERNET_SLOW_START_KBPS {
+            self.start_kbps = INTERNET_SLOW_START_KBPS;
+            self.target_kbps = INTERNET_SLOW_START_KBPS;
+            self.recovering = true;
+        }
+        self.target_kbps
     }
 
     /// PCC (Performance-oriented Congestion Control) utility-based rate controller.
@@ -268,6 +292,7 @@ impl Adaptive {
         if let Some(cur) = rtt_ms {
             self.prev_rtt_ms = Some(cur);
         }
+        self.last_rtt_gradient = rtt_gradient;
 
         let r = f64::from(self.target_kbps);
         let utility = r * (1.0 - 10.0 * loss.min(0.5)) - 4.0 * r * rtt_gradient.max(0.0);
@@ -280,17 +305,25 @@ impl Adaptive {
 
         let target_raw = if self.target_kbps > limit {
             self.clean_since = None;
+            self.recovering = false;
             reason = "orçamento de upload por espectador";
             limit
         } else if !self.network {
             if encoder_choked {
                 self.clean_since = None;
+                self.recovering = false;
                 reason = "PCC · encoder saturado";
             } else if self.step > 0 && encoder_healthy {
+                let wait = if self.recovering {
+                    RECOVERY_STEP_DURATION
+                } else {
+                    HYSTERESIS_DURATION
+                };
                 let clean_elapsed = self.clean_since.get_or_insert_with(Instant::now).elapsed();
-                if clean_elapsed >= HYSTERESIS_DURATION {
+                if clean_elapsed >= wait {
                     self.step -= 1;
                     stepped_up = true;
+                    self.recovering = true;
                     self.clean_since = Some(Instant::now());
                     let (prev_w, prev_h, _, _) = PROFILE_STEPS[previous_step];
                     let (new_w, new_h, _, _) = PROFILE_STEPS[self.step];
@@ -306,10 +339,12 @@ impl Adaptive {
             self.initial_kbps
         } else if viewers == 0 {
             self.clean_since = None;
-            self.initial_kbps
+            self.recovering = self.start_kbps < self.initial_kbps;
+            self.start_kbps
         } else if encoder_choked {
             // CPU safety lock: freeze bitrate (neither increase nor decrease) while encoder is choked.
             self.clean_since = None;
+            self.recovering = false;
             self.stable_samples = 0;
             self.pcc_dir = -1;
             reason = "PCC · encoder saturado";
@@ -319,6 +354,7 @@ impl Adaptive {
             || (rtt_gradient > 0.40 && rtt_ms.is_some_and(|rtt| rtt >= 120.0))
         {
             self.clean_since = None;
+            self.recovering = false;
             self.stable_samples = 0;
             self.pcc_dir = -1;
             reason = if congested {
@@ -332,13 +368,19 @@ impl Adaptive {
             self.target_kbps * cut / 100
         } else if !zero_loss || !encoder_healthy || rtt_ms.is_some_and(|rtt| rtt >= 500.0) {
             self.clean_since = None;
+            self.recovering = false;
             self.stable_samples = 0;
             self.target_kbps
         } else {
             // Clean network (loss == 0%) and healthy encoder (encoded_fps >= target_fps).
-            // Enforce 10s hysteresis before climbing 1 single step: Bitrate -> FPS -> Resolution.
+            // Enforce 10s hysteresis after a drop, then 5s per consecutive step: Bitrate -> FPS -> Resolution.
+            let wait = if self.recovering {
+                RECOVERY_STEP_DURATION
+            } else {
+                HYSTERESIS_DURATION
+            };
             let clean_elapsed = self.clean_since.get_or_insert_with(Instant::now).elapsed();
-            if clean_elapsed >= HYSTERESIS_DURATION {
+            if clean_elapsed >= wait {
                 let step_ceiling = if self.scale_for_network && self.step > 0 {
                     PROFILE_STEPS[self.step - 1].3.min(limit)
                 } else {
@@ -346,6 +388,7 @@ impl Adaptive {
                 };
                 if self.target_kbps < step_ceiling {
                     self.pcc_dir = 1;
+                    self.recovering = true;
                     let increment = (self.target_kbps / 4).clamp(200, 500);
                     self.clean_since = Some(Instant::now());
                     reason = "PCC · recuperação em degrau (bitrate)";
@@ -356,6 +399,7 @@ impl Adaptive {
                     self.pcc_dir = 1;
                     self.step -= 1;
                     stepped_up = true;
+                    self.recovering = true;
                     self.clean_since = Some(Instant::now());
                     let (prev_w, prev_h, _, _) = PROFILE_STEPS[previous_step];
                     let (new_w, new_h, _, _) = PROFILE_STEPS[self.step];
@@ -375,15 +419,38 @@ impl Adaptive {
 
         let target = target_raw.max(MIN_VIDEO_KBPS).min(limit);
         let constrained = self.scale_for_network && target < PROFILE_STEPS[self.step].3;
-        if !stepped_up && (below_fps_floor || constrained) {
+        let critical_fps = encoded_fps.is_some_and(|fps| fps < target_fps / 2);
+        let critical_cpu_step_down = if critical_fps {
+            self.critical_fps_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                >= CRITICAL_FPS_DURATION
+        } else {
+            self.critical_fps_since = None;
+            false
+        };
+        if !stepped_up && critical_cpu_step_down && self.step + 1 < PROFILE_STEPS.len() {
+            self.step += 1;
+            if self.step == 2 {
+                self.step = 3;
+            }
+            self.critical_fps_since = Some(Instant::now());
+            self.pressure_samples = 0;
             self.clean_since = None;
+            self.recovering = false;
+            reason = "saturação crítica de CPU · resolução reduzida";
+        } else if !stepped_up && (below_fps_floor || constrained) {
+            self.clean_since = None;
+            self.recovering = false;
             self.pressure_samples = self.pressure_samples.saturating_add(1);
             if self.pressure_samples >= 2 && self.step + 1 < PROFILE_STEPS.len() {
                 self.step += 1;
                 self.pressure_samples = 0;
                 reason = if below_fps_floor {
-                    self.step = self.step.max(2);
-                    "FPS abaixo de 30 · resolução reduzida"
+                    if self.step == 2 {
+                        self.step = 3;
+                    }
+                    "FPS abaixo do mínimo · resolução reduzida"
                 } else {
                     if self.step == 2 && target < PROFILE_STEPS[2].3 {
                         self.step = 3;
@@ -829,5 +896,135 @@ mod pcc_tests {
             .adjust_pcc(1, 1, Some(0.0), Some(80.0), false, false, Some(30), 30)
             .unwrap();
         assert_eq!(change.step, 3, "should jump 1080p30 -> 720p30, not 720p60");
+    }
+
+    #[test]
+    fn pcc_steps_down_proportionally_without_jumping_to_60fps() {
+        let quality = Quality::Auto {
+            upload_kbps: Some(100_000),
+        };
+        let original = PRESETS[0]; // 1080p60
+        let mut controller = Adaptive::new(quality, original.kbps);
+        // 1080p60 -> 1080p30 (step 0 -> 1)
+        controller.last_update -= Duration::from_secs(3);
+        assert!(
+            controller
+                .adjust_pcc(1, 1, Some(0.0), Some(40.0), false, true, Some(38), 60)
+                .is_none()
+        );
+        controller.last_update -= Duration::from_secs(3);
+        let c1 = controller
+            .adjust_pcc(1, 1, Some(0.0), Some(40.0), false, true, Some(38), 60)
+            .unwrap();
+        assert_eq!(c1.step, 1);
+
+        // 1080p30 -> 720p30 (step 1 -> 3, skipping 720p60)
+        controller.last_update -= Duration::from_secs(3);
+        assert!(
+            controller
+                .adjust_pcc(1, 1, Some(0.0), Some(40.0), false, true, Some(18), 30)
+                .is_none()
+        );
+        controller.last_update -= Duration::from_secs(3);
+        let c2 = controller
+            .adjust_pcc(1, 1, Some(0.0), Some(40.0), false, true, Some(18), 30)
+            .unwrap();
+        assert_eq!(c2.step, 3);
+    }
+
+    #[test]
+    fn pcc_forces_step_down_after_30s_critical_fps_even_with_frozen_bitrate() {
+        let quality = Quality::Auto {
+            upload_kbps: Some(100_000),
+        };
+        let original = PRESETS[0]; // 1080p60
+        let mut controller = Adaptive::new(quality, original.kbps);
+        controller.critical_fps_since = Some(Instant::now() - Duration::from_secs(31));
+        controller.last_update -= Duration::from_secs(3);
+        let change = controller
+            .adjust_pcc(1, 1, Some(0.0), Some(40.0), false, false, Some(20), 60)
+            .unwrap();
+        assert_eq!(change.step, 1);
+        assert_eq!(change.kbps, original.kbps);
+        assert_eq!(change.reason, "saturação crítica de CPU · resolução reduzida");
+    }
+
+    #[test]
+    fn pcc_uses_10s_after_drop_then_5s_for_consecutive_recovery_steps() {
+        let quality = Quality::Auto {
+            upload_kbps: Some(50_000),
+        };
+        let original = PRESETS[0];
+        let mut controller = Adaptive::new(quality, original.kbps);
+        for _ in 0..4 {
+            controller.last_update -= Duration::from_secs(3);
+            controller.adjust_pcc(1, 1, Some(0.15), Some(140.0), false, false, Some(60), 60);
+        }
+        controller.step = 6;
+        controller.pressure_samples = 0;
+
+        // First recovery step requires full 10s hysteresis (6s is not enough).
+        controller.clean_since = Some(Instant::now() - Duration::from_secs(6));
+        controller.last_update -= Duration::from_secs(3);
+        assert!(
+            controller
+                .adjust_pcc(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+                .is_none()
+        );
+
+        controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
+        controller.last_update -= Duration::from_secs(3);
+        assert!(
+            controller
+                .adjust_pcc(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+                .is_some()
+        );
+
+        // Consecutive clean recovery step only needs 5s.
+        controller.clean_since = Some(Instant::now() - Duration::from_secs(6));
+        controller.last_update -= Duration::from_secs(3);
+        assert!(
+            controller
+                .adjust_pcc(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+                .is_some()
+        );
+
+        // Any loss resets back to 10s hysteresis.
+        controller.last_update -= Duration::from_secs(3);
+        let _ = controller.adjust_pcc(1, 1, Some(0.05), Some(40.0), false, false, Some(30), 30);
+        controller.clean_since = Some(Instant::now() - Duration::from_secs(6));
+        controller.last_update -= Duration::from_secs(3);
+        assert!(
+            controller
+                .adjust_pcc(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pcc_internet_slow_start_caps_initial_target_and_ramps_up() {
+        let quality = Quality::Auto {
+            upload_kbps: Some(100_000),
+        };
+        let mut controller = Adaptive::new(quality, 8_000);
+        assert_eq!(controller.enable_internet_slow_start(), INTERNET_SLOW_START_KBPS);
+        assert_eq!(controller.target_kbps, INTERNET_SLOW_START_KBPS);
+
+        // With 0 viewers, target stays at slow-start ceiling.
+        controller.last_update -= Duration::from_secs(3);
+        assert!(
+            controller
+                .adjust_pcc(0, 0, None, None, false, false, Some(60), 60)
+                .is_none()
+        );
+        assert_eq!(controller.target_kbps, INTERNET_SLOW_START_KBPS);
+
+        // With clean network and 5s elapsed, ramps up toward initial_kbps.
+        controller.clean_since = Some(Instant::now() - Duration::from_secs(6));
+        controller.last_update -= Duration::from_secs(3);
+        let change = controller
+            .adjust_pcc(1, 1, Some(0.0), Some(60.0), false, false, Some(60), 60)
+            .unwrap();
+        assert_eq!(change.kbps, 5_000);
     }
 }
