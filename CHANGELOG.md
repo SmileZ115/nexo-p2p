@@ -1,5 +1,12 @@
 # Changelog
 
+## Janjinha 0.22.7
+
+- **Correção do travamento permanente em 270p/420 kb/s após congestão:** `PeerTelemetry` agora mede perda e congestão local por janela recente (`is_locally_congested()` com decaimento de 3s e `loss_frac` por delta de grupos) em vez de contadores cumulativos da sessão inteira, permitindo que o PCC volte a subir assim que a rede estabiliza.
+- **Recuperação estável para 720p30+:** adicionada tolerância de jitter de `±2 fps` (ex.: `29/30`, `59/60`) na detecção de encoder saudável e na trava de FPS, exigido `rtt >= 120 ms` para corte por gradiente de RTT, e evitado salto de `1080p30` para `720p60` quando o bitrate já está abaixo de `2500 kb/s` (descendo direto para `720p30`).
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.6
 
 - **PCC com histerese de 10s, recuperação em degraus (`Bitrate → FPS → Resolução`) e trava de CPU:** após queda de bitrate ou a cada degrau subido, aguarda `>= 10s` com `loss == 0%` e `encoded_fps >= target_fps` antes de subir 1 único degrau (`+200..500 kb/s` até o teto do degrau atual, só promovendo FPS/resolução quando o bitrate atinge o teto com encoder saudável); se `encoded_fps < target_fps`, congela o bitrate atual até a CPU respirar.

@@ -126,9 +126,64 @@ pub struct PeerTelemetry {
     pub loss_frac: Option<f64>,
     pub lost_groups_local: u64,
     pub sent_groups_local: u64,
+    pub last_local_drop_at: Option<Instant>,
     prev_acked_bytes: u64,
     prev_dropped_groups: u64,
+    prev_lost_groups_local: u64,
     prev_sent_groups: u64,
+}
+
+impl PeerTelemetry {
+    pub fn record_local_drop(&mut self) {
+        self.lost_groups_local += 1;
+        self.last_local_drop_at = Some(Instant::now());
+    }
+
+    pub fn is_locally_congested(&self) -> bool {
+        self.last_local_drop_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_telemetry(
+        &mut self,
+        now: Instant,
+        decoded_fps: u32,
+        buffer_ms: u32,
+        acked_bytes: u64,
+        acked_frames: u64,
+        dropped_groups: u64,
+        rtt_ms: Option<f64>,
+    ) {
+        if let Some(prev) = self.sampled_at {
+            let dt = now.duration_since(prev).as_secs_f64().max(0.1);
+            let delta_bytes = acked_bytes.saturating_sub(self.prev_acked_bytes);
+            self.kbps = Some(((delta_bytes as f64 * 8.0 / dt) / 1000.0).round() as u32);
+            let delta_remote_drop = dropped_groups.saturating_sub(self.prev_dropped_groups);
+            let delta_local_drop = self
+                .lost_groups_local
+                .saturating_sub(self.prev_lost_groups_local);
+            let delta_drop = delta_remote_drop.max(delta_local_drop);
+            let delta_sent = self.sent_groups_local.saturating_sub(self.prev_sent_groups);
+            let total = delta_sent + delta_drop;
+            self.loss_frac = Some(if total > 0 {
+                (delta_drop as f64 / total as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            });
+        }
+        self.prev_acked_bytes = acked_bytes;
+        self.prev_dropped_groups = dropped_groups;
+        self.prev_lost_groups_local = self.lost_groups_local;
+        self.prev_sent_groups = self.sent_groups_local;
+        self.sampled_at = Some(now);
+        self.decoded_fps = decoded_fps;
+        self.buffer_ms = buffer_ms;
+        self.acked_bytes = acked_bytes;
+        self.acked_frames = acked_frames;
+        self.dropped_groups = dropped_groups;
+        self.rtt_ms = rtt_ms;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -472,7 +527,7 @@ impl Publisher {
             if let Some(tx) = peer.video_tx.lock().unwrap().as_ref() {
                 if tx.try_send(frame.clone()).is_err() {
                     if let Ok(mut t) = peer.telemetry.try_lock() {
-                        t.lost_groups_local += 1;
+                        t.record_local_drop();
                     }
                 }
             }
@@ -629,30 +684,15 @@ impl Publisher {
                             }
                             let rtt_ms = conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0);
                             if let Ok(mut t) = peer.telemetry.lock() {
-                                let now = Instant::now();
-                                if let Some(prev) = t.sampled_at {
-                                    let dt = now.duration_since(prev).as_secs_f64().max(0.1);
-                                    let delta_bytes = acked_bytes.saturating_sub(t.prev_acked_bytes);
-                                    t.kbps = Some(((delta_bytes as f64 * 8.0 / dt) / 1000.0).round() as u32);
-                                    let delta_drop = dropped_groups.saturating_sub(t.prev_dropped_groups);
-                                    let delta_sent = t.sent_groups_local.saturating_sub(t.prev_sent_groups);
-                                    let total = delta_sent + delta_drop;
-                                    t.loss_frac = Some(if total > 0 {
-                                        (delta_drop as f64 / total as f64).clamp(0.0, 1.0)
-                                    } else {
-                                        0.0
-                                    });
-                                }
-                                t.prev_acked_bytes = acked_bytes;
-                                t.prev_dropped_groups = dropped_groups;
-                                t.prev_sent_groups = t.sent_groups_local;
-                                t.sampled_at = Some(now);
-                                t.decoded_fps = decoded_fps;
-                                t.buffer_ms = buffer_ms;
-                                t.acked_bytes = acked_bytes;
-                                t.acked_frames = acked_frames;
-                                t.dropped_groups = dropped_groups;
-                                t.rtt_ms = rtt_ms;
+                                t.record_telemetry(
+                                    Instant::now(),
+                                    decoded_fps,
+                                    buffer_ms,
+                                    acked_bytes,
+                                    acked_frames,
+                                    dropped_groups,
+                                    rtt_ms,
+                                );
                             }
                         }
                         Ok(_) => {}
@@ -1292,5 +1332,43 @@ mod tests {
         }
         let idx = ((sorted.len() as f64 - 1.0) * (pct / 100.0)).round() as usize;
         sorted[idx.min(sorted.len() - 1)]
+    }
+
+    #[test]
+    fn peer_telemetry_recovers_after_transient_drops() {
+        let mut t = PeerTelemetry::default();
+        let t0 = Instant::now();
+        t.sent_groups_local = 5;
+        t.record_telemetry(t0, 30, 80, 100_000, 30, 0, Some(40.0));
+        assert!(!t.is_locally_congested());
+
+        t.record_local_drop();
+        assert!(t.is_locally_congested());
+        t.sent_groups_local = 8;
+        t.record_telemetry(
+            t0 + Duration::from_secs(2),
+            30,
+            150,
+            150_000,
+            60,
+            2,
+            Some(80.0),
+        );
+        assert!(t.loss_frac.is_some_and(|l| l > 0.0));
+
+        // Drops stop and >3s elapses since last local drop.
+        t.last_local_drop_at = Some(Instant::now() - Duration::from_secs(4));
+        t.sent_groups_local = 12;
+        t.record_telemetry(
+            t0 + Duration::from_secs(4),
+            30,
+            60,
+            250_000,
+            90,
+            2,
+            Some(40.0),
+        );
+        assert!(!t.is_locally_congested());
+        assert_eq!(t.loss_frac, Some(0.0));
     }
 }

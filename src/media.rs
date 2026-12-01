@@ -980,12 +980,10 @@ impl Broadcast {
             }) {
                 viewers += 1;
                 if let Ok(t) = peer.telemetry.try_lock() {
-                    let sent = t.sent_groups_local.max(1);
-                    let total_drops = t.dropped_groups.max(t.lost_groups_local);
-                    let loss = (total_drops as f64 / (sent + total_drops) as f64).clamp(0.0, 1.0);
-                    congested &= t.lost_groups_local > 0;
+                    congested &= t.is_locally_congested();
                     if t.sampled_at
                         .is_some_and(|time| time.elapsed() < Duration::from_secs(9))
+                        && let Some(loss) = t.loss_frac
                     {
                         losses.push(loss);
                     }
@@ -1026,7 +1024,7 @@ impl Broadcast {
             let max_rtt = rtts.into_iter().reduce(f64::max);
             congested &= viewers > 0;
             let slow = self.metrics.latest.is_some_and(|sample| {
-                sample.encoded_fps < 30
+                sample.encoded_fps < 28
                     && (sample.capture_fps >= 29
                         || (sample.capture_fps >= 8
                             && sample.encoded_fps * 5 < sample.capture_fps * 4))

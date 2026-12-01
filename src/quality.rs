@@ -254,8 +254,12 @@ impl Adaptive {
         };
         let loss = loss_rate.unwrap_or(0.0).clamp(0.0, 1.0);
         let zero_loss = loss_rate.is_some_and(|l| l <= 0.0);
-        let encoder_choked = below_fps_floor || encoded_fps.is_some_and(|fps| fps < target_fps);
-        let encoder_healthy = !below_fps_floor && encoded_fps.is_some_and(|fps| fps >= target_fps);
+        let fps_tolerance = (target_fps / 15).max(2);
+        let healthy_fps_floor = target_fps.saturating_sub(fps_tolerance);
+        let encoder_choked =
+            below_fps_floor || encoded_fps.is_some_and(|fps| fps < healthy_fps_floor);
+        let encoder_healthy =
+            !below_fps_floor && encoded_fps.is_some_and(|fps| fps >= healthy_fps_floor);
 
         let rtt_gradient = match (rtt_ms, self.prev_rtt_ms) {
             (Some(cur), Some(prev)) => ((cur - prev) / dt / 100.0).clamp(-1.0, 1.0),
@@ -310,7 +314,10 @@ impl Adaptive {
             self.pcc_dir = -1;
             reason = "PCC · encoder saturado";
             self.target_kbps
-        } else if congested || loss >= 0.04 || rtt_gradient > 0.25 {
+        } else if congested
+            || loss >= 0.04
+            || (rtt_gradient > 0.40 && rtt_ms.is_some_and(|rtt| rtt >= 120.0))
+        {
             self.clean_since = None;
             self.stable_samples = 0;
             self.pcc_dir = -1;
@@ -378,6 +385,9 @@ impl Adaptive {
                     self.step = self.step.max(2);
                     "FPS abaixo de 30 · resolução reduzida"
                 } else {
+                    if self.step == 2 && target < PROFILE_STEPS[2].3 {
+                        self.step = 3;
+                    }
                     "orçamento de vídeo reduzido"
                 };
             }
@@ -457,6 +467,9 @@ impl Adaptive {
                     self.step = self.step.max(2);
                     "FPS abaixo de 30 · resolução reduzida"
                 } else {
+                    if self.step == 2 && target < PROFILE_STEPS[2].3 {
+                        self.step = 3;
+                    }
                     "orçamento de vídeo reduzido"
                 };
             }
@@ -766,5 +779,55 @@ mod pcc_tests {
                 .is_none()
         );
         assert_eq!(controller.target_kbps, low);
+    }
+
+    #[test]
+    fn pcc_recovers_to_at_least_720p30_with_minor_fps_jitter() {
+        let quality = Quality::Auto {
+            upload_kbps: Some(100_000),
+        };
+        let original = PRESETS[0]; // 1080p60 @ 8000 kb/s
+        let mut controller = Adaptive::new(quality, original.kbps);
+        // Drop all the way to 270p30 (step 6, 420 kb/s) under severe congestion.
+        for _ in 0..16 {
+            controller.last_update -= Duration::from_secs(3);
+            controller.adjust_pcc(1, 1, Some(0.5), Some(500.0), true, false, Some(30), 30);
+        }
+        assert_eq!(controller.step, 6);
+        assert_eq!(controller.target_kbps, 420);
+
+        // Network clears; encoder reports 29/30 fps (normal 1-frame rounding jitter).
+        for _ in 0..12 {
+            controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
+            controller.last_update -= Duration::from_secs(3);
+            controller.adjust_pcc(1, 1, Some(0.0), Some(80.0), false, false, Some(29), 30);
+        }
+        assert!(
+            controller.step <= 3,
+            "expected recovery to at least 720p30 (step <= 3), got step {}",
+            controller.step
+        );
+        assert!(
+            controller.target_kbps >= 1_200,
+            "expected bitrate >= 1200 kb/s, got {}",
+            controller.target_kbps
+        );
+    }
+
+    #[test]
+    fn pcc_skips_720p60_when_stepping_down_below_2500_kbps() {
+        let quality = Quality::Auto {
+            upload_kbps: Some(100_000),
+        };
+        let original = PRESETS[0];
+        let mut controller = Adaptive::new(quality, original.kbps);
+        controller.step = 1; // 1080p30
+        controller.target_kbps = 2_000;
+        controller.pressure_samples = 1;
+        controller.last_update -= Duration::from_secs(3);
+        let change = controller
+            .adjust_pcc(1, 1, Some(0.0), Some(80.0), false, false, Some(30), 30)
+            .unwrap();
+        assert_eq!(change.step, 3, "should jump 1080p30 -> 720p30, not 720p60");
     }
 }
