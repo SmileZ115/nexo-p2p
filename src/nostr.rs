@@ -16,12 +16,14 @@ pub const WRITE_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://offchain.pub",
+    "wss://nostr.mom",
 ];
 
 pub const READ_RELAYS: &[&str] = &[
     "wss://relay.damus.io",
     "wss://nos.lol",
     "wss://offchain.pub",
+    "wss://nostr.mom",
     "wss://relay.primal.net",
 ];
 
@@ -165,8 +167,9 @@ fn event_hash(
     Ok(hasher.finalize().into())
 }
 
-fn classify_relay_error(err: &anyhow::Error) -> &'static str {
-    let text = err.to_string().to_ascii_lowercase();
+fn classify_relay_error(err: &anyhow::Error) -> String {
+    let raw = err.to_string();
+    let text = raw.to_ascii_lowercase();
     for code in [
         "auth-required",
         "restricted",
@@ -178,10 +181,16 @@ fn classify_relay_error(err: &anyhow::Error) -> &'static str {
         "notice",
     ] {
         if text.contains(code) {
-            return code;
+            return code.to_owned();
         }
     }
-    "err"
+    if let Some(rest) = text.split("http error:").nth(1)
+        && let Some(status) = rest.split_whitespace().next()
+        && status.bytes().all(|b| b.is_ascii_digit())
+    {
+        return format!("err({status})");
+    }
+    "err".to_owned()
 }
 
 pub async fn publish(relays: &[String], event: &Event) -> Result<()> {
@@ -486,11 +495,6 @@ mod tests {
                 }
             }
         }
-        // Sonda de diagnóstico no relay.primal.net: kind 1 vs kind 30078.
-        let k1 = Event::signed(&key, 1, vec![], "janjinha-probe".into(), now as i64)?;
-        let k1_payload = serde_json::to_string(&("EVENT", &k1))?;
-        let k1_res = timeout(Duration::from_secs(5), publish_one("wss://relay.primal.net", &k1_payload, &k1.id)).await;
-        println!("PRIMAL_KIND1_PROBE {k1_res:?}");
         println!("NOSTR_WRITE_SUMMARY published_to={ok_count}/{}", WRITE_RELAYS.len());
         ensure!(ok_count > 0, "Nenhum relay aceitou escrita kind 30078");
         Ok(())
