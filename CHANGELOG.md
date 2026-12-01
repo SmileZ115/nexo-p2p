@@ -6,7 +6,7 @@
 - **Priorização áudio > vídeo e fim do vídeo derretido:** áudio Opus trafega em streams QUIC de prioridade máxima separados do vídeo; o vídeo usa 1 stream por GOP com descarte limpo de grupos atrasados e keyframe sob demanda via telemetria.
 - **Controle de congestionamento PCC:** ajuste contínuo de bitrate baseado em função de utilidade (taxa de entrega, gradiente de RTT e descarte de grupos MoQ) antes de saturar filas.
 - **Diretório descentralizado via Nostr:** registro de `@username` e convites criptografados por palavra-chave agora usam relays Nostr (NIP-78 / Schnorr), eliminando o servidor centralizado.
-- **Captura Windows via `scap`:** captura nativa por `Windows.Graphics.Capture` via `scap` com fallback automático para `d3d11screencapturesrc`.
+- **Captura nativa:** mantida a captura zero-copy em GPU no Windows (`d3d11screencapturesrc` com WGC/DXGI) e `pipewiresrc`/`ximagesrc` no Linux.
 
 Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
 

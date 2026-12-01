@@ -1537,7 +1537,7 @@ impl Desktop {
             ui.label("• Novo transporte MoQ sobre Iroh QUIC (com fallback automático por relay WebSocket).");
             ui.label("• Prioridade estrita áudio > vídeo, GOPs limpos (sem derretimento) e PCC.");
             ui.label("• Diretório de @usuário e palavras-chave descentralizado via rede Nostr.");
-            ui.label("• Captura Windows via scap (WGC) e opção de ignorar áudio do Discord.");
+            ui.label("• Opção em Áudio para ignorar o som do Discord ao transmitir o sistema inteiro.");
             ui.add_space(8.0);
             ui.add(primary_button(ui, "Fechar")).clicked()
         });

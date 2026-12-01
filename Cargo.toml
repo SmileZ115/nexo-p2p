@@ -46,7 +46,6 @@ x11rb = { version = "0.13", features = ["randr", "shape"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-scap = "0.1.0-beta.1"
 windows-sys = { version = "0.61", features = [
   "Wdk_System_SystemServices",
   "Win32_Foundation",

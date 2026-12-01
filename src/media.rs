@@ -390,8 +390,6 @@ impl Broadcast {
         };
         let camera_profile = preset(&capture, if gpu { Codec::H264Gpu } else { codec });
         capture.start_camera(camera_profile, options.camera_effects)?;
-        #[cfg(windows)]
-        capture.start_scap(camera_profile.fps, &log);
         if let Some(audio::Source::Applications(apps)) = audio.as_ref() {
             log.info(
                 "áudio",
@@ -515,8 +513,7 @@ impl Broadcast {
         #[cfg(not(windows))]
         let d3d_capture = false;
         #[cfg(windows)]
-        let d3d_capture =
-            matches!(capture.display.target, Target::Windows { .. }) && capture.scap.is_none();
+        let d3d_capture = matches!(capture.display.target, Target::Windows { .. });
         let (scaler, encoder_input, preview_input) = if d3d_capture {
             (
                 "d3d11convert",
@@ -572,14 +569,6 @@ impl Broadcast {
                 .and_downcast::<gst_app::AppSrc>()
                 .context("Entrada da webcam indisponível.")?;
             camera.subscribe(&source)?;
-        }
-        #[cfg(windows)]
-        if let Some(scap) = &capture.scap {
-            let source = pipeline
-                .by_name("capture_video")
-                .and_downcast::<gst_app::AppSrc>()
-                .context("Entrada do scap indisponível.")?;
-            scap.subscribe(&source)?;
         }
         let factory = |name| {
             pipeline
@@ -1299,27 +1288,15 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
         }
         #[cfg(windows)]
         Target::Windows { handle, window } => {
-            if capture.scap.is_some() {
-                let format = if matches!(codec, Codec::H264Gpu) {
-                    "NV12"
-                } else {
-                    "I420"
-                };
-                format!(
-                    "appsrc name=capture_video is-live=true format=time do-timestamp=true max-buffers=2 leaky-type=downstream ! \
-                     {queue} ! videoconvertscale ! video/x-raw,format={format},width={width},height={height},pixel-aspect-ratio=1/1"
-                )
+            let target = if window {
+                format!("capture-api=wgc window-handle={handle}")
             } else {
-                let target = if window {
-                    format!("capture-api=wgc window-handle={handle}")
-                } else {
-                    format!("capture-api=dxgi monitor-handle={handle}")
-                };
-                format!(
-                    "d3d11screencapturesrc name=capture_video {target} show-cursor=true ! \
-                     video/x-raw(memory:D3D11Memory),format=BGRA,framerate={fps}/1;video/x-raw(memory:D3D11Memory),format=BGRA ! {queue}"
-                )
-            }
+                format!("capture-api=dxgi monitor-handle={handle}")
+            };
+            format!(
+                "d3d11screencapturesrc name=capture_video {target} show-cursor=true ! \
+                 video/x-raw(memory:D3D11Memory),format=BGRA,framerate={fps}/1;video/x-raw(memory:D3D11Memory),format=BGRA ! {queue}"
+            )
         }
         #[cfg(target_os = "linux")]
         Target::X11 { .. } | Target::X11Window { .. } | Target::Wayland => {
