@@ -7,7 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use janjinha_core::delivery::FrameDelivery;
+use janjinha_core::{
+    delivery::FrameDelivery,
+    route::{Route, RouteLog, RouteReport},
+};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode,
     endpoint::{Connection, PathId, PortmapperConfig, QuicTransportConfig, VarInt, presets},
@@ -262,18 +265,44 @@ fn selected_path_rtt_ms(conn: &Connection) -> Option<f64> {
         .or_else(|| conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0))
 }
 
-fn selected_path_label(conn: &Connection) -> &'static str {
+fn selected_route(conn: &Connection) -> Route {
     let paths = conn.paths();
     let Some(path) = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next()) else {
-        return "indefinido";
+        return Route::Unknown;
     };
     if path.is_ip() {
-        "direto"
+        Route::Direct
     } else if path.is_relay() {
-        "relay"
+        Route::Relay
     } else {
-        "indefinido"
+        Route::Unknown
     }
+}
+
+fn route_label(route: Route) -> &'static str {
+    match route {
+        Route::Direct => "direto",
+        Route::Relay => "relay",
+        Route::Unknown => "indefinido",
+    }
+}
+
+/// Log text for a route report, followed by the connection's current RTT.
+fn describe_route(report: RouteReport, rtt_ms: Option<f64>) -> String {
+    let route = match report {
+        RouteReport::Switched { from, to } => {
+            format!("rota mudou: {} → {}", route_label(from), route_label(to))
+        }
+        RouteReport::Still(route) => format!("rota={}", route_label(route)),
+    };
+    match rtt_ms {
+        Some(rtt) => format!("{route} · rtt={rtt:.0} ms"),
+        None => route,
+    }
+}
+
+fn percent(fraction: Option<f64>) -> String {
+    fraction.map_or_else(|| "—".to_owned(), |f| format!("{:.0}%", f * 100.0))
 }
 
 pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
@@ -700,14 +729,16 @@ impl Publisher {
         *peer.video_tx.lock().unwrap() = Some(vtx);
         *peer.audio_tx.lock().unwrap() = Some(atx);
         peer.state.store(ConnState::Connected as u8, Relaxed);
+        let connected_route = selected_route(&conn);
         log.info(
             "moq",
             format_args!(
                 "amigo={} conectado via QUIC/MoQ · rota={}",
                 peer.label(),
-                selected_path_label(&conn),
+                route_label(connected_route),
             ),
         );
+        let mut route_log = RouteLog::new(Instant::now(), connected_route);
         (self.keyframe_trigger)();
 
         let mut stop_rx = peer.stop.subscribe();
@@ -758,6 +789,7 @@ impl Publisher {
                                 (kf_ctrl)();
                             }
                             let rtt_ms = selected_path_rtt_ms(&conn);
+                            let mut frame_loss = None;
                             if let Ok(mut t) = peer.telemetry.lock() {
                                 t.record_telemetry(
                                     Instant::now(),
@@ -768,6 +800,18 @@ impl Publisher {
                                     dropped_groups,
                                     rtt_ms,
                                     newest_pts_ms,
+                                );
+                                frame_loss = t.frame_loss;
+                            }
+                            if let Some(report) = route_log.observe(Instant::now(), selected_route(&conn)) {
+                                log.info(
+                                    "moq",
+                                    format_args!(
+                                        "amigo={} · {} · perda de quadros={} · fps decodificado={decoded_fps}",
+                                        peer.label(),
+                                        describe_route(report, rtt_ms),
+                                        percent(frame_loss),
+                                    ),
                                 );
                             }
                         }
@@ -1097,6 +1141,7 @@ pub fn spawn_subscriber(
             return;
         }
 
+        let connected_route = selected_route(&conn);
         match timeout(Duration::from_secs(10), read_control(&mut ctrl_recv)).await {
             Ok(Ok(ControlMsg::SubscribeOk { .. })) => {
                 sub.state.store(ConnState::Connected as u8, Relaxed);
@@ -1104,7 +1149,7 @@ pub fn spawn_subscriber(
                     "moq",
                     format_args!(
                         "amigo={id} conectado via QUIC/MoQ · rota={}",
-                        selected_path_label(&conn),
+                        route_label(connected_route),
                     ),
                 );
             }
@@ -1131,6 +1176,7 @@ pub fn spawn_subscriber(
         let mut last_kf_sent = Instant::now() - Duration::from_secs(10);
         let mut kf_backoff_ms = 300u64;
         let session_start = Instant::now();
+        let mut route_log = RouteLog::new(session_start, connected_route);
 
         loop {
             let kf_recently_received = sub
@@ -1230,6 +1276,17 @@ pub fn spawn_subscriber(
                         net.video.fraction_lost = loss_frac;
                         net.video.rtt_ms = rtt_ms;
                         net.video.jitter_ms = rtt_ms.map(|r| (r * 0.1).min(50.0));
+                    }
+                    if let Some(report) = route_log.observe(Instant::now(), selected_route(&conn)) {
+                        log.info(
+                            "moq",
+                            format_args!(
+                                "amigo={id} · {} · fps decodificado={} · recebendo {} kb/s",
+                                describe_route(report, rtt_ms),
+                                sub.decoded_fps.load(Relaxed),
+                                (delta_bytes as f64 * 8.0 / dt / 1000.0).round() as u32,
+                            ),
+                        );
                     }
                 }
                 uni = conn.accept_uni() => {
