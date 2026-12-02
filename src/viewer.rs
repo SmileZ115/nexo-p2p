@@ -11,12 +11,19 @@ use eframe::egui;
 use gst::prelude::*;
 use gst_video::prelude::*;
 
+use janjinha_core::playback::DecodeGate;
+
 use crate::{
     diagnostics::Diagnostics,
     metrics,
     moq::{self, ConnState, MoqAnswer, MoqOffer, SubscriberCallbacks, SubscriberState},
     signal::{Kind, Signal},
 };
+
+/// Compressed video allowed to wait in front of the decoder before late
+/// deltas are dropped (whole GOPs at a time; keyframes always pass). The queue
+/// itself only leaks beyond 2 s, as a backstop.
+const MAX_DECODE_BACKLOG: Duration = Duration::from_millis(350);
 
 #[derive(Default)]
 struct Playback {
@@ -306,6 +313,10 @@ impl Viewer {
         let v_src = video_src.clone();
         let v_pb = playback.clone();
         let a_src = audio_src.clone();
+        let decode_queue = pipeline
+            .by_name("playback_video_queue")
+            .context("Fila de reprodução indisponível.")?;
+        let decode_gate = Mutex::new(DecodeGate::new(MAX_DECODE_BACKLOG));
 
         let subscriber = moq::spawn_subscriber(
             offer,
@@ -318,6 +329,15 @@ impl Viewer {
                     v_pb.compressed_frames.fetch_add(1, Relaxed);
                     if keyframe {
                         v_pb.keyframes.fetch_add(1, Relaxed);
+                    }
+                    let backlog =
+                        Duration::from_nanos(decode_queue.property::<u64>("current-level-time"));
+                    if decode_gate
+                        .lock()
+                        .is_ok_and(|mut gate| !gate.admit(keyframe, backlog))
+                    {
+                        v_pb.video_overruns.fetch_add(1, Relaxed);
+                        return;
                     }
                     let mut buf = gst::Buffer::from_mut_slice(payload);
                     {
@@ -799,7 +819,7 @@ fn build_playback_branches(
 
     let video_desc = format!(
         "appsrc name=video_src is-live=true format=time do-timestamp=false ! \
-         queue name=playback_video_queue max-size-buffers=256 max-size-bytes=0 max-size-time=350000000 leaky=downstream ! \
+         queue name=playback_video_queue max-size-buffers=256 max-size-bytes=0 max-size-time=2000000000 leaky=downstream ! \
          {decode} ! \
          valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
          queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
