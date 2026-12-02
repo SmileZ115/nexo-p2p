@@ -1231,20 +1231,105 @@ fn fit(mut preset: Preset, width: u32, height: u32) -> Preset {
 /// Scaling and encoding of the captured frames, up to the encoded stream:
 /// the `main_size` capsfilter the ladder resizes, then `encoder`.
 fn encode_branch(codec: Codec, preset: Preset, d3d_capture: bool, encoder: &str) -> String {
-    let (scaler, encoder_input) = if !d3d_capture {
-        ("videoconvertscale", "")
-    } else if codec.is_gpu() {
-        ("d3d11convert", "d3d11download ! ")
+    let scaler = if d3d_capture {
+        "d3d11convert"
     } else {
-        (
-            "d3d11convert",
-            "d3d11download ! videoconvert ! video/x-raw,format=I420 ! ",
-        )
+        "videoconvertscale"
     };
     format!(
-        "{scaler} ! capsfilter name=main_size caps={} ! {encoder_input}{encoder}",
+        "{scaler} ! capsfilter name=main_size caps={} ! {}{encoder}",
         main_caps(preset, d3d_capture),
+        encoder_input(codec, d3d_capture),
     )
+}
+
+/// What the scaled frames go through before the encoder of `codec`: a
+/// hardware encoder takes the D3D11 capture in GPU memory (`d3d11download`
+/// passes it through), a software one in system memory.
+fn encoder_input(codec: Codec, d3d_capture: bool) -> &'static str {
+    if !d3d_capture {
+        ""
+    } else if codec.is_gpu() {
+        "d3d11download ! "
+    } else {
+        "d3d11download ! videoconvert ! video/x-raw,format=I420 ! "
+    }
+}
+
+/// Replaces the running encoder, everything between the `main_size`
+/// capsfilter and the `video` tee, with `encoder` for `codec`, without
+/// stopping the stream. The scaled frames wait while the encoders change
+/// (the encoder queue upstream drops what piles up); a new encoder starts
+/// with a keyframe.
+fn swap_encoder(
+    pipeline: &gst::Pipeline,
+    codec: Codec,
+    d3d_capture: bool,
+    encoder: &str,
+) -> Result<()> {
+    let chain = gst::parse::bin_from_description(
+        &format!("{}{encoder}", encoder_input(codec, d3d_capture)),
+        true,
+    )
+    .with_context(|| format!("Falha ao preparar o codificador {}.", codec.label()))?;
+    let scaled = pipeline
+        .by_name("main_size")
+        .and_then(|size| size.static_pad("src"))
+        .context("Saída do redimensionamento indisponível.")?;
+    let encoded = pipeline
+        .by_name("video")
+        .and_then(|tee| tee.static_pad("sink"))
+        .context("Vídeo indisponível.")?;
+    let mut running = Vec::new();
+    let mut next = scaled.peer();
+    while let Some(pad) = next.filter(|pad| *pad != encoded) {
+        let element = pad
+            .parent_element()
+            .context("Codificador em uso indisponível.")?;
+        next = element.static_pad("src").and_then(|src| src.peer());
+        running.push(element);
+    }
+    let (idle, stopped) = std::sync::mpsc::sync_channel(1);
+    let hold = scaled
+        .add_probe(gst::PadProbeType::IDLE, move |_, _| {
+            let _ = idle.try_send(());
+            gst::PadProbeReturn::Ok
+        })
+        .context("Falha ao pausar o codificador.")?;
+    let swapped = (|| -> Result<()> {
+        stopped
+            .recv_timeout(Duration::from_secs(2))
+            .context("O codificador em uso não parou.")?;
+        for element in &running {
+            element.set_state(gst::State::Null)?;
+        }
+        pipeline.remove_many(&running)?;
+        pipeline.add(&chain)?;
+        scaled.link(
+            &chain
+                .static_pad("sink")
+                .context("Entrada do codificador indisponível.")?,
+        )?;
+        chain
+            .static_pad("src")
+            .context("Saída do codificador indisponível.")?
+            .link(&encoded)?;
+        chain.sync_state_with_parent()?;
+        Ok(())
+    })();
+    scaled.remove_probe(hold);
+    swapped
+}
+
+/// The format of an encoded stream with `caps`.
+fn wire_format(caps: &gst::CapsRef) -> Option<VideoFormat> {
+    match caps.structure(0)?.name().as_str() {
+        "video/x-h264" => Some(VideoFormat::H264),
+        "video/x-h265" => Some(VideoFormat::H265),
+        "video/x-av1" => Some(VideoFormat::Av1),
+        "video/x-vp8" => Some(VideoFormat::Vp8),
+        _ => None,
+    }
 }
 
 fn main_caps(preset: Preset, d3d_capture: bool) -> String {
@@ -1297,13 +1382,15 @@ fn encoder_pipeline(codec: Codec, preset: Preset, threads: usize) -> Result<Stri
 fn wire_tail(format: VideoFormat) -> &'static str {
     match format {
         VideoFormat::H264 => {
-            "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+            "h264parse config-interval=-1 ! capsfilter caps=video/x-h264,stream-format=byte-stream,alignment=au"
         }
         VideoFormat::H265 => {
-            "h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
+            "h265parse config-interval=-1 ! capsfilter caps=video/x-h265,stream-format=byte-stream,alignment=au"
         }
-        VideoFormat::Av1 => "av1parse ! video/x-av1,stream-format=obu-stream,alignment=tu",
-        VideoFormat::Vp8 => "video/x-vp8",
+        VideoFormat::Av1 => {
+            "av1parse ! capsfilter caps=video/x-av1,stream-format=obu-stream,alignment=tu"
+        }
+        VideoFormat::Vp8 => "capsfilter caps=video/x-vp8",
     }
 }
 
@@ -1501,7 +1588,7 @@ fn hardware_encoders(format: VideoFormat, preset: Preset) -> Vec<String> {
     }
     let tail = match format {
         VideoFormat::H264 => {
-            "h264parse config-interval=-1 ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
+            "h264parse config-interval=-1 ! capsfilter caps=video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
         }
         _ => wire_tail(format),
     };
@@ -1778,13 +1865,13 @@ pub(crate) mod tests {
             }
             VideoFormat::Vp8 if have("vp8enc") => Some(vp8_encoder(preset, 2)),
             VideoFormat::H265 if have("x265enc") => Some(format!(
-                "video/x-raw,format=I420 ! x265enc name=video_encoder speed-preset=ultrafast tune=zerolatency bitrate={} key-int-max={} ! {}",
+                "capsfilter caps=video/x-raw,format=I420 ! x265enc name=video_encoder speed-preset=ultrafast tune=zerolatency bitrate={} key-int-max={} ! {}",
                 preset.kbps,
                 preset.fps,
                 wire_tail(format),
             )),
             VideoFormat::Av1 if have("svtav1enc") => Some(format!(
-                "video/x-raw,format=I420 ! svtav1enc name=video_encoder preset=12 target-bitrate={} intra-period-length={} ! {}",
+                "capsfilter caps=video/x-raw,format=I420 ! svtav1enc name=video_encoder preset=12 target-bitrate={} intra-period-length={} ! {}",
                 preset.kbps,
                 preset.fps - 1,
                 wire_tail(format),
@@ -1797,6 +1884,116 @@ pub(crate) mod tests {
             d3d: false,
         }));
         encoders
+    }
+
+    /// A broadcast changes codec while it runs, when its viewers change: the
+    /// encoder is replaced between the scaler and the `video` tee without
+    /// stopping the stream, and the new format starts with a keyframe.
+    #[test]
+    fn the_encoder_changes_while_the_broadcast_runs() -> Result<()> {
+        gst::init()?;
+        let preset = PRESETS[0];
+        let (Some(first), Some(second)) = (
+            test_encoders(VideoFormat::H264, preset).into_iter().next(),
+            test_encoders(VideoFormat::H265, preset)
+                .into_iter()
+                .find(|encoder| !d3d11_test_source() || encoder.d3d),
+        ) else {
+            eprintln!("skipping: no H.264 and H.265 encoders fed alike");
+            return Ok(());
+        };
+        let d3d = first.d3d;
+        let Preset {
+            width, height, fps, ..
+        } = preset;
+        let source = if d3d {
+            format!(
+                "d3d11testsrc is-live=true pattern=snow ! \
+                 video/x-raw(memory:D3D11Memory),format=BGRA,width={width},height={height},framerate={fps}/1"
+            )
+        } else {
+            format!(
+                "videotestsrc is-live=true pattern=ball ! \
+                 video/x-raw,width={width},height={height},framerate={fps}/1"
+            )
+        };
+        let pipeline = gst::parse::launch(&format!(
+            "{source} ! {} ! tee name=video ! appsink name=wire sync=false",
+            encode_branch(first.codec, preset, d3d, &first.pipeline),
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+        let frames = Arc::new(Mutex::new(Vec::<(Option<VideoFormat>, bool)>::new()));
+        let collected = frames.clone();
+        pipeline
+            .by_name("wire")
+            .and_downcast::<gst_app::AppSink>()
+            .context("appsink")?
+            .set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |sink| {
+                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                        let format = sample.caps().and_then(wire_format);
+                        let keyframe = sample.buffer().is_some_and(is_video_keyframe);
+                        collected.lock().unwrap().push((format, keyframe));
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+        let count = |format| {
+            frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(got, _)| *got == Some(format))
+                .count()
+        };
+        let wait_for = |format, wanted| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while count(format) < wanted && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        pipeline.set_state(gst::State::Playing)?;
+        wait_for(VideoFormat::H264, 30);
+        let replaced = pipeline.by_name("video_encoder").context("encoder")?;
+        let swapped = swap_encoder(&pipeline, second.codec, d3d, &second.pipeline);
+        wait_for(VideoFormat::H265, 30);
+        let error = pipeline
+            .bus()
+            .context("bus")?
+            .pop_filtered(&[gst::MessageType::Error]);
+        pipeline.set_state(gst::State::Null)?;
+        swapped?;
+        if let Some(gst::MessageView::Error(error)) = error.as_ref().map(|message| message.view()) {
+            bail!("{}: {:?}", error.error(), error.debug());
+        }
+
+        let frames = frames.lock().unwrap();
+        let switch = frames
+            .iter()
+            .position(|(format, _)| *format == Some(VideoFormat::H265))
+            .context("no H.265 frame after the switch")?;
+        assert!(switch >= 30, "only {switch} H.264 frames before the switch");
+        assert!(
+            frames[switch].1,
+            "the new encoder did not start with a keyframe"
+        );
+        let after = &frames[switch..];
+        assert!(
+            after
+                .iter()
+                .all(|(format, _)| *format == Some(VideoFormat::H265)),
+            "an H.264 frame came after the switch"
+        );
+        assert!(
+            after.len() >= 30,
+            "only {} frames after the switch",
+            after.len()
+        );
+        // A GPU allows few encoder sessions: the replaced one must end.
+        assert_eq!(replaced.current_state(), gst::State::Null);
+        Ok(())
     }
 
     /// Runs the mid-stream join check for every encoder of `format`.
