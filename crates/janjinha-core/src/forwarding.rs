@@ -12,6 +12,7 @@
 //! with direct paths to both ends that gets the stream straight from the
 //! broadcaster, has opted in, and has a copy and the upload for it left.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -238,6 +239,70 @@ impl<M: Ord + Clone> Room<M> {
                 .spare_upload_kbps
                 .is_none_or(|spare| u64::from(spare) * 5 >= (load.kbps + bitrate) * 6)
     }
+
+    /// What `forwarder` can pass on to the viewer: the lower of the rate it
+    /// gets the broadcast at and its goodput to the viewer (a leg that
+    /// carried nothing yet is assumed to carry what arrives). Anything from
+    /// 90% of the source rate up counts as the whole stream, so measurement
+    /// noise does not outweigh a shorter detour.
+    fn capacity(&self, forwarder: &M, pair: &Pair<M>) -> u32 {
+        let received = self
+            .members
+            .get(forwarder)
+            .and_then(|member| member.watching.get(&pair.broadcaster))
+            .map_or(0, |watching| watching.rate_kbps);
+        let goodput = self
+            .links
+            .get(&(forwarder.clone(), pair.viewer.clone()))
+            .and_then(|link| link.goodput_kbps)
+            .unwrap_or(u32::MAX);
+        received
+            .min(goodput)
+            .min(whole_stream(self.bitrate(&pair.broadcaster)))
+    }
+
+    /// RTT from the broadcaster through `forwarder` to the viewer.
+    fn detour_ms(&self, forwarder: &M, pair: &Pair<M>) -> u64 {
+        let rtt = |from: &M, to: &M| {
+            self.leg(from, to)
+                .and_then(|link| link.rtt_ms)
+                .map_or(u64::from(u32::MAX), u64::from)
+        };
+        rtt(&pair.broadcaster, forwarder) + rtt(forwarder, &pair.viewer)
+    }
+
+    /// Orders candidates for `pair`, best first: a measured spare upload
+    /// before an unmeasured one, then what they can pass on, then the
+    /// shorter detour, then the lower id so every member agrees.
+    fn rank<'a>(&self, forwarder: &'a M, pair: &Pair<M>) -> (bool, Reverse<u32>, u64, &'a M) {
+        let unmeasured = self
+            .members
+            .get(forwarder)
+            .is_none_or(|member| member.spare_upload_kbps.is_none());
+        (
+            unmeasured,
+            Reverse(self.capacity(forwarder, pair)),
+            self.detour_ms(forwarder, pair),
+            forwarder,
+        )
+    }
+
+    /// Members that may carry `pair` on top of what `loads` gives them.
+    fn candidates<'a>(
+        &'a self,
+        pair: &'a Pair<M>,
+        loads: &'a BTreeMap<M, Load>,
+    ) -> impl Iterator<Item = &'a M> + 'a {
+        self.members.keys().filter(move |&forwarder| {
+            let load = loads.get(forwarder).copied().unwrap_or_default();
+            self.eligible(forwarder, pair, load)
+        })
+    }
+}
+
+/// The rate from which a stream counts as received whole: 90% of `kbps`.
+fn whole_stream(kbps: u32) -> u32 {
+    (u64::from(kbps) * 9 / 10) as u32
 }
 
 /// Decides who forwards what in a room, update after update.
@@ -258,21 +323,25 @@ impl<M: Ord + Clone> Planner<M> {
     /// The plan for `room` at `now`.
     pub fn update(&mut self, now: Instant, room: &Room<M>) -> Plan<M> {
         let mut loads: BTreeMap<M, Load> = BTreeMap::new();
-        let mut detours = BTreeMap::new();
-        for pair in room.watched_pairs() {
-            let stranded = room
-                .leg(&pair.broadcaster, &pair.viewer)
+        let stranded = room.watched_pairs().into_iter().filter(|pair| {
+            room.leg(&pair.broadcaster, &pair.viewer)
                 .is_some_and(|link| {
                     link.route != Route::Direct
                         && now.saturating_duration_since(link.since) >= STRANDED_AFTER
-                });
-            if !stranded {
-                continue;
-            }
+                })
+        });
+        // The viewer with the fewest possible forwarders chooses first, so
+        // the better forwarder of a viewer with several is not the only one
+        // another viewer had.
+        let mut order: Vec<(usize, Pair<M>)> = stranded
+            .map(|pair| (room.candidates(&pair, &loads).count(), pair))
+            .collect();
+        order.sort();
+        let mut detours = BTreeMap::new();
+        for (_, pair) in order {
             let forwarder = room
-                .members
-                .keys()
-                .find(|&f| room.eligible(f, &pair, loads.get(f).copied().unwrap_or_default()))
+                .candidates(&pair, &loads)
+                .min_by_key(|&forwarder| room.rank(forwarder, &pair))
                 .cloned();
             if let Some(forwarder) = &forwarder {
                 loads

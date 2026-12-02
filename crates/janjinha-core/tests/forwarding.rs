@@ -99,6 +99,32 @@ impl Scene {
         }
     }
 
+    /// `a` and `b` get a direct path again at `at`.
+    fn direct(&mut self, a: Id, b: Id, at: Duration) {
+        let since = self.t0 + at;
+        self.connection(a, b, |link| *link = direct_link(since));
+    }
+
+    fn rtt(&mut self, a: Id, b: Id, rtt_ms: u32) {
+        self.connection(a, b, |link| link.rtt_ms = Some(rtt_ms));
+    }
+
+    /// What `from` can deliver to `to`.
+    fn goodput(&mut self, from: Id, to: Id, kbps: u32) {
+        let link = self.room.links.get_mut(&(from, to)).expect("link");
+        link.goodput_kbps = Some(kbps);
+    }
+
+    /// `viewer` gets `broadcaster`'s stream at `rate_kbps`, through
+    /// `forwarder` or straight.
+    fn receives(&mut self, viewer: Id, broadcaster: Id, rate_kbps: u32, forwarder: Option<Id>) {
+        let watching = Watching {
+            rate_kbps,
+            forwarder,
+        };
+        self.member(viewer).watching.insert(broadcaster, watching);
+    }
+
     fn plan(&mut self, at: Duration) -> Plan<Id> {
         self.planner.update(self.t0 + at, &self.room)
     }
@@ -197,4 +223,124 @@ fn two_friends_alone_on_the_relay_stay_there() {
     scene.relay("A", "X", secs(0));
 
     assert_eq!(scene.plan(secs(30)).via(&"A", &"X"), Via::Relay);
+}
+
+#[test]
+fn the_friend_that_carries_the_most_forwards_then_the_shortest_detour() {
+    let mut scene = Scene::broadcasting(&["B", "C", "D", "E", "V"], &["B"]);
+    scene.relay("B", "V", secs(0));
+    // C is closest but gets B's stream at half rate.
+    scene.receives("C", "B", 3_000, None);
+    scene.rtt("B", "C", 5);
+    scene.rtt("C", "V", 5);
+    // D's uplink to V carries only 2.5 Mb/s.
+    scene.goodput("D", "V", 2_500);
+    scene.rtt("B", "D", 6);
+    scene.rtt("D", "V", 6);
+    // E carries everything, over a 20 ms detour; the defaults give 60 ms.
+    scene.rtt("B", "E", 10);
+    scene.rtt("E", "V", 10);
+
+    assert_eq!(scene.plan(secs(11)).via(&"B", &"V"), Via::Friend("E"));
+
+    let mut without_e = Scene {
+        planner: Planner::default(),
+        ..scene
+    };
+    without_e.member("E").forwards = false;
+    assert_eq!(
+        without_e.plan(secs(11)).via(&"B", &"V"),
+        Via::Friend("C"),
+        "3 Mb/s beats 2.5 Mb/s, however close D is"
+    );
+}
+
+#[test]
+fn friends_that_both_carry_the_whole_stream_are_ranked_by_the_detour() {
+    // 5.6 vs 6 Mb/s received is noise, not a reason to add 40 ms.
+    let mut scene = Scene::broadcasting(&["B", "C", "D", "V"], &["B"]);
+    scene.relay("B", "V", secs(0));
+    scene.receives("D", "B", 5_600, None);
+    scene.rtt("B", "D", 10);
+    scene.rtt("D", "V", 10);
+
+    assert_eq!(scene.plan(secs(11)).via(&"B", &"V"), Via::Friend("D"));
+}
+
+#[test]
+fn a_wired_desktop_beats_a_wifi_laptop_with_little_upload() {
+    let mut scene = Scene::broadcasting(&["B", "L", "V", "W"], &["B"]);
+    scene.relay("B", "V", secs(0));
+    // The laptop is closer, but 4 Mb/s of upload cannot carry 1.2x 6 Mb/s.
+    scene.member("L").spare_upload_kbps = Some(4_000);
+    scene.rtt("B", "L", 10);
+    scene.rtt("L", "V", 10);
+    scene.member("W").spare_upload_kbps = Some(50_000);
+
+    assert_eq!(scene.plan(secs(11)).via(&"B", &"V"), Via::Friend("W"));
+}
+
+#[test]
+fn a_friend_whose_upload_was_never_measured_forwards_only_when_no_measured_friend_can() {
+    let mut scene = Scene::broadcasting(&["B", "L", "V", "W"], &["B"]);
+    scene.relay("B", "V", secs(0));
+    scene.member("L").spare_upload_kbps = None;
+    scene.rtt("B", "L", 10);
+    scene.rtt("L", "V", 10);
+
+    assert_eq!(scene.plan(secs(11)).via(&"B", &"V"), Via::Friend("W"));
+
+    let mut without_w = Scene {
+        planner: Planner::default(),
+        ..scene
+    };
+    without_w.member("W").forwards = false;
+    assert_eq!(
+        without_w.plan(secs(11)).via(&"B", &"V"),
+        Via::Friend("L"),
+        "better than the relay"
+    );
+}
+
+#[test]
+fn a_friend_that_gets_the_broadcast_through_a_forwarder_is_never_chosen() {
+    // F was stranded from B too and gets B's stream through G; its own path
+    // to B turned direct 5 s ago, so G still forwards. G cannot reach V.
+    let mut scene = Scene::broadcasting(&["B", "F", "G", "V"], &["B"]);
+    scene.relay("B", "V", secs(0));
+    scene.relay("G", "V", secs(0));
+    scene.relay("B", "F", secs(0));
+    scene.direct("B", "F", secs(6));
+    scene.receives("F", "B", KBPS, Some("G"));
+
+    assert_eq!(scene.plan(secs(11)).via(&"B", &"V"), Via::Relay);
+
+    scene.receives("F", "B", KBPS, None);
+    assert_eq!(scene.plan(secs(16)).via(&"B", &"V"), Via::Friend("F"));
+}
+
+#[test]
+fn a_friend_with_a_relayed_leg_is_never_chosen() {
+    let mut scene = Scene::broadcasting(&["B", "F", "V"], &["B"]);
+    scene.relay("B", "V", secs(0));
+    scene.relay("F", "V", secs(0));
+
+    assert_eq!(scene.plan(secs(11)).via(&"B", &"V"), Via::Relay);
+}
+
+#[test]
+fn the_viewer_with_the_fewest_possible_forwarders_is_served_first() {
+    // X and Y are both stranded from A. C is the better forwarder for X,
+    // but the only one for Y; E reaches X but not Y. One copy each.
+    let mut scene = Scene::broadcasting(&["A", "C", "E", "X", "Y"], &["A"]);
+    scene.relay("A", "X", secs(0));
+    scene.relay("A", "Y", secs(0));
+    scene.relay("E", "Y", secs(0));
+    scene.rtt("A", "C", 10);
+    scene.rtt("C", "X", 10);
+
+    let plan = scene.plan(secs(11));
+
+    assert_eq!(plan.via(&"A", &"Y"), Via::Friend("C"));
+    assert_eq!(plan.via(&"A", &"X"), Via::Friend("E"));
 }
