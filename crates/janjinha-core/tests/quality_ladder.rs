@@ -212,3 +212,37 @@ fn a_viewer_losing_frames_gets_a_lower_bitrate_even_while_the_encoder_is_behind(
         stream.pcc.target_kbps
     );
 }
+
+/// Highest bitrate recovery gives a rung before promoting out of it.
+fn rung_ceiling_kbps((_, height, fps): (u32, u32, u32)) -> u32 {
+    match (height, fps) {
+        (1080, 60) => u32::MAX,
+        (1080, 30) => 4_500,
+        (720, 60) => 3_500,
+        (720, 30) => 2_500,
+        (540, 30) => 1_200,
+        (360, 30) => 800,
+        _ => 600,
+    }
+}
+
+#[test]
+fn stepping_down_for_the_encoder_also_lowers_the_bitrate_to_the_smaller_rung() {
+    let mut stream = Stream::internet_1080p60();
+    stream.clean_for(Duration::from_secs(60));
+    assert!(stream.pcc.target_kbps >= 7_000, "climbed to {}", stream.pcc.target_kbps);
+
+    // A game takes the machine: the encoder manages 15 fps at every size.
+    for _ in 0..60 {
+        stream.encoder_capped_at(15);
+        let rung = stream.rung();
+        assert!(
+            stream.pcc.target_kbps <= rung_ceiling_kbps(rung),
+            "{}p{} still sent at {} kb/s",
+            rung.1,
+            rung.2,
+            stream.pcc.target_kbps
+        );
+    }
+    assert_eq!(stream.rung(), (480, 270, 30));
+}

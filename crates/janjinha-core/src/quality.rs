@@ -582,6 +582,14 @@ impl Adaptive {
         } else if !stepped_up {
             self.pressure_samples = 0;
         }
+        // A smaller rung gets no more bitrate than recovery would give it:
+        // 270p at 6 Mb/s made every frame as large as at 1080p and kept a
+        // relayed viewer at 8 fps after the encoder forced the step down.
+        let target = if self.scale_for_network && self.step > previous_step {
+            target.min(PROFILE_STEPS[self.step - 1].3).max(MIN_VIDEO_KBPS)
+        } else {
+            target
+        };
         if target == self.target_kbps && self.step == previous_step {
             return None;
         }
