@@ -23,7 +23,7 @@ use crate::{
     moq,
     preferences::{OpusMode, OpusSettings, VideoEncoder},
     preview::Preview,
-    quality::{self, Adaptive, Performance, Quality, smaller_profile},
+    quality::{self, Adaptive, Performance, Quality},
     signal::{Kind, Signal},
 };
 
@@ -1021,7 +1021,7 @@ impl Broadcast {
                         adaptive.last_rtt_gradient(),
                     ),
                 );
-                let profile = smaller_profile(self.nominal, change.step);
+                let profile = adaptive.profile(self.nominal);
                 if let Some(size) = self.pipeline.by_name("main_size")
                     && (self.preset.width, self.preset.height, self.preset.fps)
                         != (profile.width, profile.height, profile.fps)

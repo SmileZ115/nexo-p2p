@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use janjinha_core::{
     preset::{PRESETS, Preset},
-    quality::{Adaptive, Quality, Signals, smaller_profile},
+    quality::{Adaptive, Quality, Signals},
 };
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(2);
@@ -15,6 +15,9 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(2);
 struct Stream {
     pcc: Adaptive,
     nominal: Preset,
+    /// What the pipeline encodes: it only changes when the controller
+    /// returns an adaptation, as in `Broadcast::monitor`.
+    encoding: Preset,
     now: Instant,
     viewers: usize,
 }
@@ -37,6 +40,7 @@ impl Stream {
         );
         pcc.enable_internet_slow_start();
         Self {
+            encoding: pcc.profile(nominal),
             pcc,
             nominal,
             now,
@@ -46,8 +50,7 @@ impl Stream {
 
     /// The resolution and frame rate currently being encoded.
     fn rung(&self) -> (u32, u32, u32) {
-        let profile = smaller_profile(self.nominal, self.pcc.step());
-        (profile.width, profile.height, profile.fps)
+        (self.encoding.width, self.encoding.height, self.encoding.fps)
     }
 
     /// Feeds one monitor sample; the encoder keeps up with the current rung.
@@ -73,6 +76,16 @@ impl Stream {
         self.feed(0.0, 80.0, target_fps, encoded_fps, below_floor);
     }
 
+    /// Feeds one clean-network sample from a hardware-limited encoder: it
+    /// encodes `megapixels_per_s`, so a smaller frame means more frames.
+    fn encoder_with_capacity(&mut self, megapixels_per_s: f64) {
+        let (width, height, target_fps) = self.rung();
+        let frame = f64::from(width * height) / 1e6;
+        let encoded_fps = target_fps.min((megapixels_per_s / frame) as u32);
+        let below_floor = encoded_fps < target_fps * 2 / 3;
+        self.feed(0.0, 80.0, target_fps, encoded_fps, below_floor);
+    }
+
     /// Feeds one clean-network sample where the source itself only delivers
     /// `source_fps` and the encoder keeps up with it.
     fn source_at(&mut self, source_fps: u32) {
@@ -89,7 +102,7 @@ impl Stream {
     ) {
         let target_fps = self.rung().2;
         self.now += SAMPLE_EVERY;
-        self.pcc.adjust_pcc(
+        let change = self.pcc.adjust_pcc(
             self.now,
             Signals {
                 viewers: self.viewers,
@@ -103,6 +116,9 @@ impl Stream {
                 ..Signals::default()
             },
         );
+        if change.is_some() {
+            self.encoding = self.pcc.profile(self.nominal);
+        }
     }
 
     fn clean_for(&mut self, duration: Duration) {
@@ -118,9 +134,9 @@ fn a_freshly_promoted_rung_survives_one_rtt_bump() {
     for _ in 0..12 {
         stream.sample(0.5, 500.0); // severe congestion: bottom of the ladder
     }
-    assert_eq!(stream.rung(), (480, 270, 30));
+    assert_eq!(stream.rung(), (480, 270, 60), "the network alone never costs 60 fps");
     let mut waited = Duration::ZERO;
-    while stream.rung() != (640, 360, 30) {
+    while stream.rung() != (640, 360, 60) {
         assert!(waited < Duration::from_secs(120), "never climbed to 360p");
         stream.clean_for(SAMPLE_EVERY);
         waited += SAMPLE_EVERY;
@@ -132,7 +148,7 @@ fn a_freshly_promoted_rung_survives_one_rtt_bump() {
     }
     stream.clean_for(Duration::from_secs(8));
 
-    assert_eq!(stream.rung(), (640, 360, 30));
+    assert_eq!(stream.rung(), (640, 360, 60));
 }
 
 #[test]
@@ -147,14 +163,16 @@ fn one_congestion_cut_after_internet_slow_start_keeps_1080p60() {
 }
 
 #[test]
-fn an_encoder_stuck_between_40_and_55_fps_drops_1080p60_to_1080p30() {
+fn an_encoder_stuck_between_40_and_55_fps_keeps_60_fps_at_720p() {
     let mut stream = Stream::internet_1080p60();
 
     for _ in 0..6 {
         stream.encoder_at(45); // 12 s at 45/60 fps: above the 40 fps floor
     }
 
-    assert_eq!(stream.rung(), (1920, 1080, 30));
+    // 720p60 is fewer pixels per second than 1080p30: the encoder gets
+    // the same relief and the viewers keep 60 fps.
+    assert_eq!(stream.rung(), (1280, 720, 60));
 }
 
 #[test]
@@ -168,20 +186,56 @@ fn a_source_that_only_delivers_45_fps_keeps_the_60_fps_rung() {
 }
 
 #[test]
-fn a_rung_the_encoder_could_not_sustain_is_not_retried_within_two_minutes() {
+fn an_encoder_short_of_pixels_keeps_60_fps_at_a_lower_resolution() {
+    // 1080p60 is 124 Mpx/s, 720p60 55 and 540p60 31. At 45 Mpx/s the
+    // encoder also falls short at 720p60 (48 fps), but it made 21 at 1080p:
+    // the smaller frames did help, so 540p60 is next, not 30 fps.
+    for (megapixels_per_s, rung) in [(70.0, (1280, 720, 60)), (45.0, (960, 540, 60))] {
+        let mut stream = Stream::internet_1080p60();
+        for _ in (2..=60).step_by(2) {
+            stream.encoder_with_capacity(megapixels_per_s);
+        }
+        assert_eq!(stream.rung(), rung, "{megapixels_per_s} Mpx/s");
+
+        for second in (62..=300).step_by(2) {
+            stream.encoder_with_capacity(megapixels_per_s);
+            assert_eq!(
+                stream.rung().2,
+                60,
+                "{megapixels_per_s} Mpx/s: dropped to 30 fps after {second} s"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_encoder_that_makes_as_many_frames_at_any_size_settles_at_1080p30() {
+    // A game holding the GPU caps the frames, whatever their size: a smaller
+    // resolution does not help, half the frame rate does.
     for max_fps in [45, 35] {
         let mut stream = Stream::internet_1080p60();
-        let mut rung = stream.rung();
-        for second in (2..=120).step_by(2) {
+        let mut settled_at = None;
+        for second in (2..=180).step_by(2) {
             stream.encoder_capped_at(max_fps);
-            let (_, height, fps) = stream.rung();
-            assert!(
-                (height, fps) <= (rung.1, rung.2),
-                "{max_fps} fps encoder: went back up to {height}p{fps} after {second} s"
-            );
-            rung = stream.rung();
+            if settled_at.is_none() && stream.rung() == (1920, 1080, 30) {
+                settled_at = Some(second);
+            }
+            if let Some(at) = settled_at
+                && second - at < 120
+            {
+                assert_eq!(
+                    stream.rung(),
+                    (1920, 1080, 30),
+                    "{max_fps} fps encoder: left 1080p30 {} s after settling",
+                    second - at
+                );
+            }
         }
-        assert_eq!(rung, (1920, 1080, 30), "{max_fps} fps encoder");
+        assert!(
+            settled_at.is_some_and(|at| at <= 40),
+            "{max_fps} fps encoder: settled at {settled_at:?} s, now {:?}",
+            stream.rung()
+        );
     }
 }
 
@@ -202,6 +256,23 @@ fn repeated_encoder_failures_at_a_rung_back_off_longer_each_time() {
 }
 
 #[test]
+fn when_the_game_lets_go_of_the_encoder_60_fps_comes_back() {
+    let mut stream = Stream::internet_1080p60();
+    for _ in (2..=60).step_by(2) {
+        stream.encoder_capped_at(45);
+    }
+    assert_eq!(stream.rung(), (1920, 1080, 30));
+
+    // A loading screen: the encoder keeps up with whatever it is given.
+    let mut waited = 0;
+    while stream.rung() != (1920, 1080, 60) {
+        assert!(waited <= 180, "still at {:?} after {waited} s", stream.rung());
+        stream.encoder_with_capacity(1_000.0);
+        waited += 2;
+    }
+}
+
+#[test]
 fn a_viewer_losing_frames_gets_a_lower_bitrate_even_while_the_encoder_is_behind() {
     let mut stream = Stream::internet_1080p60();
     let start = stream.pcc.target_kbps;
@@ -219,16 +290,14 @@ fn a_viewer_losing_frames_gets_a_lower_bitrate_even_while_the_encoder_is_behind(
     );
 }
 
-/// Highest bitrate recovery gives a rung before promoting out of it.
-fn rung_ceiling_kbps((_, height, fps): (u32, u32, u32)) -> u32 {
-    match (height, fps) {
-        (1080, 60) => u32::MAX,
-        (1080, 30) => 4_500,
-        (720, 60) => 3_500,
-        (720, 30) => 2_500,
-        (540, 30) => 1_200,
-        (360, 30) => 800,
-        _ => 600,
+/// Highest bitrate recovery gives a resolution before promoting out of it.
+fn rung_ceiling_kbps((_, height, _): (u32, u32, u32)) -> u32 {
+    match height {
+        1080 => u32::MAX,
+        720 => 4_500,
+        540 => 2_500,
+        360 => 1_400,
+        _ => 700,
     }
 }
 
@@ -274,7 +343,7 @@ fn a_viewer_on_a_900_kbps_path_keeps_full_frame_rate_after_settling() {
     // After the first minute the viewer may lose frames in at most one
     // 2-second sample per minute while the bitrate probes for more.
     assert!(lossy.len() <= 9, "frames lost at {lossy:?} s");
-    assert_eq!(stream.rung().2, 30);
+    assert_eq!(stream.rung().2, 60, "settled at {:?}", stream.rung());
 }
 
 #[test]
