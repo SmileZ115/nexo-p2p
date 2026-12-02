@@ -34,6 +34,9 @@ const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 const GOP_WRITE_TIMEOUT: Duration = Duration::from_millis(2500);
 /// How long a video sender waits for stream credit before dropping the GOP.
 const GOP_OPEN_TIMEOUT: Duration = GOP_WRITE_TIMEOUT;
+/// How long an audio object may take to write, or its group to get stream
+/// credit, before the 100 ms group is dropped.
+const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const AUDIO_GROUP_FRAMES: usize = 5;
 /// Uni streams a peer may keep open towards this endpoint. Audio opens one per
 /// 100 ms group and video one per GOP, and a stream's credit only returns once
@@ -873,6 +876,7 @@ impl Publisher {
         stop: &mut watch::Receiver<bool>,
     ) {
         let mut current: Option<(u64, iroh::endpoint::SendStream)> = None;
+        let mut dropped_group = None;
         loop {
             let frame = tokio::select! {
                 _ = stop.changed() => break,
@@ -881,25 +885,35 @@ impl Publisher {
                     None => break,
                 }
             };
+            if dropped_group == Some(frame.group_id) {
+                continue;
+            }
             if frame.object_id == 0 || current.as_ref().is_none_or(|(g, _)| *g != frame.group_id) {
                 if let Some((_, mut prev)) = current.take() {
                     let _ = prev.finish();
                 }
-                if let Ok(mut stream) = conn.open_uni().await {
-                    let _ = stream.set_priority(AUDIO_PRIORITY);
-                    if write_uni_header(&mut stream, TRACK_AUDIO, frame.group_id)
-                        .await
-                        .is_ok()
-                    {
-                        current = Some((frame.group_id, stream));
+                match timeout(AUDIO_WRITE_TIMEOUT, conn.open_uni()).await {
+                    Ok(Ok(mut stream)) => {
+                        let _ = stream.set_priority(AUDIO_PRIORITY);
+                        if write_uni_header(&mut stream, TRACK_AUDIO, frame.group_id)
+                            .await
+                            .is_ok()
+                        {
+                            current = Some((frame.group_id, stream));
+                        }
                     }
-                } else {
-                    break;
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        // No stream credit: drop this 100 ms group rather than
+                        // queueing every later frame behind it.
+                        dropped_group = Some(frame.group_id);
+                        continue;
+                    }
                 }
             }
             if let Some((_, stream)) = current.as_mut() {
                 let res = timeout(
-                    Duration::from_millis(250),
+                    AUDIO_WRITE_TIMEOUT,
                     write_object(
                         stream,
                         frame.object_id,
@@ -1358,6 +1372,45 @@ mod tests {
             .context("the video sender hung waiting for stream credit")??;
         assert!(peer.telemetry.lock().unwrap().lost_groups_local >= 1);
         assert!(keyframe_requests.load(Relaxed) >= 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_audio_sender_without_stream_credit_drops_groups_instead_of_hanging() -> Result<()> {
+        let transport = QuicTransportConfig::builder()
+            .max_concurrent_uni_streams(VarInt::from_u32(1))
+            .build();
+        let viewer = Endpoint::builder(presets::Minimal)
+            .transport_config(transport)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let (_publisher, conn, _viewer_conn) = publisher_connection_to(&viewer).await?;
+        let peer = test_peer();
+        let (tx, rx) = mpsc::channel(64);
+        let sender = tokio::spawn({
+            let mut stop = peer.stop.subscribe();
+            async move { Publisher::run_audio_sender(conn, rx, &mut stop).await }
+        });
+
+        for group_id in 0..3u64 {
+            for object_id in 0..AUDIO_GROUP_FRAMES as u32 {
+                tx.send(MediaFrame {
+                    track: TRACK_AUDIO,
+                    group_id,
+                    object_id,
+                    pts_ms: (group_id * AUDIO_GROUP_FRAMES as u64 + u64::from(object_id)) * 20,
+                    keyframe: false,
+                    payload: Arc::from(vec![0u8; 160]),
+                })
+                .await?;
+            }
+        }
+        drop(tx);
+
+        timeout(Duration::from_secs(10), sender)
+            .await
+            .context("the audio sender hung waiting for stream credit")??;
         Ok(())
     }
 
