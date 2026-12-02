@@ -33,6 +33,13 @@ const MAX_CONTROL_BYTES: usize = 64 * 1024;
 const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 const GOP_WRITE_TIMEOUT: Duration = Duration::from_millis(2500);
 const AUDIO_GROUP_FRAMES: usize = 5;
+/// Uni streams a peer may keep open towards this endpoint. Audio opens one per
+/// 100 ms group and video one per GOP, and a stream's credit only returns once
+/// it is fully delivered. On a relayed path that takes 10+ s to drain (12-14 s
+/// RTTs in user logs), QUIC's default of 100 ran out after ~9 s and every
+/// sender blocked in `open_uni` (0 fps). Bytes in flight stay bounded by the
+/// send window; this only stops the stream count from being the first limit.
+const MAX_CONCURRENT_UNI_STREAMS: u32 = 512;
 
 static RUNTIME: OnceLock<Handle> = OnceLock::new();
 
@@ -242,6 +249,7 @@ fn selected_path_label(conn: &Connection) -> &'static str {
 pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
     let transport = QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(5))
+        .max_concurrent_uni_streams(VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS))
         .send_window(if lan { 4 * 1024 * 1024 } else { 1_500_000 })
         .receive_window(VarInt::from_u32(if lan { 4 * 1024 * 1024 } else { 2 * 1024 * 1024 }))
         .stream_receive_window(VarInt::from_u32(if lan { 2 * 1024 * 1024 } else { 1024 * 1024 }))
@@ -1243,6 +1251,36 @@ mod tests {
     #[cfg(not(unix))]
     fn process_cpu_ms() -> f64 {
         0.0
+    }
+
+    /// A publisher-side connection to `viewer`, which dials it like the app does.
+    async fn publisher_connection_to(viewer: &Endpoint) -> Result<(Endpoint, Connection, Connection)> {
+        let publisher = bind_endpoint(true, true).await?;
+        let accepted = async {
+            let incoming = publisher.accept().await.context("no incoming connection")?;
+            anyhow::Ok(incoming.await?)
+        };
+        let (dialed, accepted) = tokio::join!(viewer.connect(publisher.addr(), ALPN), accepted);
+        let (viewer_conn, publisher_conn) = (dialed?, accepted?);
+        Ok((publisher, publisher_conn, viewer_conn))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_viewer_slow_to_drain_does_not_stall_30_s_of_audio_groups() -> Result<()> {
+        let viewer = bind_endpoint(true, false).await?;
+        // The viewer never gets to read these streams (a relayed path whose
+        // backlog takes 10+ s to drain), so none returns its stream credit.
+        let (_publisher, conn, _viewer_conn) = publisher_connection_to(&viewer).await?;
+
+        let audio_groups_in_30_s = 30 * 1000 / (AUDIO_GROUP_FRAMES as u64 * 20);
+        for group in 0..audio_groups_in_30_s {
+            let mut stream = timeout(Duration::from_secs(1), conn.open_uni())
+                .await
+                .map_err(|_| anyhow::anyhow!("open_uni stalled after {group} audio groups"))??;
+            write_uni_header(&mut stream, TRACK_AUDIO, group).await?;
+            stream.finish()?;
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
