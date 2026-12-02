@@ -21,3 +21,17 @@ fn eight_viewers_asking_at_once_force_a_single_keyframe() {
 
     assert_eq!(forced, 1);
 }
+
+#[test]
+fn a_request_during_the_cooldown_is_deferred_not_dropped() {
+    let t0 = Instant::now();
+    let mut pacer = KeyframePacer::new(MIN_INTERVAL);
+    assert_eq!(pacer.request(t0), Request::Force);
+
+    assert_eq!(pacer.request(t0 + ms(200)), Request::Wait(ms(800)));
+    assert_eq!(pacer.request(t0 + ms(400)), Request::Pending, "already scheduled");
+
+    assert!(!pacer.poll(t0 + ms(900)), "not due yet");
+    assert!(pacer.poll(t0 + ms(1_000)), "due: force it now");
+    assert!(!pacer.poll(t0 + ms(1_100)), "served only once");
+}

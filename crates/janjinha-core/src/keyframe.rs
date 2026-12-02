@@ -12,13 +12,18 @@ use std::time::{Duration, Instant};
 pub enum Request {
     /// Force a keyframe now.
     Force,
-    /// A keyframe was forced too recently; nothing to do now.
+    /// A keyframe was forced too recently: call `KeyframePacer::poll` after
+    /// this delay, which forces it then.
+    Wait(Duration),
+    /// A deferred keyframe is already scheduled; nothing to do.
     Pending,
 }
 
 pub struct KeyframePacer {
     min_interval: Duration,
     last_keyframe: Option<Instant>,
+    /// When the deferred request is due, if one is waiting.
+    deferred_until: Option<Instant>,
 }
 
 impl KeyframePacer {
@@ -26,18 +31,37 @@ impl KeyframePacer {
         Self {
             min_interval,
             last_keyframe: None,
+            deferred_until: None,
         }
     }
 
     /// A viewer (or the sender) needs a keyframe.
     pub fn request(&mut self, now: Instant) -> Request {
-        if self
-            .last_keyframe
-            .is_some_and(|last| now.saturating_duration_since(last) < self.min_interval)
-        {
+        if self.deferred_until.is_some() {
             return Request::Pending;
         }
-        self.last_keyframe = Some(now);
-        Request::Force
+        match self.last_keyframe {
+            Some(last) if now.saturating_duration_since(last) < self.min_interval => {
+                let due = last + self.min_interval;
+                self.deferred_until = Some(due);
+                Request::Wait(due.saturating_duration_since(now))
+            }
+            _ => {
+                self.last_keyframe = Some(now);
+                Request::Force
+            }
+        }
+    }
+
+    /// Whether the deferred request is due; if so, force a keyframe now.
+    pub fn poll(&mut self, now: Instant) -> bool {
+        match self.deferred_until {
+            Some(due) if now >= due => {
+                self.deferred_until = None;
+                self.last_keyframe = Some(now);
+                true
+            }
+            _ => false,
+        }
     }
 }
