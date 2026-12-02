@@ -1,6 +1,8 @@
 use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, Ipv6Addr},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -13,8 +15,10 @@ use janjinha_core::{
     route::{Route, RouteLog, RouteReport},
 };
 use iroh::{
-    Endpoint, EndpointAddr, RelayMode,
-    endpoint::{Connection, PathId, PortmapperConfig, QuicTransportConfig, VarInt, presets},
+    Endpoint, EndpointAddr, EndpointId, RelayMode,
+    endpoint::{
+        BindOpts, Connection, PathId, PortmapperConfig, QuicTransportConfig, VarInt, presets,
+    },
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -319,7 +323,7 @@ fn percent(fraction: Option<f64>) -> String {
     fraction.map_or_else(|| "—".to_owned(), |f| format!("{:.0}%", f * 100.0))
 }
 
-pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
+fn media_builder(lan: bool, accept_alpn: bool) -> iroh::endpoint::Builder {
     let transport = QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(5))
         .max_concurrent_uni_streams(VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS))
@@ -343,10 +347,214 @@ pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
     if accept_alpn {
         builder = builder.alpns(vec![ALPN.to_vec()]);
     }
-    let endpoint = builder.bind().await?;
+    builder
+}
+
+async fn wait_online(endpoint: &Endpoint, lan: bool) {
     if !lan {
         let _ = timeout(Duration::from_secs(4), endpoint.online()).await;
     }
+}
+
+pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
+    let endpoint = media_builder(lan, accept_alpn).bind().await?;
+    wait_online(&endpoint, lan).await;
+    Ok(endpoint)
+}
+
+/// UDP ports of the media endpoint. They are saved so the next run binds the
+/// same ones: a port the user forwarded on the router keeps working, and
+/// behind a NAT that maps each destination to a different port iroh offers
+/// `public IPv4:this port` as an extra candidate only when the port is fixed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaPorts {
+    pub ipv4: Option<u16>,
+    pub ipv6: Option<u16>,
+}
+
+/// Where the Internet media endpoint's ports are saved between runs.
+const MEDIA_PORTS_FILE: &str = "midia.json";
+
+/// The process's one iroh endpoint for media. Every broadcast accepts its
+/// viewers on it and every subscription dials from it, so each pair of
+/// friends hole-punches once and later connections between them reuse the
+/// direct path instead of starting over on the relay.
+pub struct MediaEndpoint {
+    endpoint: Endpoint,
+    lan: bool,
+    publishers: Mutex<HashMap<Uuid, Weak<Publisher>>>,
+}
+
+impl MediaEndpoint {
+    /// Binds a media endpoint on `ports` (a port of 0 or `None` picks a free
+    /// one) and starts accepting viewers for the broadcasts registered on it.
+    pub async fn bind(lan: bool, ports: MediaPorts, log: Diagnostics) -> Result<Arc<Self>> {
+        let endpoint = bind_media(lan, ports, &log).await?;
+        let media = Arc::new(Self {
+            endpoint: endpoint.clone(),
+            lan,
+            publishers: Mutex::new(HashMap::new()),
+        });
+        let weak = Arc::downgrade(&media);
+        tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let Some(media) = weak.upgrade() else { break };
+                let log = log.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = media.serve_incoming(incoming).await {
+                        log.warn("moq", format_args!("Conexão MoQ encerrada · {err:#}"));
+                    }
+                });
+            }
+        });
+        Ok(media)
+    }
+
+    /// The process's media endpoint for `lan`, bound on first use. The
+    /// Internet one reopens on the ports it used last time.
+    pub async fn shared(lan: bool, log: &Diagnostics) -> Result<Arc<Self>> {
+        // Each test runs its own Tokio runtime, and an endpoint's tasks die
+        // with the runtime that bound it: tests get a fresh endpoint per call.
+        #[cfg(test)]
+        return Self::bind(lan, MediaPorts::default(), log.clone()).await;
+        #[cfg(not(test))]
+        {
+            static LAN: tokio::sync::OnceCell<Arc<MediaEndpoint>> =
+                tokio::sync::OnceCell::const_new();
+            static INTERNET: tokio::sync::OnceCell<Arc<MediaEndpoint>> =
+                tokio::sync::OnceCell::const_new();
+            let cell = if lan { &LAN } else { &INTERNET };
+            cell.get_or_try_init(|| Self::open_saved(lan, log))
+                .await
+                .cloned()
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn open_saved(lan: bool, log: &Diagnostics) -> Result<Arc<Self>> {
+        let saved: MediaPorts = if lan {
+            MediaPorts::default()
+        } else {
+            crate::preferences::read_config(MEDIA_PORTS_FILE)
+        };
+        let media = Self::bind(lan, saved, log.clone()).await?;
+        let ports = media.ports();
+        log.info(
+            "moq",
+            format_args!(
+                "Ponto de mídia aberto · porta UDP IPv4={} · IPv6={} · modo={}",
+                ports.ipv4.map_or_else(|| "—".to_owned(), |p| p.to_string()),
+                ports.ipv6.map_or_else(|| "—".to_owned(), |p| p.to_string()),
+                if lan { "LAN" } else { "Internet" },
+            ),
+        );
+        if !lan && ports != saved {
+            if let Err(err) = crate::preferences::write_config(MEDIA_PORTS_FILE, &ports) {
+                log.warn("moq", format_args!("Não foi possível salvar as portas de mídia · {err}"));
+            }
+        }
+        Ok(media)
+    }
+
+    pub fn id(&self) -> EndpointId {
+        self.endpoint.id()
+    }
+
+    pub fn addr(&self) -> EndpointAddr {
+        self.endpoint.addr()
+    }
+
+    pub fn lan(&self) -> bool {
+        self.lan
+    }
+
+    pub fn ports(&self) -> MediaPorts {
+        let sockets = self.endpoint.bound_sockets();
+        MediaPorts {
+            ipv4: sockets.iter().find(|a| a.is_ipv4()).map(|a| a.port()),
+            ipv6: sockets.iter().find(|a| a.is_ipv6()).map(|a| a.port()),
+        }
+    }
+
+    pub async fn close(&self) {
+        self.endpoint.close().await;
+    }
+
+    fn register(&self, publisher: &Arc<Publisher>) {
+        let mut publishers = self.publishers.lock().unwrap();
+        publishers.retain(|_, weak| weak.strong_count() > 0);
+        publishers.insert(publisher.stream_id, Arc::downgrade(publisher));
+    }
+
+    fn unregister(&self, stream_id: Uuid) {
+        self.publishers.lock().unwrap().remove(&stream_id);
+    }
+
+    /// Reads a viewer's `Subscribe` and hands the connection to the broadcast
+    /// it names.
+    async fn serve_incoming(&self, incoming: iroh::endpoint::Incoming) -> Result<()> {
+        let conn = incoming.await?;
+        let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
+        ctrl_send.set_priority(i32::MAX)?;
+        let subscribe = timeout(Duration::from_secs(10), read_control(&mut ctrl_recv)).await??;
+        let ControlMsg::Subscribe { stream_id, .. } = &subscribe else {
+            bail!("Mensagem inicial inválida.");
+        };
+        let publisher = self
+            .publishers
+            .lock()
+            .unwrap()
+            .get(stream_id)
+            .and_then(Weak::upgrade);
+        let Some(publisher) = publisher else {
+            let _ = write_control(
+                &mut ctrl_send,
+                &ControlMsg::SubscribeError {
+                    message: "Esta transmissão terminou.".into(),
+                },
+            )
+            .await;
+            bail!("Inscrição MoQ para uma transmissão desconhecida.");
+        };
+        let log = publisher.log.clone();
+        publisher.serve(conn, ctrl_send, ctrl_recv, subscribe, log).await
+    }
+}
+
+/// Binds the media endpoint on `ports`, or on free ports if they are taken
+/// (another copy of the app, or a program that grabbed the port meanwhile).
+async fn bind_media(lan: bool, ports: MediaPorts, log: &Diagnostics) -> Result<Endpoint> {
+    if ports.ipv4.is_some() || ports.ipv6.is_some() {
+        // A socket closed a moment ago may not be free yet: try twice.
+        for attempt in 1..=2 {
+            let fixed = media_builder(lan, true)
+                .clear_ip_transports()
+                .bind_addr((Ipv4Addr::UNSPECIFIED, ports.ipv4.unwrap_or(0)))?
+                .bind_addr_with_opts(
+                    (Ipv6Addr::UNSPECIFIED, ports.ipv6.unwrap_or(0)),
+                    BindOpts::default().set_is_required(false),
+                )?
+                .bind()
+                .await;
+            match fixed {
+                Ok(endpoint) => {
+                    wait_online(&endpoint, lan).await;
+                    return Ok(endpoint);
+                }
+                Err(err) if attempt == 2 => log.warn(
+                    "moq",
+                    format_args!("Portas de mídia salvas indisponíveis, usando outras · {err}"),
+                ),
+                Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
+    }
+    let endpoint = media_builder(lan, true)
+        .bind()
+        .await
+        .context("Não foi possível abrir o ponto de mídia.")?;
+    wait_online(&endpoint, lan).await;
     Ok(endpoint)
 }
 
@@ -471,10 +679,16 @@ pub struct PeerInvite {
     /// Video formats the viewer said it decodes; `None` until it subscribes,
     /// and for a viewer that does not say (0.22.12 and older).
     pub decoders: Mutex<Option<Vec<VideoFormat>>>,
+    /// The iroh endpoint the viewer dialed from, once it subscribed.
+    pub remote: Mutex<Option<EndpointId>>,
     pub stop: watch::Sender<bool>,
 }
 
 impl PeerInvite {
+    pub fn remote_id(&self) -> Option<EndpointId> {
+        *self.remote.lock().unwrap()
+    }
+
     /// Whether this viewer can decode video in `format`.
     pub fn decodes(&self, format: VideoFormat) -> bool {
         self.decoders
@@ -506,8 +720,8 @@ impl PeerInvite {
 
 pub struct Publisher {
     pub stream_id: Uuid,
-    endpoint: Endpoint,
-    pub addr: EndpointAddr,
+    media: Arc<MediaEndpoint>,
+    log: Diagnostics,
     codec: Mutex<String>,
     width: AtomicU32,
     height: AtomicU32,
@@ -519,10 +733,11 @@ pub struct Publisher {
     video_object_id: AtomicU32,
     audio_group_id: AtomicU64,
     audio_object_id: AtomicU32,
-    shutdown: watch::Sender<bool>,
 }
 
 impl Publisher {
+    /// Starts a broadcast on the process's shared media endpoint. Blocks on
+    /// the runtime the first time that endpoint is bound.
     pub fn start(
         stream_id: Uuid,
         lan: bool,
@@ -534,16 +749,37 @@ impl Publisher {
         log: Diagnostics,
         keyframe_trigger: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Arc<Self>> {
-        let handle = runtime()?;
-        let endpoint = handle.block_on(bind_endpoint(lan, true))?;
-        let addr = endpoint.addr();
-        let (shutdown, mut shutdown_rx) = watch::channel(false);
-        let peers: Arc<Mutex<Vec<Arc<PeerInvite>>>> = Arc::new(Mutex::new(Vec::new()));
+        let media = runtime()?.block_on(MediaEndpoint::shared(lan, &log))?;
+        Self::start_on(
+            media,
+            stream_id,
+            codec,
+            width,
+            height,
+            fps,
+            has_audio,
+            log,
+            keyframe_trigger,
+        )
+    }
 
+    /// Starts a broadcast that accepts its viewers on `media`.
+    pub fn start_on(
+        media: Arc<MediaEndpoint>,
+        stream_id: Uuid,
+        codec: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+        has_audio: bool,
+        log: Diagnostics,
+        keyframe_trigger: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Arc<Self>> {
+        let peers: Arc<Mutex<Vec<Arc<PeerInvite>>>> = Arc::new(Mutex::new(Vec::new()));
         let publisher = Arc::new(Self {
             stream_id,
-            endpoint: endpoint.clone(),
-            addr,
+            media: media.clone(),
+            log,
             codec: Mutex::new(codec),
             width: AtomicU32::new(width),
             height: AtomicU32::new(height),
@@ -555,33 +791,8 @@ impl Publisher {
             video_object_id: AtomicU32::new(0),
             audio_group_id: AtomicU64::new(0),
             audio_object_id: AtomicU32::new(0),
-            shutdown,
         });
-
-        let weak = Arc::downgrade(&publisher);
-        handle.spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    incoming = endpoint.accept() => {
-                        let Some(incoming) = incoming else { break };
-                        let Some(pub_ref) = weak.upgrade() else { break };
-                        let log = log.clone();
-                        tokio::spawn(async move {
-                            if let Err(err) = pub_ref.handle_incoming(incoming, log.clone()).await {
-                                log.warn("moq", format_args!("Conexão MoQ encerrada · {err:#}"));
-                            }
-                        });
-                    }
-                }
-            }
-            endpoint.close().await;
-        });
-
+        media.register(&publisher);
         Ok(publisher)
     }
 
@@ -631,12 +842,13 @@ impl Publisher {
             video_tx: Mutex::new(None),
             audio_tx: Mutex::new(None),
             decoders: Mutex::new(None),
+            remote: Mutex::new(None),
             stop,
         });
         let token = peer.token;
         peers.push(peer);
         Ok(MoqOffer {
-            addr: self.endpoint.addr(),
+            addr: self.media.addr(),
             stream_id: self.stream_id,
             token,
             codec: self.codec.lock().unwrap().clone(),
@@ -730,20 +942,21 @@ impl Publisher {
         }
     }
 
-    async fn handle_incoming(
+    /// Serves one viewer whose `Subscribe` the media endpoint already read.
+    async fn serve(
         self: Arc<Self>,
-        incoming: iroh::endpoint::Incoming,
+        conn: Connection,
+        mut ctrl_send: iroh::endpoint::SendStream,
+        mut ctrl_recv: iroh::endpoint::RecvStream,
+        subscribe: ControlMsg,
         log: Diagnostics,
     ) -> Result<()> {
-        let conn = incoming.await?;
-        let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
-        ctrl_send.set_priority(i32::MAX)?;
         let ControlMsg::Subscribe {
             stream_id,
             token,
             nick,
             decoders,
-        } = timeout(Duration::from_secs(10), read_control(&mut ctrl_recv)).await??
+        } = subscribe
         else {
             bail!("Mensagem inicial inválida.");
         };
@@ -767,6 +980,7 @@ impl Publisher {
         };
 
         *peer.nick.lock().unwrap() = Some(nick.clone());
+        *peer.remote.lock().unwrap() = Some(conn.remote_id());
         *peer.decoders.lock().unwrap() = decoders.map(|names| {
             names
                 .iter()
@@ -1092,7 +1306,14 @@ impl Publisher {
 
 impl Drop for Publisher {
     fn drop(&mut self) {
-        let _ = self.shutdown.send(true);
+        // The endpoint outlives the broadcast; its viewers' connections end
+        // here, each closed by its own `serve` task.
+        self.media.unregister(self.stream_id);
+        if let Ok(peers) = self.peers.lock() {
+            for peer in peers.iter() {
+                let _ = peer.stop.send(true);
+            }
+        }
     }
 }
 
@@ -1143,6 +1364,14 @@ pub struct SubscriberCallbacks {
     pub on_audio: Arc<dyn Fn(u64, Vec<u8>) + Send + Sync>,
 }
 
+/// The media endpoint a subscription dials from.
+enum MediaSource {
+    /// The process's shared endpoint for LAN (`true`) or Internet.
+    Shared(bool),
+    Given(Arc<MediaEndpoint>),
+}
+
+/// Watches `offer` from the process's shared media endpoint.
 pub fn spawn_subscriber(
     offer: MoqOffer,
     lan: bool,
@@ -1152,6 +1381,35 @@ pub fn spawn_subscriber(
     decodes: Vec<VideoFormat>,
     callbacks: SubscriberCallbacks,
 ) -> Result<Arc<SubscriberState>> {
+    start_subscriber(MediaSource::Shared(lan), offer, nick, log, network, decodes, callbacks)
+}
+
+/// Watches `offer` from `media`.
+pub fn spawn_subscriber_via(
+    media: Arc<MediaEndpoint>,
+    offer: MoqOffer,
+    nick: String,
+    log: Diagnostics,
+    network: metrics::SharedNetwork,
+    decodes: Vec<VideoFormat>,
+    callbacks: SubscriberCallbacks,
+) -> Result<Arc<SubscriberState>> {
+    start_subscriber(MediaSource::Given(media), offer, nick, log, network, decodes, callbacks)
+}
+
+fn start_subscriber(
+    source: MediaSource,
+    offer: MoqOffer,
+    nick: String,
+    log: Diagnostics,
+    network: metrics::SharedNetwork,
+    decodes: Vec<VideoFormat>,
+    callbacks: SubscriberCallbacks,
+) -> Result<Arc<SubscriberState>> {
+    let lan = match &source {
+        MediaSource::Shared(lan) => *lan,
+        MediaSource::Given(media) => media.lan(),
+    };
     let handle = runtime()?;
     let (stop, mut stop_rx) = watch::channel(false);
     let state = Arc::new(SubscriberState {
@@ -1176,12 +1434,29 @@ pub fn spawn_subscriber(
     // The format of `TRACK_VIDEO`, all an older publisher sends.
     let legacy_format = VideoFormat::from_name(&offer.codec);
     handle.spawn(async move {
-        let endpoint = match bind_endpoint(lan, false).await {
-            Ok(ep) => ep,
-            Err(err) => {
+        let media = match source {
+            MediaSource::Shared(lan) => MediaEndpoint::shared(lan, &log).await,
+            MediaSource::Given(media) => Ok(media),
+        };
+        // iroh cannot dial its own endpoint, so a broadcast of this same
+        // process is watched from a private endpoint, closed with the
+        // subscription. Any other is dialed from the shared one, which stays.
+        let private = match &media {
+            Ok(media) if media.id() != offer.addr.id => Ok(None),
+            _ => bind_endpoint(lan, false).await.map(Some),
+        };
+        let (endpoint, private) = match (media, private) {
+            (Ok(media), Ok(None)) => (media.endpoint.clone(), None),
+            (_, Ok(Some(own))) => (own.clone(), Some(own)),
+            (_, Err(err)) | (Err(err), _) => {
                 *sub.error.lock().unwrap() = Some(format!("{err:#}"));
                 sub.state.store(ConnState::Failed as u8, Relaxed);
                 return;
+            }
+        };
+        let close_private = || async {
+            if let Some(own) = &private {
+                own.close().await;
             }
         };
         let conn = match timeout(Duration::from_secs(20), endpoint.connect(offer.addr.clone(), ALPN)).await {
@@ -1189,13 +1464,13 @@ pub fn spawn_subscriber(
             Ok(Err(err)) => {
                 *sub.error.lock().unwrap() = Some(format!("Falha ao conectar via MoQ/Iroh: {err:#}"));
                 sub.state.store(ConnState::Failed as u8, Relaxed);
-                endpoint.close().await;
+                close_private().await;
                 return;
             }
             Err(_) => {
                 *sub.error.lock().unwrap() = Some("Tempo limite ao conectar na transmissão via MoQ.".into());
                 sub.state.store(ConnState::Failed as u8, Relaxed);
-                endpoint.close().await;
+                close_private().await;
                 return;
             }
         };
@@ -1203,7 +1478,8 @@ pub fn spawn_subscriber(
         let Ok((mut ctrl_send, mut ctrl_recv)) = conn.open_bi().await else {
             *sub.error.lock().unwrap() = Some("Falha ao abrir canal de controle MoQ.".into());
             sub.state.store(ConnState::Failed as u8, Relaxed);
-            endpoint.close().await;
+            conn.close(0u32.into(), b"failed");
+            close_private().await;
             return;
         };
         let _ = ctrl_send.set_priority(i32::MAX);
@@ -1221,7 +1497,8 @@ pub fn spawn_subscriber(
         {
             *sub.error.lock().unwrap() = Some("Falha ao enviar assinatura MoQ.".into());
             sub.state.store(ConnState::Failed as u8, Relaxed);
-            endpoint.close().await;
+            conn.close(0u32.into(), b"failed");
+            close_private().await;
             return;
         }
 
@@ -1240,13 +1517,15 @@ pub fn spawn_subscriber(
             Ok(Ok(ControlMsg::SubscribeError { message })) => {
                 *sub.error.lock().unwrap() = Some(message);
                 sub.state.store(ConnState::Failed as u8, Relaxed);
-                endpoint.close().await;
+                conn.close(0u32.into(), b"failed");
+                close_private().await;
                 return;
             }
             _ => {
                 *sub.error.lock().unwrap() = Some("Transmissor não respondeu ao handshake MoQ.".into());
                 sub.state.store(ConnState::Failed as u8, Relaxed);
-                endpoint.close().await;
+                conn.close(0u32.into(), b"failed");
+                close_private().await;
                 return;
             }
         }
@@ -1446,7 +1725,7 @@ pub fn spawn_subscriber(
             sub.state.store(ConnState::Disconnected as u8, Relaxed);
         }
         conn.close(0u32.into(), b"closed");
-        endpoint.close().await;
+        close_private().await;
     });
 
     Ok(state)
@@ -1517,6 +1796,7 @@ mod tests {
             video_tx: Mutex::new(None),
             audio_tx: Mutex::new(None),
             decoders: Mutex::new(None),
+            remote: Mutex::new(None),
             stop,
         })
     }
@@ -1804,6 +2084,137 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
         assert_eq!(telemetry.frame_loss, Some(0.0));
         assert_eq!(telemetry.loss_frac, Some(0.0));
+        Ok(())
+    }
+
+    /// Counts the video frames a subscription delivers.
+    fn counting(frames: &Arc<AtomicU64>) -> SubscriberCallbacks {
+        let frames = frames.clone();
+        SubscriberCallbacks {
+            on_video: Arc::new(move |_, _, _, _| {
+                frames.fetch_add(1, Relaxed);
+            }),
+            on_audio: Arc::new(|_, _| {}),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn broadcasts_share_one_media_endpoint_and_viewers_dial_from_theirs() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-shared-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        init_runtime(Handle::current());
+        let host = MediaEndpoint::bind(true, MediaPorts::default(), log.clone()).await?;
+        let viewer = MediaEndpoint::bind(true, MediaPorts::default(), log.clone()).await?;
+        let start = |media: &Arc<MediaEndpoint>| {
+            Publisher::start_on(
+                media.clone(),
+                Uuid::new_v4(),
+                "H264".into(),
+                1280,
+                720,
+                60,
+                false,
+                log.clone(),
+                Arc::new(|| {}),
+            )
+        };
+        let screen = start(&host)?;
+        let webcam = start(&host)?;
+        let screen_offer = screen.create_invite(4)?;
+        let webcam_offer = webcam.create_invite(4)?;
+        // Both broadcasts answer on the host's one media endpoint.
+        assert_eq!(screen_offer.addr.id, host.id());
+        assert_eq!(webcam_offer.addr.id, host.id());
+
+        let screen_frames = Arc::new(AtomicU64::new(0));
+        let webcam_frames = Arc::new(AtomicU64::new(0));
+        let watch = |offer: MoqOffer, frames: &Arc<AtomicU64>| {
+            spawn_subscriber_via(
+                viewer.clone(),
+                offer,
+                "Amigo".into(),
+                log.clone(),
+                Default::default(),
+                vec![VideoFormat::H264],
+                counting(frames),
+            )
+        };
+        let screen_sub = watch(screen_offer, &screen_frames)?;
+        let webcam_sub = watch(webcam_offer, &webcam_frames)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while screen_sub.conn_state() != ConnState::Connected
+            || webcam_sub.conn_state() != ConnState::Connected
+        {
+            ensure!(Instant::now() < deadline, "the viewer did not reach both broadcasts");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Each broadcast sees the viewer dial from the viewer's media endpoint.
+        for publisher in [&screen, &webcam] {
+            assert_eq!(publisher.peers_snapshot()[0].remote_id(), Some(viewer.id()));
+        }
+
+        for i in 0..10u64 {
+            screen.push_video(VideoFormat::H264, i * 16, i == 0, vec![1; 1024]);
+            webcam.push_video(VideoFormat::H264, i * 16, i == 0, vec![2; 1024]);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while screen_frames.load(Relaxed) < 10 || webcam_frames.load(Relaxed) < 10 {
+            ensure!(
+                Instant::now() < deadline,
+                "frames did not arrive: screen={} webcam={}",
+                screen_frames.load(Relaxed),
+                webcam_frames.load(Relaxed),
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        screen_sub.stop();
+        webcam_sub.stop();
+        drop((screen, webcam));
+        host.close().await;
+        viewer.close().await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_media_endpoint_reopens_on_its_saved_port() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-ports-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        let first = MediaEndpoint::bind(true, MediaPorts::default(), log.clone()).await?;
+        let saved = first.ports();
+        ensure!(saved.ipv4.is_some(), "no IPv4 port to save");
+        first.close().await;
+        drop(first);
+
+        let again = MediaEndpoint::bind(true, saved, log.clone()).await?;
+        assert_eq!(again.ports().ipv4, saved.ipv4);
+        again.close().await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_media_endpoint_moves_when_its_saved_port_is_taken() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-taken-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        let occupied = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0))?;
+        let taken = occupied.local_addr()?.port();
+
+        let media = MediaEndpoint::bind(
+            true,
+            MediaPorts {
+                ipv4: Some(taken),
+                ipv6: None,
+            },
+            log.clone(),
+        )
+        .await?;
+        let moved = media.ports().ipv4;
+        media.close().await;
+        drop(occupied);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert!(moved.is_some_and(|port| port != taken), "bound {moved:?}, taken {taken}");
         Ok(())
     }
 
