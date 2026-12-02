@@ -194,3 +194,21 @@ fn repeated_encoder_failures_at_a_rung_back_off_longer_each_time() {
     // Retry windows of 2, 4, 8 min: at most two retries in 10 minutes.
     assert!(retries <= 2, "1080p60 retried {retries} times in 10 minutes");
 }
+
+#[test]
+fn a_viewer_losing_frames_gets_a_lower_bitrate_even_while_the_encoder_is_behind() {
+    let mut stream = Stream::internet_1080p60();
+    let start = stream.pcc.target_kbps;
+
+    // The game also loads the encoder (45 of 60 fps) while a relayed viewer
+    // receives only 15% of the frames sent to it.
+    for _ in 0..3 {
+        stream.feed(0.85, 20.0, 60, 45, false);
+    }
+
+    assert!(
+        stream.pcc.target_kbps < start * 3 / 4,
+        "bitrate stayed at {} kb/s (started at {start})",
+        stream.pcc.target_kbps
+    );
+}

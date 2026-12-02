@@ -436,15 +436,10 @@ impl Adaptive {
             self.clean_since = None;
             self.recovering = self.start_kbps < self.initial_kbps;
             self.start_kbps
-        } else if encoder_choked {
-            // CPU safety lock: freeze bitrate (neither increase nor decrease) while encoder is choked.
-            self.clean_since = None;
-            self.recovering = false;
-            self.stable_samples = 0;
-            self.pcc_dir = -1;
-            reason = "PCC · encoder saturado";
-            self.target_kbps
         } else if congested || loss >= 0.04 || sustained_rtt_spike {
+            // Checked before the CPU lock: viewers losing frames need a lower
+            // bitrate whatever the encoder is doing, or a relayed viewer stays
+            // at 5-8 fps for as long as a game keeps the encoder busy.
             self.clean_since = None;
             self.recovering = false;
             self.stable_samples = 0;
@@ -458,6 +453,14 @@ impl Adaptive {
             };
             let cut = if loss >= 0.12 { 62 } else { 76 };
             self.target_kbps * cut / 100
+        } else if encoder_choked {
+            // CPU safety lock: freeze bitrate (neither increase nor decrease) while encoder is choked.
+            self.clean_since = None;
+            self.recovering = false;
+            self.stable_samples = 0;
+            self.pcc_dir = -1;
+            reason = "PCC · encoder saturado";
+            self.target_kbps
         } else if !zero_loss || !encoder_healthy || smoothed_rtt.is_some_and(|rtt| rtt >= 500.0) {
             self.clean_since = None;
             self.recovering = false;
@@ -944,10 +947,12 @@ mod pcc_tests {
         assert_eq!(controller.target_kbps, low);
         assert!(controller.clean_since.is_none());
 
-        // Even under network congestion, choked encoder freezes bitrate (neither up nor down).
+        // Network loss still cuts the bitrate while the encoder is choked:
+        // viewers losing frames would otherwise stay at a few fps.
         controller.last_update -= Duration::from_secs(3);
         let _ = controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.20), Some(140.0), true, false, Some(25), 30));
-        assert_eq!(controller.target_kbps, low);
+        let cut = controller.target_kbps;
+        assert!(cut < low);
 
         // Once encoder recovers, recovery must still wait 10s.
         controller.last_update -= Duration::from_secs(3);
@@ -956,7 +961,7 @@ mod pcc_tests {
                 .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(60), 60))
                 .is_none()
         );
-        assert_eq!(controller.target_kbps, low);
+        assert_eq!(controller.target_kbps, cut);
     }
 
     #[test]
