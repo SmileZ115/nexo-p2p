@@ -1,0 +1,11 @@
+[package]
+name = "janjinha-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+description = "GStreamer-free decision logic for Janjinha (quality ladder, pacing), testable with an injected clock."
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }

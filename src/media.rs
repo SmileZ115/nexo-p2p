@@ -36,38 +36,7 @@ pub fn set_saved_turn(value: Option<String>) {
 pub const MAX_PEERS: usize = 8;
 const ENCODER_TIMEOUT: Duration = Duration::from_secs(8);
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Preset {
-    pub id: &'static str,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub kbps: u32,
-}
-
-pub const PRESETS: &[Preset] = &[
-    Preset {
-        id: "720p30",
-        width: 1280,
-        height: 720,
-        fps: 30,
-        kbps: 3000,
-    },
-    Preset {
-        id: "1080p30",
-        width: 1920,
-        height: 1080,
-        fps: 30,
-        kbps: 5000,
-    },
-    Preset {
-        id: "1080p60",
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        kbps: 8000,
-    },
-];
+pub use janjinha_core::preset::{PRESETS, Preset};
 
 #[derive(Clone, Copy)]
 enum Codec {
@@ -785,7 +754,7 @@ impl Broadcast {
             );
         }
 
-        let mut adaptive = Adaptive::new(options.quality, preset.kbps);
+        let mut adaptive = Adaptive::new(options.quality, preset.kbps, Instant::now());
         let mut active_preset = preset;
         if !options.lan {
             let start_kbps = adaptive.enable_internet_slow_start();
@@ -1048,6 +1017,7 @@ impl Broadcast {
                             && sample.encoded_fps * 5 < sample.capture_fps * 4))
             });
             if let Some(change) = adaptive.adjust_pcc(
+                Instant::now(),
                 viewers,
                 total_viewers.max(viewers),
                 loss,
@@ -1197,7 +1167,7 @@ impl Broadcast {
         self.preset.kbps = requested.kbps;
         self.nominal.kbps = requested.kbps;
         self.setup.quality = quality;
-        self.adaptive = Adaptive::new(quality, requested.kbps);
+        self.adaptive = Adaptive::new(quality, requested.kbps, Instant::now());
         self.log.info(
             "desempenho",
             format_args!(

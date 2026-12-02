@@ -2610,6 +2610,7 @@ dependencies = [
  "gstreamer-video",
  "image",
  "iroh",
+ "janjinha-core",
  "k256",
  "libc",
  "libpulse-binding",
@@ -2630,6 +2631,14 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "x11rb",
+]
+
+[[package]]
+name = "janjinha-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
 ]
 
 [[package]]
