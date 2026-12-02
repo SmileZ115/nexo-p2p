@@ -317,6 +317,8 @@ impl Viewer {
             .by_name("playback_video_queue")
             .context("Fila de reprodução indisponível.")?;
         let decode_gate = Mutex::new(DecodeGate::new(MAX_DECODE_BACKLOG));
+        // The decoder is built once, for the format of the offer.
+        let decodes = VideoFormat::from_name(&offer.codec).into_iter().collect();
 
         let subscriber = moq::spawn_subscriber(
             offer,
@@ -324,8 +326,9 @@ impl Viewer {
             nick.clone(),
             log.clone(),
             network.clone(),
+            decodes,
             SubscriberCallbacks {
-                on_video: Arc::new(move |pts_ms, keyframe, payload| {
+                on_video: Arc::new(move |_format, pts_ms, keyframe, payload| {
                     v_pb.compressed_frames.fetch_add(1, Relaxed);
                     if keyframe {
                         v_pb.keyframes.fetch_add(1, Relaxed);

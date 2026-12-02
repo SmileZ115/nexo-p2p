@@ -708,7 +708,12 @@ impl Broadcast {
                                 pacer.keyframe_produced(Instant::now());
                             }
                             if let Ok(map) = buffer.map_readable() {
-                                pub_v.push_video(pts_ms, keyframe, map.as_slice().to_vec());
+                                pub_v.push_video(
+                                    codec.format(),
+                                    pts_ms,
+                                    keyframe,
+                                    map.as_slice().to_vec(),
+                                );
                             }
                         }
                         Ok(gst::FlowSuccess::Ok)
@@ -1877,8 +1882,9 @@ mod tests {
             "test-viewer".into(),
             log,
             Default::default(),
+            vec![VideoFormat::H264],
             moq::SubscriberCallbacks {
-                on_video: Arc::new(move |_pts, kf, _payload| {
+                on_video: Arc::new(move |_format, _pts, kf, _payload| {
                     rx_f.fetch_add(1, Relaxed);
                     if kf {
                         rx_k.fetch_add(1, Relaxed);
@@ -1922,7 +1928,7 @@ mod tests {
                         let pts = buf.pts().map_or(0, |t| t.mseconds());
                         let kf = is_video_keyframe(buf);
                         if let Ok(map) = buf.map_readable() {
-                            pub_v.push_video(pts, kf, map.as_slice().to_vec());
+                            pub_v.push_video(VideoFormat::H264, pts, kf, map.as_slice().to_vec());
                         }
                     }
                     Ok(gst::FlowSuccess::Ok)

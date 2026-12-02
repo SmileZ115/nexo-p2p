@@ -44,6 +44,7 @@ use uuid::Uuid;
 
 use capture::{Capture, CaptureSource};
 use diagnostics::Diagnostics;
+use janjinha_core::codec::VideoFormat;
 use media::{Broadcast, BroadcastOptions, PRESETS};
 use preferences::{OpusSettings, Preferences, VideoEncoder};
 use quality::{Quality, VideoProfile};
@@ -1046,7 +1047,7 @@ fn run_moq_bench_pub(
                 .as_millis() as u64;
             let mut payload = vec![0xABu8; 2048];
             payload[..8].copy_from_slice(&epoch_ms.to_le_bytes());
-            publisher.push_video(pts_ms, keyframe, payload);
+            publisher.push_video(VideoFormat::Vp8, pts_ms, keyframe, payload);
 
             while next_audio_ms <= pts_ms {
                 publisher.push_audio(next_audio_ms, vec![0x11u8; 160]);
@@ -1091,8 +1092,10 @@ fn run_moq_bench_sub(
         "bench-sub".into(),
         log.clone(),
         net.clone(),
+        // Counts frames without decoding them.
+        VideoFormat::ALL.to_vec(),
         moq::SubscriberCallbacks {
-            on_video: Arc::new(move |_pts, _kf, payload| {
+            on_video: Arc::new(move |_format, _pts, _kf, payload| {
                 let now_elapsed = t0.elapsed().as_secs_f64() * 1000.0;
                 last_ref.store(now_elapsed as u64, Relaxed);
                 if let Ok(mut f) = first_ref.lock()
