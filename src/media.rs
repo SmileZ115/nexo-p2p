@@ -54,7 +54,7 @@ impl EncoderBitrate for Codec {
     fn set_bitrate(self, encoder: &gst::Element, kbps: u32) {
         match self {
             Self::Vp8 => encoder.set_property("target-bitrate", (kbps * 1000) as i32),
-            Self::H264Gpu => {
+            Self::H264Gpu | Self::H265Gpu | Self::Av1Gpu => {
                 let kbps_str = kbps.to_string();
                 encoder.set_property_from_str("bitrate", &kbps_str);
                 if encoder.has_property("max-bitrate") {
@@ -326,6 +326,7 @@ impl Broadcast {
             Encoders {
                 gpu: !test && options.hardware && !hardware_encoders(PRESETS[1]).is_empty(),
                 openh264: gst::ElementFactory::find("openh264enc").is_some(),
+                ..Encoders::default()
             },
         );
         // Hardware H.264 first when offered; `codec` is the software fallback.
@@ -1268,6 +1269,9 @@ fn encoder_pipeline(codec: Codec, preset: Preset, threads: usize) -> Result<Stri
             .into_iter()
             .next()
             .context("Codificador H.264 por hardware indisponível."),
+        Codec::H265Gpu | Codec::Av1Gpu => {
+            bail!("Codificador {} ainda não suportado.", codec.label())
+        }
         Codec::OpenH264 => {
             capture::require("openh264enc")?;
             Ok(format!(
@@ -1322,6 +1326,7 @@ pub fn test_performance(encoder: VideoEncoder, hardware: bool) -> Result<Perform
     let available = Encoders {
         gpu: hardware,
         openh264: gst::ElementFactory::find("openh264enc").is_some(),
+        ..Encoders::default()
     };
     // Measure the codec Broadcast::start will stream: the first that works.
     let mut failure = None;

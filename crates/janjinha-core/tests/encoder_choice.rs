@@ -7,6 +7,7 @@ fn automatic_without_a_gpu_uses_openh264_when_installed_and_vp8_otherwise() {
     let with_openh264 = Encoders {
         gpu: false,
         openh264: true,
+        ..Encoders::default()
     };
     assert_eq!(
         candidates(VideoEncoder::Automatic, with_openh264),
@@ -23,6 +24,7 @@ fn automatic_with_a_gpu_tries_hardware_h264_then_vp8() {
     let gpu = Encoders {
         gpu: true,
         openh264: true,
+        ..Encoders::default()
     };
     assert_eq!(
         candidates(VideoEncoder::Automatic, gpu),
@@ -35,6 +37,7 @@ fn an_explicit_encoder_is_the_only_candidate() {
     let everything = Encoders {
         gpu: true,
         openh264: true,
+        ..Encoders::default()
     };
     assert_eq!(candidates(VideoEncoder::Vp8, everything), [VideoCodec::Vp8]);
     assert_eq!(
