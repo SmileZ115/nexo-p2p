@@ -11,6 +11,8 @@
 
 use std::net::Ipv6Addr;
 
+use serde::{Deserialize, Serialize};
+
 /// What the network probe and the interfaces say about this machine.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NetFacts {
@@ -27,22 +29,28 @@ pub struct NetFacts {
     pub port_v4: Option<u16>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Friends tell each other these, so a value this version does not know
+/// reads as `None` (and `NatKind::Unknown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Ipv6Access {
     /// A global address from the provider.
     Native,
     /// Only a Teredo or 6to4 tunnel address.
     TunnelOnly,
     /// No global IPv6 address at all.
+    #[serde(other)]
     None,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NatKind {
     /// The router keeps one public port per local port: hole punching works.
     Easy,
     /// A different public port per destination.
     Hard,
+    #[serde(other)]
     Unknown,
 }
 

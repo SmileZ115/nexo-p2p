@@ -3,13 +3,22 @@
 //! the answer for the settings screen. The decisions live in
 //! `janjinha_core::network`; this module gathers the facts from iroh's probe
 //! of the media endpoint and from the network interfaces.
+//!
+//! Each member also tells the room its verdict and the route its media takes
+//! to every friend it is connected with, so everyone holds the room's map of
+//! who reaches whom directly: the log shows whether failures cluster on one
+//! friend, and friend forwarding will pick its forwarders from it.
 
-use std::{net::Ipv6Addr, sync::Mutex};
+use std::{collections::HashMap, net::Ipv6Addr, sync::Mutex, time::Duration};
 
-use iroh::{Watcher as _, unstable_net_report::NetReport};
-use janjinha_core::network::{Advice, Ipv6Access, NatKind, NetFacts, advice};
+use iroh::{EndpointId, Watcher as _, unstable_net_report::NetReport};
+use janjinha_core::{
+    network::{Advice, Ipv6Access, NatKind, NetFacts, advice},
+    route::Route,
+};
+use serde::{Deserialize, Serialize};
 
-use crate::{diagnostics::Diagnostics, moq::MediaEndpoint};
+use crate::{diagnostics::Diagnostics, moq::MediaEndpoint, room::Member};
 
 static FACTS: Mutex<Option<NetFacts>> = Mutex::new(None);
 
@@ -135,9 +144,315 @@ pub fn advice_text(advice: Advice) -> String {
     }
 }
 
+/// What one member tells the room about its network.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkReport {
+    /// The member's media endpoint: the id friends see on its media
+    /// connections, which ties their path reports to this member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<EndpointId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+    /// One entry per friend this member has a media connection with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<PathReport>,
+}
+
+/// The network check's verdict, without any address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verdict {
+    pub udp: bool,
+    pub ipv6: Ipv6Access,
+    pub nat: NatKind,
+}
+
+/// The route to one friend's media endpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathReport {
+    pub to: EndpointId,
+    pub route: Route,
+    /// Rounded to two significant digits, so jitter does not count as news.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+}
+
+/// How often a report whose routes did not change goes out for new RTTs.
+const RTT_REFRESH: Duration = Duration::from_secs(30);
+
+/// This app's report, from its media endpoint (if open) and the latest
+/// network check (if done).
+pub fn report(media: Option<&MediaEndpoint>, facts: Option<&NetFacts>) -> NetworkReport {
+    let mut paths: Vec<_> = media
+        .map(MediaEndpoint::paths)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| PathReport {
+            to: path.remote,
+            route: path.route,
+            rtt_ms: path.rtt_ms.map(round_rtt),
+        })
+        .collect();
+    paths.sort_by(|a, b| a.to.as_bytes().cmp(b.to.as_bytes()));
+    NetworkReport {
+        media: media.map(MediaEndpoint::id),
+        verdict: facts.map(|facts| Verdict {
+            udp: facts.udp_v4 || facts.udp_v6,
+            ipv6: facts.ipv6(),
+            nat: facts.nat(),
+        }),
+        paths,
+    }
+}
+
+fn round_rtt(ms: f64) -> u32 {
+    let ms = ms.max(0.0).round() as u32;
+    let mut unit = 1;
+    while ms / unit >= 100 {
+        unit *= 10;
+    }
+    (ms + unit / 2) / unit * unit
+}
+
+/// A new route, endpoint or verdict goes out at once; RTTs alone at most
+/// every 30 s.
+pub fn worth_publishing(
+    last: Option<&NetworkReport>,
+    next: &NetworkReport,
+    since_last: Duration,
+) -> bool {
+    let Some(last) = last else { return true };
+    if last == next {
+        return false;
+    }
+    let shape = |report: &NetworkReport| {
+        (
+            report.media,
+            report.verdict,
+            report
+                .paths
+                .iter()
+                .map(|path| (path.to, path.route))
+                .collect::<Vec<_>>(),
+        )
+    };
+    shape(last) != shape(next) || since_last >= RTT_REFRESH
+}
+
+/// Short text for a route, as the participants list shows it.
+pub fn route_text(route: Route, rtt_ms: Option<u32>) -> String {
+    let name = match route {
+        Route::Direct => "direto",
+        Route::Relay => "relay",
+        Route::Unknown => "conectando",
+    };
+    match rtt_ms {
+        Some(ms) if ms >= 1_000 => format!("{name} · {:.1} s", ms as f64 / 1000.0),
+        Some(ms) => format!("{name} · {ms} ms"),
+        None => name.to_owned(),
+    }
+}
+
+/// One friend's verdict, for the participants list and the log.
+pub fn verdict_text(verdict: &Verdict) -> String {
+    if !verdict.udp {
+        return "UDP bloqueado".to_owned();
+    }
+    format!(
+        "IPv6 {} · NAT {}",
+        ipv6_label(verdict.ipv6),
+        nat_label(verdict.nat)
+    )
+}
+
+/// The room's route map as one log line: each member's verdict and every
+/// route a member reported, a pair listed once when both sides agree.
+/// `with_rtt: false` gives the map's shape, to log only when it changes.
+/// `None` while nobody has reported anything.
+pub fn route_map(members: &[Member], with_rtt: bool) -> Option<String> {
+    let nicks: HashMap<EndpointId, &str> = members
+        .iter()
+        .filter_map(|member| Some((member.network.as_ref()?.media?, member.nick.as_str())))
+        .collect();
+    let mut parts = Vec::new();
+    for member in members {
+        if let Some(verdict) = member.network.as_ref().and_then(|report| report.verdict) {
+            parts.push(format!("{}: {}", member.nick, verdict_text(&verdict)));
+        }
+    }
+    let mut listed: Vec<(EndpointId, EndpointId, Route)> = Vec::new();
+    for member in members {
+        let Some(report) = &member.network else {
+            continue;
+        };
+        let Some(from) = report.media else { continue };
+        for path in &report.paths {
+            let Some(to) = nicks.get(&path.to) else {
+                continue;
+            };
+            if listed.contains(&(path.to, from, path.route)) {
+                continue;
+            }
+            listed.push((from, path.to, path.route));
+            let route = if with_rtt {
+                route_text(path.route, path.rtt_ms)
+            } else {
+                route_text(path.route, None)
+            };
+            parts.push(format!("{}→{to} {route}", member.nick));
+        }
+    }
+    (!parts.is_empty()).then(|| format!("Mapa de rotas · {}", parts.join(" · ")))
+}
+
 #[cfg(test)]
 mod tests {
+    use iroh::SecretKey;
+    use uuid::Uuid;
+
     use super::*;
+
+    fn member(nick: &str, report: Option<NetworkReport>) -> Member {
+        Member {
+            id: Uuid::new_v4(),
+            nick: nick.into(),
+            owner: false,
+            profile: Default::default(),
+            streams: Vec::new(),
+            file_contact: None,
+            network: report,
+        }
+    }
+
+    fn path(to: EndpointId, route: Route, rtt_ms: u32) -> PathReport {
+        PathReport {
+            to,
+            route,
+            rtt_ms: Some(rtt_ms),
+        }
+    }
+
+    #[test]
+    fn rtts_keep_two_significant_digits() {
+        assert_eq!(round_rtt(12.4), 12);
+        assert_eq!(round_rtt(147.0), 150);
+        assert_eq!(round_rtt(3_123.0), 3_100);
+        assert_eq!(round_rtt(999.0), 1_000);
+    }
+
+    #[test]
+    fn a_route_change_goes_out_at_once_and_rtts_only_every_30_s() {
+        let friend = SecretKey::generate().public();
+        let relay = NetworkReport {
+            paths: vec![path(friend, Route::Relay, 3_100)],
+            ..Default::default()
+        };
+        let slower = NetworkReport {
+            paths: vec![path(friend, Route::Relay, 4_200)],
+            ..Default::default()
+        };
+        let direct = NetworkReport {
+            paths: vec![path(friend, Route::Direct, 12)],
+            ..Default::default()
+        };
+        let second = Duration::from_secs(1);
+        assert!(worth_publishing(None, &relay, Duration::ZERO));
+        assert!(!worth_publishing(Some(&relay), &relay, 60 * second));
+        assert!(!worth_publishing(Some(&relay), &slower, 29 * second));
+        assert!(worth_publishing(Some(&relay), &slower, 30 * second));
+        assert!(worth_publishing(Some(&relay), &direct, second));
+    }
+
+    #[test]
+    fn reports_from_newer_versions_still_read() -> serde_json::Result<()> {
+        let friend = SecretKey::generate().public();
+        let json = serde_json::json!({
+            "verdict": { "udp": true, "ipv6": "carrier_grade", "nat": "symmetric" },
+            "paths": [{ "to": friend, "route": "via_friend", "rtt_ms": 40 }],
+            "goodput_kbps": 5_000,
+        });
+        let report: NetworkReport = serde_json::from_value(json)?;
+        let verdict = report.verdict.unwrap();
+        assert_eq!(verdict.ipv6, Ipv6Access::None);
+        assert_eq!(verdict.nat, NatKind::Unknown);
+        assert_eq!(report.paths[0].route, Route::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn members_from_older_versions_have_no_report() -> serde_json::Result<()> {
+        let old = serde_json::json!({
+            "id": Uuid::new_v4(),
+            "nick": "Caio",
+            "streams": [],
+        });
+        let member: Member = serde_json::from_value(old)?;
+        assert!(member.network.is_none());
+        assert!(!serde_json::to_string(&member)?.contains("network"));
+        Ok(())
+    }
+
+    #[test]
+    fn the_route_map_lists_each_agreeing_pair_once() {
+        let (bia, caio, gabi) = (
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        );
+        let members = [
+            member(
+                "Bia",
+                Some(NetworkReport {
+                    media: Some(bia),
+                    verdict: Some(Verdict {
+                        udp: true,
+                        ipv6: Ipv6Access::Native,
+                        nat: NatKind::Easy,
+                    }),
+                    paths: vec![path(caio, Route::Direct, 12)],
+                }),
+            ),
+            member(
+                "Caio",
+                Some(NetworkReport {
+                    media: Some(caio),
+                    verdict: Some(Verdict {
+                        udp: true,
+                        ipv6: Ipv6Access::None,
+                        nat: NatKind::Hard,
+                    }),
+                    paths: vec![
+                        path(bia, Route::Direct, 14),
+                        path(gabi, Route::Relay, 3_100),
+                    ],
+                }),
+            ),
+            member(
+                "Gabi",
+                Some(NetworkReport {
+                    media: Some(gabi),
+                    ..Default::default()
+                }),
+            ),
+            member("Antigo", None),
+        ];
+        assert_eq!(
+            route_map(&members, true).as_deref(),
+            Some(
+                "Mapa de rotas · Bia: IPv6 nativo · NAT comum · \
+                 Caio: IPv6 nenhum · NAT porta muda por destino · \
+                 Bia→Caio direto · 12 ms · Caio→Gabi relay · 3.1 s"
+            )
+        );
+        assert_eq!(
+            route_map(&members, false).as_deref(),
+            Some(
+                "Mapa de rotas · Bia: IPv6 nativo · NAT comum · \
+                 Caio: IPv6 nenhum · NAT porta muda por destino · \
+                 Bia→Caio direto · Caio→Gabi relay"
+            )
+        );
+        assert_eq!(route_map(&members[3..], true), None);
+    }
 
     #[test]
     fn the_probe_becomes_facts_with_the_media_port() {

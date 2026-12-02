@@ -8,11 +8,14 @@ use std::{
 use anyhow::{Result, anyhow, ensure};
 use axum::{Json, extract::State};
 use eframe::egui::{self, RichText, Vec2};
+use janjinha_core::route::Route;
 use tokio::{runtime::Handle, task::AbortHandle};
 use uuid::Uuid;
 
 use crate::{
     Answer, Host, Invitation, Remove, Status, answer, invite_stream,
+    moq::MediaEndpoint,
+    network::{self, NetworkReport, PathReport},
     preferences::{Preferences, read_config, write_config},
     profile::{
         ASSET_BYTES, BadgeLevels, FULL_AVATAR_BYTES, Nameplate, Profile, ProfileImages,
@@ -226,6 +229,11 @@ pub struct Rooms {
     profile: PublishedProfile,
     profile_card: ProfileCard,
     participants_open: bool,
+    /// The network report last sent to the room, and when.
+    network_sent: Option<(NetworkReport, Instant)>,
+    network_checked: Option<Instant>,
+    /// The route map's shape as last logged.
+    route_map_logged: Option<String>,
     avatars: HashMap<Uuid, ImageCache>,
     animated_avatars: HashMap<Uuid, AnimatedAvatar>,
     recent: Vec<RecentRoom>,
@@ -264,6 +272,9 @@ impl Rooms {
             profile: PublishedProfile::default(),
             profile_card: ProfileCard::default(),
             participants_open: false,
+            network_sent: None,
+            network_checked: None,
+            route_map_logged: None,
             avatars: HashMap::new(),
             animated_avatars: HashMap::new(),
             recent,
@@ -402,6 +413,8 @@ impl Rooms {
         self.reconnecting = None;
         let room = self.room.take();
         self.participants_open = false;
+        self.network_sent = None;
+        self.route_map_logged = None;
         self.profile_card = ProfileCard::default();
         self.avatars.clear();
         self.animated_avatars.clear();
@@ -491,6 +504,24 @@ impl Rooms {
             &self.profile.profile,
             &self.profile.images,
         );
+        let now = Instant::now();
+        if self
+            .network_checked
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
+        {
+            self.network_checked = Some(now);
+            let media = MediaEndpoint::current(room.is_lan());
+            let next = network::report(media.as_deref(), network::facts().as_ref());
+            let last = self.network_sent.as_ref();
+            if network::worth_publishing(
+                last.map(|(report, _)| report),
+                &next,
+                last.map_or(Duration::MAX, |(_, at)| now.duration_since(*at)),
+            ) && room.publish_network(next.clone())
+            {
+                self.network_sent = Some((next, now));
+            }
+        }
         while let Some(event) = self.room.as_mut().and_then(Room::event) {
             self.room_event(ctx, status, watch, nick, room_sounds, event);
         }
@@ -584,6 +615,13 @@ impl Rooms {
                     }
                     room.validate_file_contacts(&mut members);
                     room.members = members;
+                    let shape = network::route_map(&room.members, false);
+                    if shape.is_some() && shape != self.route_map_logged {
+                        if let Some(map) = network::route_map(&room.members, true) {
+                            self.host.log.info("rede", map);
+                        }
+                        self.route_map_logged = shape;
+                    }
                 }
                 self.reconcile(ctx, status, watch);
             }
@@ -1332,6 +1370,20 @@ impl Rooms {
                                     .min_scrolled_height(list_height)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
+                                        let my_paths = self
+                                            .network_sent
+                                            .as_ref()
+                                            .map_or(&[][..], |(report, _)| &report.paths[..]);
+                                        let nicks: HashMap<iroh::EndpointId, &str> = room
+                                            .members
+                                            .iter()
+                                            .filter_map(|member| {
+                                                Some((
+                                                    member.network.as_ref()?.media?,
+                                                    member.nick.as_str(),
+                                                ))
+                                            })
+                                            .collect();
                                         let mut members: Vec<_> = room.members.iter().collect();
                                         members.sort_by_cached_key(|member| {
                                             (member.id != room.id, member.nick.to_lowercase())
@@ -1440,6 +1492,27 @@ impl Rooms {
                                                     );
                                                 }
                                             });
+                                            let route = (member.id != room.id)
+                                                .then(|| member.network.as_ref()?.media)
+                                                .flatten()
+                                                .and_then(|media| {
+                                                    my_paths.iter().find(|path| path.to == media)
+                                                });
+                                            if let Some(path) = route {
+                                                child.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| route_label(ui, path),
+                                                );
+                                            }
+                                            let row = match &member.network {
+                                                Some(report) if member.id != room.id => row
+                                                    .on_hover_ui(|ui| {
+                                                        network_tooltip(ui, report, &nicks)
+                                                    }),
+                                                _ => row,
+                                            };
                                             if row.clicked() {
                                                 self.profile_card = ProfileCard {
                                                     member: Some(member.id),
@@ -1890,6 +1963,43 @@ impl Rooms {
     }
 }
 
+/// How this app's media reaches a friend, at the end of their row.
+fn route_label(ui: &mut egui::Ui, path: &PathReport) {
+    let color = if path.route == Route::Relay {
+        ui.visuals().warn_fg_color
+    } else {
+        palette(ui.ctx()).subtext
+    };
+    ui.add(
+        egui::Label::new(
+            RichText::new(network::route_text(path.route, path.rtt_ms))
+                .size(11.0)
+                .color(color),
+        )
+        .selectable(false),
+    );
+}
+
+/// A friend's network verdict and the routes their media takes to others.
+fn network_tooltip(
+    ui: &mut egui::Ui,
+    report: &NetworkReport,
+    nicks: &HashMap<iroh::EndpointId, &str>,
+) {
+    match &report.verdict {
+        Some(verdict) => ui.label(network::verdict_text(verdict)),
+        None => ui.weak("Rede não verificada"),
+    };
+    for path in &report.paths {
+        if let Some(nick) = nicks.get(&path.to) {
+            ui.label(format!(
+                "→ {nick}: {}",
+                network::route_text(path.route, path.rtt_ms)
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1922,6 +2032,7 @@ mod tests {
             nick: nick.into(),
             owner,
             file_contact: None,
+            network: None,
             profile: RoomProfile {
                 style: Profile {
                     nameplate: Nameplate::Aurora,

@@ -17,7 +17,8 @@ use janjinha_core::{
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode,
     endpoint::{
-        BindOpts, Connection, PathId, PortmapperConfig, QuicTransportConfig, VarInt, presets,
+        BindOpts, Connection, PathId, PortmapperConfig, QuicTransportConfig, VarInt,
+        WeakConnectionHandle, presets,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -385,7 +386,24 @@ pub struct MediaEndpoint {
     endpoint: Endpoint,
     lan: bool,
     publishers: Mutex<HashMap<Uuid, Weak<Publisher>>>,
+    /// Every media connection, to tell which path each friend is on.
+    /// Weak, so a finished connection is not kept open.
+    links: Mutex<Vec<WeakConnectionHandle>>,
 }
+
+/// The path this app's media takes to one friend's media endpoint.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaPath {
+    pub remote: EndpointId,
+    pub route: Route,
+    pub rtt_ms: Option<f64>,
+}
+
+#[cfg(not(test))]
+static LAN_MEDIA: tokio::sync::OnceCell<Arc<MediaEndpoint>> = tokio::sync::OnceCell::const_new();
+#[cfg(not(test))]
+static INTERNET_MEDIA: tokio::sync::OnceCell<Arc<MediaEndpoint>> =
+    tokio::sync::OnceCell::const_new();
 
 impl MediaEndpoint {
     /// Binds a media endpoint on `ports` (a port of 0 or `None` picks a free
@@ -396,6 +414,7 @@ impl MediaEndpoint {
             endpoint: endpoint.clone(),
             lan,
             publishers: Mutex::new(HashMap::new()),
+            links: Mutex::new(Vec::new()),
         });
         let weak = Arc::downgrade(&media);
         tokio::spawn(async move {
@@ -421,15 +440,24 @@ impl MediaEndpoint {
         return Self::bind(lan, MediaPorts::default(), log.clone()).await;
         #[cfg(not(test))]
         {
-            static LAN: tokio::sync::OnceCell<Arc<MediaEndpoint>> =
-                tokio::sync::OnceCell::const_new();
-            static INTERNET: tokio::sync::OnceCell<Arc<MediaEndpoint>> =
-                tokio::sync::OnceCell::const_new();
-            let cell = if lan { &LAN } else { &INTERNET };
+            let cell = if lan { &LAN_MEDIA } else { &INTERNET_MEDIA };
             cell.get_or_try_init(|| Self::open_saved(lan, log))
                 .await
                 .cloned()
         }
+    }
+
+    /// The process's media endpoint for `lan`, if it is already open.
+    pub fn current(lan: bool) -> Option<Arc<Self>> {
+        #[cfg(test)]
+        return {
+            let _ = lan;
+            None
+        };
+        #[cfg(not(test))]
+        if lan { &LAN_MEDIA } else { &INTERNET_MEDIA }
+            .get()
+            .cloned()
     }
 
     #[cfg(not(test))]
@@ -490,6 +518,40 @@ impl MediaEndpoint {
         self.endpoint.close().await;
     }
 
+    fn track(&self, conn: &Connection) {
+        let mut links = self.links.lock().unwrap();
+        links.retain(|link| {
+            link.upgrade()
+                .is_some_and(|conn| conn.close_reason().is_none())
+        });
+        links.push(conn.weak_handle());
+    }
+
+    /// The path to each friend this endpoint has an open media connection
+    /// with. Two connections to one friend (each watching the other) share
+    /// the path; the better report wins.
+    pub fn paths(&self) -> Vec<MediaPath> {
+        let mut paths: Vec<MediaPath> = Vec::new();
+        let mut links = self.links.lock().unwrap();
+        links.retain(|link| {
+            let Some(conn) = link.upgrade().filter(|conn| conn.close_reason().is_none()) else {
+                return false;
+            };
+            let path = MediaPath {
+                remote: conn.remote_id(),
+                route: selected_route(&conn),
+                rtt_ms: selected_path_rtt_ms(&conn),
+            };
+            match paths.iter_mut().find(|known| known.remote == path.remote) {
+                Some(known) if better_path(&path, known) => *known = path,
+                Some(_) => {}
+                None => paths.push(path),
+            }
+            true
+        });
+        paths
+    }
+
     fn register(&self, publisher: &Arc<Publisher>) {
         let mut publishers = self.publishers.lock().unwrap();
         publishers.retain(|_, weak| weak.strong_count() > 0);
@@ -504,6 +566,7 @@ impl MediaEndpoint {
     /// it names.
     async fn serve_incoming(&self, incoming: iroh::endpoint::Incoming) -> Result<()> {
         let conn = incoming.await?;
+        self.track(&conn);
         let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
         ctrl_send.set_priority(i32::MAX)?;
         let subscribe = timeout(Duration::from_secs(10), read_control(&mut ctrl_recv)).await??;
@@ -528,6 +591,24 @@ impl MediaEndpoint {
         };
         let log = publisher.log.clone();
         publisher.serve(conn, ctrl_send, ctrl_recv, subscribe, log).await
+    }
+}
+
+/// Direct beats relay beats unknown; on the same route the lower RTT wins.
+fn better_path(candidate: &MediaPath, known: &MediaPath) -> bool {
+    let rank = |route: Route| match route {
+        Route::Direct => 2,
+        Route::Relay => 1,
+        Route::Unknown => 0,
+    };
+    match rank(candidate.route).cmp(&rank(known.route)) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Equal => match (candidate.rtt_ms, known.rtt_ms) {
+            (Some(candidate), Some(known)) => candidate < known,
+            (Some(_), None) => true,
+            _ => false,
+        },
     }
 }
 
@@ -1454,9 +1535,9 @@ fn start_subscriber(
             Ok(media) if media.id() != offer.addr.id => Ok(None),
             _ => bind_endpoint(lan, false).await.map(Some),
         };
-        let (endpoint, private) = match (media, private) {
-            (Ok(media), Ok(None)) => (media.endpoint.clone(), None),
-            (_, Ok(Some(own))) => (own.clone(), Some(own)),
+        let (endpoint, private, shared) = match (media, private) {
+            (Ok(media), Ok(None)) => (media.endpoint.clone(), None, Some(media)),
+            (_, Ok(Some(own))) => (own.clone(), Some(own), None),
             (_, Err(err)) | (Err(err), _) => {
                 *sub.error.lock().unwrap() = Some(format!("{err:#}"));
                 sub.state.store(ConnState::Failed as u8, Relaxed);
@@ -1483,6 +1564,9 @@ fn start_subscriber(
                 return;
             }
         };
+        if let Some(shared) = &shared {
+            shared.track(&conn);
+        }
 
         let Ok((mut ctrl_send, mut ctrl_recv)) = conn.open_bi().await else {
             *sub.error.lock().unwrap() = Some("Falha ao abrir canal de controle MoQ.".into());
@@ -2105,6 +2189,73 @@ mod tests {
             }),
             on_audio: Arc::new(|_, _| {}),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn each_side_reports_one_path_per_friend_while_connected() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-paths-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        init_runtime(Handle::current());
+        let host = MediaEndpoint::bind(true, MediaPorts::default(), log.clone()).await?;
+        let viewer = MediaEndpoint::bind(true, MediaPorts::default(), log.clone()).await?;
+        let start = || {
+            Publisher::start_on(
+                host.clone(),
+                Uuid::new_v4(),
+                "H264".into(),
+                1280,
+                720,
+                60,
+                false,
+                log.clone(),
+                Arc::new(|| {}),
+            )
+        };
+        let (screen, webcam) = (start()?, start()?);
+        let frames = Arc::new(AtomicU64::new(0));
+        let subs = [&screen, &webcam]
+            .map(|publisher| {
+                spawn_subscriber_via(
+                    viewer.clone(),
+                    publisher.create_invite(4)?,
+                    "Amigo".into(),
+                    log.clone(),
+                    Default::default(),
+                    vec![VideoFormat::H264],
+                    counting(&frames),
+                )
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while subs
+            .iter()
+            .any(|sub| sub.conn_state() != ConnState::Connected)
+        {
+            ensure!(Instant::now() < deadline, "the viewer did not connect");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Two subscriptions, one friend: each side sees a single direct path.
+        let seen_by_host = host.paths();
+        let seen_by_viewer = viewer.paths();
+        assert_eq!(seen_by_host.len(), 1, "{seen_by_host:?}");
+        assert_eq!(seen_by_host[0].remote, viewer.id());
+        assert_eq!(seen_by_host[0].route, Route::Direct);
+        assert_eq!(seen_by_viewer.len(), 1, "{seen_by_viewer:?}");
+        assert_eq!(seen_by_viewer[0].remote, host.id());
+
+        for sub in &subs {
+            sub.stop();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !host.paths().is_empty() || !viewer.paths().is_empty() {
+            ensure!(Instant::now() < deadline, "closed connections still listed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop((screen, webcam));
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
