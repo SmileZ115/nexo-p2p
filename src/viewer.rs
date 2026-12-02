@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -307,18 +307,13 @@ impl Viewer {
         let id = signal.id.simple().to_string()[..8].to_owned();
         let network: metrics::SharedNetwork = Default::default();
 
-        let (video_src, audio_src) =
+        let (video, audio_src) =
             build_playback_branches(&pipeline, &offer, &playback, &ui, &log, &id)?;
 
-        let v_src = video_src.clone();
+        let video = Mutex::new(video);
         let v_pb = playback.clone();
+        let v_log = log.clone();
         let a_src = audio_src.clone();
-        let decode_queue = pipeline
-            .by_name("playback_video_queue")
-            .context("Fila de reprodução indisponível.")?;
-        let decode_gate = Mutex::new(DecodeGate::new(MAX_DECODE_BACKLOG));
-        // The decoder is built once, for the format of the offer.
-        let decodes = VideoFormat::from_name(&offer.codec).into_iter().collect();
 
         let subscriber = moq::spawn_subscriber(
             offer,
@@ -326,31 +321,27 @@ impl Viewer {
             nick.clone(),
             log.clone(),
             network.clone(),
-            decodes,
+            decodable_formats(),
             SubscriberCallbacks {
-                on_video: Arc::new(move |_format, pts_ms, keyframe, payload| {
+                on_video: Arc::new(move |format, pts_ms, keyframe, payload| {
                     v_pb.compressed_frames.fetch_add(1, Relaxed);
                     if keyframe {
                         v_pb.keyframes.fetch_add(1, Relaxed);
                     }
-                    let backlog =
-                        Duration::from_nanos(decode_queue.property::<u64>("current-level-time"));
-                    if decode_gate
-                        .lock()
-                        .is_ok_and(|mut gate| !gate.admit(keyframe, backlog))
-                    {
-                        v_pb.video_overruns.fetch_add(1, Relaxed);
-                        return;
-                    }
-                    let mut buf = gst::Buffer::from_mut_slice(payload);
-                    {
-                        let buf_ref = buf.get_mut().unwrap();
-                        buf_ref.set_pts(gst::ClockTime::from_mseconds(pts_ms));
-                        if !keyframe {
-                            buf_ref.set_flags(gst::BufferFlags::DELTA_UNIT);
+                    let mut video = video.lock().unwrap_or_else(|e| e.into_inner());
+                    match video.push(format, pts_ms, keyframe, payload) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            v_pb.video_overruns.fetch_add(1, Relaxed);
                         }
+                        Err(error) => v_log.warn(
+                            "recepção",
+                            format_args!(
+                                "Falha ao trocar o decodificador para {} · {error:#}",
+                                format.name()
+                            ),
+                        ),
                     }
-                    let _ = v_src.push_buffer(buf);
                 }),
                 on_audio: Arc::new(move |pts_ms, payload| {
                     if let Some(src) = &a_src {
@@ -816,6 +807,181 @@ pub(crate) fn video_decoder(
     Ok((decode, decoder, caps))
 }
 
+/// Formats this machine can decode, most efficient first: what a viewer
+/// tells a broadcast when it subscribes.
+pub(crate) fn decodable_formats() -> Vec<VideoFormat> {
+    VideoFormat::ALL
+        .into_iter()
+        .filter(|&format| video_decoder(format, 1280, 720, 60).is_ok())
+        .collect()
+}
+
+/// The part of the video branch that depends on the broadcast's format:
+/// the MoQ input, the decode queue and the decoder.
+struct VideoInput {
+    format: VideoFormat,
+    bin: gst::Bin,
+    src: gst_app::AppSrc,
+    queue: gst::Element,
+    gate: DecodeGate,
+}
+
+/// Feeds a broadcast's video frames to a decoder for their format. A
+/// broadcast changes codec when its viewers change (an older viewer joins,
+/// or the last one leaves) and starts the new format with a keyframe: the
+/// decode chain is rebuilt there, and the decoded pictures keep flowing to
+/// the same output.
+struct VideoReceiver {
+    container: gst::Bin,
+    output: gst::Pad,
+    /// Width, height and frame rate the offer announced.
+    size: (i32, i32, i32),
+    playback: Weak<Playback>,
+    log: Diagnostics,
+    peer: String,
+    input: Option<VideoInput>,
+}
+
+impl VideoReceiver {
+    /// A receiver decoding `format` into `output`, a sink pad in `container`.
+    fn new(
+        container: &gst::Bin,
+        output: gst::Pad,
+        format: VideoFormat,
+        size: (i32, i32, i32),
+        playback: &Arc<Playback>,
+        log: Diagnostics,
+        peer: &str,
+    ) -> Result<Self> {
+        let mut receiver = Self {
+            container: container.clone(),
+            output,
+            size,
+            playback: Arc::downgrade(playback),
+            log,
+            peer: peer.to_owned(),
+            input: None,
+        };
+        receiver.decode(format)?;
+        Ok(receiver)
+    }
+
+    /// Queues a frame for decoding; `Ok(false)` when the decoder's backlog
+    /// made it drop the frame. A frame in another format than the decoder's
+    /// waits for the keyframe that starts that format.
+    fn push(
+        &mut self,
+        format: VideoFormat,
+        pts_ms: u64,
+        keyframe: bool,
+        payload: Vec<u8>,
+    ) -> Result<bool> {
+        if self
+            .input
+            .as_ref()
+            .is_none_or(|input| input.format != format)
+        {
+            if !keyframe {
+                return Ok(true);
+            }
+            self.decode(format)?;
+        }
+        let Some(input) = self.input.as_mut() else {
+            return Ok(true);
+        };
+        let backlog = Duration::from_nanos(input.queue.property::<u64>("current-level-time"));
+        if !input.gate.admit(keyframe, backlog) {
+            return Ok(false);
+        }
+        let mut buffer = gst::Buffer::from_mut_slice(payload);
+        {
+            let buffer = buffer.get_mut().unwrap();
+            buffer.set_pts(gst::ClockTime::from_mseconds(pts_ms));
+            if !keyframe {
+                buffer.set_flags(gst::BufferFlags::DELTA_UNIT);
+            }
+        }
+        let _ = input.src.push_buffer(buffer);
+        Ok(true)
+    }
+
+    /// Replaces the decode chain with one for `format`.
+    fn decode(&mut self, format: VideoFormat) -> Result<()> {
+        let (width, height, fps) = self.size;
+        let (decode, decoder, caps) = video_decoder(format, width, height, fps)?;
+        let bin = gst::parse::bin_from_description(
+            &format!(
+                "appsrc name=video_src is-live=true format=time do-timestamp=false ! \
+                 queue name=playback_video_queue max-size-buffers=256 max-size-bytes=0 max-size-time=2000000000 leaky=downstream ! \
+                 {decode}"
+            ),
+            true,
+        )
+        .context("Falha ao preparar a reprodução de vídeo.")?;
+        let src = bin
+            .by_name("video_src")
+            .and_downcast::<gst_app::AppSrc>()
+            .context("Entrada de vídeo MoQ indisponível.")?;
+        src.set_caps(Some(&caps));
+        let queue = bin
+            .by_name("playback_video_queue")
+            .context("Fila de reprodução indisponível.")?;
+        count_overruns(&queue, self.playback.clone(), false);
+        if let Some(previous) = self.input.take() {
+            self.remove(previous)?;
+        }
+        self.container.add(&bin)?;
+        bin.static_pad("src")
+            .context("Saída do decodificador indisponível.")?
+            .link(&self.output)?;
+        bin.sync_state_with_parent()?;
+        self.log.info(
+            "recepção",
+            format_args!("amigo={} · decodificador={decoder}", self.peer),
+        );
+        self.input = Some(VideoInput {
+            format,
+            bin,
+            src,
+            queue,
+            gate: DecodeGate::new(MAX_DECODE_BACKLOG),
+        });
+        Ok(())
+    }
+
+    /// Takes a decode chain out of the running pipeline.
+    fn remove(&self, input: VideoInput) -> Result<()> {
+        let src = input
+            .bin
+            .static_pad("src")
+            .context("Saída do decodificador indisponível.")?;
+        // Holds its frames while it is unlinked (a frame reaching an unlinked
+        // pad is an error that stops the stream); shutting it down releases
+        // them.
+        src.add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
+            gst::PadProbeReturn::Ok
+        });
+        src.unlink(&self.output)?;
+        input.bin.set_state(gst::State::Null)?;
+        self.container.remove(&input.bin)?;
+        Ok(())
+    }
+}
+
+/// Where decoded video goes, whatever its format: the gate that drops it
+/// while the tile is hidden, scaling to the tile, and the frames for the
+/// interface. Its sink pad takes the decoder's output.
+fn video_output() -> Result<gst::Bin> {
+    gst::parse::bin_from_description(
+        "valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
+         queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+         videoconvertscale ! capsfilter name=video_size ! \
+         appsink name=frames sync=false async=false max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false",
+        true,
+    )
+    .context("Falha ao preparar a reprodução de vídeo.")
+}
+
 fn build_playback_branches(
     pipeline: &gst::Pipeline,
     offer: &MoqOffer,
@@ -823,38 +989,27 @@ fn build_playback_branches(
     ui: &egui::Context,
     log: &Diagnostics,
     peer: &str,
-) -> Result<(gst_app::AppSrc, Option<gst_app::AppSrc>)> {
+) -> Result<(VideoReceiver, Option<gst_app::AppSrc>)> {
     let format = VideoFormat::from_name(&offer.codec)
         .context("O convite trouxe um codec de mídia incompatível.")?;
-    let (decode, decoder_name, video_caps) = video_decoder(
-        format,
-        offer.width.max(1) as i32,
-        offer.height.max(1) as i32,
-        offer.fps.max(1) as i32,
-    )?;
-    log.info(
-        "recepção",
-        format_args!("amigo={peer} · decodificador={decoder_name}"),
-    );
-
-    let video_desc = format!(
-        "appsrc name=video_src is-live=true format=time do-timestamp=false ! \
-         queue name=playback_video_queue max-size-buffers=256 max-size-bytes=0 max-size-time=2000000000 leaky=downstream ! \
-         {decode} ! \
-         valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
-         queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-         videoconvertscale ! capsfilter name=video_size ! \
-         appsink name=frames sync=false async=false max-buffers=1 drop=true enable-last-sample=false wait-on-eos=false"
-    );
-    let video_bin = gst::parse::bin_from_description(&video_desc, false)
-        .context("Falha ao preparar a reprodução de vídeo.")?;
+    let video_bin = video_output()?;
     pipeline.add(&video_bin)?;
-    let video_src = video_bin
-        .by_name("video_src")
-        .and_downcast::<gst_app::AppSrc>()
-        .context("Entrada de vídeo MoQ indisponível.")?;
-    video_src.set_caps(Some(&video_caps));
     wire_playback_probes(&video_bin, false, output, ui, log, peer)?;
+    let video = VideoReceiver::new(
+        pipeline.upcast_ref(),
+        video_bin
+            .static_pad("sink")
+            .context("Entrada de vídeo indisponível.")?,
+        format,
+        (
+            offer.width.max(1) as i32,
+            offer.height.max(1) as i32,
+            offer.fps.max(1) as i32,
+        ),
+        output,
+        log.clone(),
+        peer,
+    )?;
 
     let audio_src = if offer.has_audio {
         let sink = if cfg!(windows) {
@@ -885,7 +1040,22 @@ fn build_playback_branches(
         None
     };
 
-    Ok((video_src, audio_src))
+    Ok((video, audio_src))
+}
+
+/// Counts the times `queue`, a playback queue, overflows.
+fn count_overruns(queue: &gst::Element, playback: Weak<Playback>, audio_branch: bool) {
+    queue.connect("overrun", false, move |_| {
+        if let Some(counters) = playback.upgrade() {
+            let overruns = if audio_branch {
+                &counters.audio_overruns
+            } else {
+                &counters.video_overruns
+            };
+            overruns.fetch_add(1, Relaxed);
+        }
+        None
+    });
 }
 
 fn wire_playback_probes(
@@ -896,26 +1066,12 @@ fn wire_playback_probes(
     log: &Diagnostics,
     peer: &str,
 ) -> Result<()> {
-    let queue_name = if audio_branch {
-        "playback_audio_queue"
-    } else {
-        "playback_video_queue"
-    };
-    let queue = bin
-        .by_name(queue_name)
-        .context("Fila de reprodução indisponível.")?;
-    let counters = Arc::downgrade(output);
-    queue.connect("overrun", false, move |_| {
-        if let Some(counters) = counters.upgrade() {
-            let overruns = if audio_branch {
-                &counters.audio_overruns
-            } else {
-                &counters.video_overruns
-            };
-            overruns.fetch_add(1, Relaxed);
-        }
-        None
-    });
+    if audio_branch {
+        let queue = bin
+            .by_name("playback_audio_queue")
+            .context("Fila de reprodução indisponível.")?;
+        count_overruns(&queue, Arc::downgrade(output), true);
+    }
     for (name, label) in [
         ("playback_audio", "saída de áudio"),
         ("video_gate", "vídeo decodificado"),
@@ -1130,5 +1286,107 @@ fn h264_appsrc_negotiates_without_capsfilter_error() -> Result<()> {
     let _ = tx_pipeline.set_state(gst::State::Null);
     let _ = rx_pipeline.set_state(gst::State::Null);
     assert!(pushed >= 5);
+    Ok(())
+}
+
+/// A broadcast changes codec when its viewers change (an older viewer
+/// joins, or the last one leaves), starting the new format with a
+/// keyframe: the viewer rebuilds its decoder there and keeps showing
+/// pictures, before and after the switch.
+#[cfg(test)]
+#[test]
+fn a_viewer_keeps_showing_pictures_when_the_broadcast_switches_codec() -> Result<()> {
+    use crate::media::{
+        PRESETS, is_video_keyframe,
+        tests::{encoded_frames, test_encoders},
+    };
+    gst::init()?;
+    let preset = PRESETS[0];
+    let (width, height, fps) = (preset.width as i32, preset.height as i32, preset.fps as i32);
+    let mut runs = Vec::new();
+    for format in [VideoFormat::H264, VideoFormat::H265] {
+        let Some(encoder) = test_encoders(format, preset).into_iter().next() else {
+            eprintln!("skipping: no {} encoder", format.name());
+            return Ok(());
+        };
+        if video_decoder(format, width, height, fps).is_err() {
+            eprintln!("skipping: no {} decoder", format.name());
+            return Ok(());
+        }
+        runs.push((format, encoded_frames(&encoder, preset)?));
+    }
+
+    let pipeline = gst::Pipeline::new();
+    let output = video_output()?;
+    pipeline.add(&output)?;
+    let decoded = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let shown = decoded.clone();
+    output
+        .by_name("video_gate")
+        .and_then(|gate| gate.static_pad("sink"))
+        .context("video gate")?
+        .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+            if let Some(pts) = info.buffer().and_then(|buffer| buffer.pts()) {
+                shown.lock().unwrap().push(pts.mseconds());
+            }
+            gst::PadProbeReturn::Ok
+        });
+    let mut receiver = VideoReceiver::new(
+        pipeline.upcast_ref(),
+        output.static_pad("sink").context("video output")?,
+        VideoFormat::H264,
+        (width, height, fps),
+        &Arc::new(Playback::default()),
+        Diagnostics::default(),
+        "teste",
+    )?;
+    pipeline.set_state(gst::State::Playing)?;
+
+    // The H.265 run comes 10 s after the H.264 one, each from its start
+    // (encoders offset their timestamps).
+    let mut pushed = 0;
+    for (run, (format, frames)) in runs.iter().enumerate() {
+        let start = frames[0].pts().map_or(0, |pts| pts.mseconds());
+        for (index, frame) in frames.iter().enumerate() {
+            let pts_ms = run as u64 * 10_000 + frame.pts().map_or(0, |pts| pts.mseconds()) - start;
+            let payload = frame.map_readable()?.as_slice().to_vec();
+            receiver.push(*format, pts_ms, is_video_keyframe(frame), payload)?;
+            pushed += 1;
+            if run == 1 && index == 0 {
+                // A late delta of the previous format, from the group the
+                // switch cut: it must not take the decoder back.
+                let (previous, frames) = &runs[0];
+                let late = frames.last().context("no frames")?;
+                let payload = late.map_readable()?.as_slice().to_vec();
+                receiver.push(*previous, 9_999, false, payload)?;
+            }
+            // A live stream comes no faster than the decoder keeps up.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while decoded.lock().unwrap().len() + 8 < pushed && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let error = pipeline
+        .bus()
+        .context("bus")?
+        .pop_filtered(&[gst::MessageType::Error]);
+    pipeline.set_state(gst::State::Null)?;
+    if let Some(gst::MessageView::Error(error)) = error.as_ref().map(|message| message.view()) {
+        bail!("{}: {:?}", error.error(), error.debug());
+    }
+
+    let decoded = decoded.lock().unwrap();
+    let before = decoded.iter().filter(|&&pts| pts < 10_000).count();
+    let after = decoded.len() - before;
+    for ((format, frames), shown) in runs.iter().zip([before, after]) {
+        assert!(
+            shown * 10 >= frames.len() * 9,
+            "{shown} of {} {} frames shown",
+            frames.len(),
+            format.name()
+        );
+    }
     Ok(())
 }

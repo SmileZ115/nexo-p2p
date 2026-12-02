@@ -1509,7 +1509,7 @@ fn hardware_encoders(format: VideoFormat, preset: Preset) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -1610,17 +1610,15 @@ mod tests {
 
     /// Four seconds of test pattern through the broadcast's encoder branch,
     /// as the frames a viewer receives: one encoded picture per buffer.
-    fn encoded_frames(
-        codec: Codec,
-        encoder: &str,
+    pub(crate) fn encoded_frames(
+        encoder: &TestEncoder,
         preset: Preset,
-        d3d: bool,
     ) -> Result<Vec<gst::Buffer>> {
         let Preset {
             width, height, fps, ..
         } = preset;
         let frames = fps * 4;
-        let source = if d3d {
+        let source = if encoder.d3d {
             format!(
                 "d3d11testsrc num-buffers={frames} pattern=snow ! \
                  video/x-raw(memory:D3D11Memory),format=BGRA,width={width},height={height},framerate={fps}/1"
@@ -1633,7 +1631,7 @@ mod tests {
         };
         let pipeline = gst::parse::launch(&format!(
             "{source} ! {} ! fakesink name=wire sync=false",
-            encode_branch(codec, preset, d3d, encoder),
+            encode_branch(encoder.codec, preset, encoder.d3d, &encoder.pipeline),
         ))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("not a pipeline"))?;
@@ -1717,12 +1715,10 @@ mod tests {
     /// told apart from the other frames (each starts a group).
     fn a_viewer_joining_mid_stream_decodes(
         format: VideoFormat,
-        codec: Codec,
-        encoder: &str,
-        d3d: bool,
+        encoder: &TestEncoder,
     ) -> Result<()> {
         let preset = PRESETS[0];
-        let frames = encoded_frames(codec, encoder, preset, d3d)?;
+        let frames = encoded_frames(encoder, preset)?;
         let keyframes: Vec<usize> = frames
             .iter()
             .enumerate()
@@ -1745,73 +1741,90 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_viewer_joining_mid_stream_decodes_hevc_from_every_gpu_encoder() -> Result<()> {
+    /// An encoder a test can run, as `encode_branch` takes it.
+    pub(crate) struct TestEncoder {
+        pub codec: Codec,
+        pub pipeline: String,
+        /// Fed from GPU memory, as the Windows screen capture feeds it.
+        pub d3d: bool,
+    }
+
+    /// Encoders a test can run for `format`: this machine's hardware
+    /// encoders, as a broadcast runs them (it falls back to the next one
+    /// when one fails to start), then a software encoder. Few GPUs encode
+    /// AV1, so SVT-AV1 stands in for them behind the same wire tail; x265
+    /// sends the stream headers only once, as some hardware encoders may, so
+    /// the wire tail has to repeat them. Both get the 8-bit 4:2:0 a broadcast
+    /// sends.
+    pub(crate) fn test_encoders(format: VideoFormat, preset: Preset) -> Vec<TestEncoder> {
+        let (gpu, software) = match format {
+            VideoFormat::H264 => (Codec::H264Gpu, Codec::OpenH264),
+            VideoFormat::H265 => (Codec::H265Gpu, Codec::H265Gpu),
+            VideoFormat::Av1 => (Codec::Av1Gpu, Codec::Av1Gpu),
+            VideoFormat::Vp8 => (Codec::Vp8, Codec::Vp8),
+        };
+        let mut encoders: Vec<TestEncoder> = hardware_encoders(format, preset)
+            .into_iter()
+            .map(|pipeline| TestEncoder {
+                codec: gpu,
+                pipeline,
+                d3d: d3d11_test_source(),
+            })
+            .collect();
+        let have = |name| gst::ElementFactory::find(name).is_some();
+        let software_encoder = match format {
+            VideoFormat::H264 if have("openh264enc") => {
+                encoder_pipeline(Codec::OpenH264, preset, 2).ok()
+            }
+            VideoFormat::Vp8 if have("vp8enc") => Some(vp8_encoder(preset, 2)),
+            VideoFormat::H265 if have("x265enc") => Some(format!(
+                "video/x-raw,format=I420 ! x265enc name=video_encoder speed-preset=ultrafast tune=zerolatency bitrate={} key-int-max={} ! {}",
+                preset.kbps,
+                preset.fps,
+                wire_tail(format),
+            )),
+            VideoFormat::Av1 if have("svtav1enc") => Some(format!(
+                "video/x-raw,format=I420 ! svtav1enc name=video_encoder preset=12 target-bitrate={} intra-period-length={} ! {}",
+                preset.kbps,
+                preset.fps - 1,
+                wire_tail(format),
+            )),
+            _ => None,
+        };
+        encoders.extend(software_encoder.map(|pipeline| TestEncoder {
+            codec: software,
+            pipeline,
+            d3d: false,
+        }));
+        encoders
+    }
+
+    /// Runs the mid-stream join check for every encoder of `format`.
+    fn every_encoder_lets_a_viewer_join_mid_stream(format: VideoFormat) -> Result<()> {
         gst::init()?;
-        let preset = PRESETS[0];
-        if crate::viewer::video_decoder(VideoFormat::H265, 1280, 720, 30).is_err() {
-            eprintln!("skipping: no H.265 decoder");
+        if crate::viewer::video_decoder(format, 1280, 720, 30).is_err() {
+            eprintln!("skipping: no {} decoder", format.name());
             return Ok(());
         }
-        // A broadcast falls back to the next encoder when one fails to start.
-        let mut encoders: Vec<(String, bool)> = hardware_encoders(VideoFormat::H265, preset)
-            .into_iter()
-            .map(|encoder| (encoder, d3d11_test_source()))
-            .collect();
-        // x265 sends the stream headers only once, as some hardware encoders
-        // may: the wire tail has to repeat them. Fed the 8-bit 4:2:0 a
-        // broadcast sends.
-        if gst::ElementFactory::find("x265enc").is_some() {
-            encoders.push((
-                format!(
-                    "video/x-raw,format=I420 ! x265enc name=video_encoder speed-preset=ultrafast tune=zerolatency bitrate={} key-int-max={} ! {}",
-                    preset.kbps,
-                    preset.fps,
-                    wire_tail(VideoFormat::H265),
-                ),
-                false,
-            ));
-        }
+        let encoders = test_encoders(format, PRESETS[0]);
         if encoders.is_empty() {
-            eprintln!("skipping: no H.265 encoder");
+            eprintln!("skipping: no {} encoder", format.name());
         }
-        for (encoder, d3d) in encoders {
-            a_viewer_joining_mid_stream_decodes(VideoFormat::H265, Codec::H265Gpu, &encoder, d3d)
-                .with_context(|| encoder.clone())?;
+        for encoder in encoders {
+            a_viewer_joining_mid_stream_decodes(format, &encoder)
+                .with_context(|| encoder.pipeline.clone())?;
         }
         Ok(())
     }
 
     #[test]
-    fn a_viewer_joining_mid_stream_decodes_av1() -> Result<()> {
-        gst::init()?;
-        let preset = PRESETS[0];
-        // Few GPUs encode AV1: without one, SVT-AV1 stands in for it behind
-        // the same wire tail, fed the 8-bit 4:2:0 a broadcast sends.
-        let (encoder, d3d) = match hardware_encoders(VideoFormat::Av1, preset)
-            .into_iter()
-            .next()
-        {
-            Some(encoder) => (encoder, d3d11_test_source()),
-            None if gst::ElementFactory::find("svtav1enc").is_some() => (
-                format!(
-                    "video/x-raw,format=I420 ! svtav1enc name=video_encoder preset=12 target-bitrate={} intra-period-length={} ! {}",
-                    preset.kbps,
-                    preset.fps - 1,
-                    wire_tail(VideoFormat::Av1),
-                ),
-                false,
-            ),
-            None => {
-                eprintln!("skipping: no AV1 encoder");
-                return Ok(());
-            }
-        };
-        if crate::viewer::video_decoder(VideoFormat::Av1, 1280, 720, 30).is_err() {
-            eprintln!("skipping: no AV1 decoder");
-            return Ok(());
-        }
-        a_viewer_joining_mid_stream_decodes(VideoFormat::Av1, Codec::Av1Gpu, &encoder, d3d)
+    fn a_viewer_joining_mid_stream_decodes_hevc_from_every_encoder() -> Result<()> {
+        every_encoder_lets_a_viewer_join_mid_stream(VideoFormat::H265)
+    }
+
+    #[test]
+    fn a_viewer_joining_mid_stream_decodes_av1_from_every_encoder() -> Result<()> {
+        every_encoder_lets_a_viewer_join_mid_stream(VideoFormat::Av1)
     }
 
     #[test]
