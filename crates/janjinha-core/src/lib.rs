@@ -6,6 +6,7 @@
 //! signals deterministically in microseconds.
 
 pub mod codec;
+pub mod delivery;
 pub mod keyframe;
 pub mod playback;
 pub mod preset;
