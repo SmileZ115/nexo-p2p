@@ -43,14 +43,14 @@ const ENCODER_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub use janjinha_core::preset::{PRESETS, Preset};
 
-#[derive(Clone, Copy)]
-enum Codec {
-    Vp8,
-    H264Gpu,
-    OpenH264,
+use janjinha_core::codec::VideoCodec as Codec;
+
+/// GStreamer side of a codec: live bitrate changes on its encoder element.
+trait EncoderBitrate {
+    fn set_bitrate(self, encoder: &gst::Element, kbps: u32);
 }
 
-impl Codec {
+impl EncoderBitrate for Codec {
     fn set_bitrate(self, encoder: &gst::Element, kbps: u32) {
         match self {
             Self::Vp8 => encoder.set_property("target-bitrate", (kbps * 1000) as i32),
@@ -68,21 +68,6 @@ impl Codec {
                     encoder.set_property_from_str("max-bitrate", &bps);
                 }
             }
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Vp8 => "VP8 · CPU",
-            Self::H264Gpu => "H.264 · GPU",
-            Self::OpenH264 => "OpenH264 · CPU",
-        }
-    }
-
-    fn codec_name(self) -> &'static str {
-        match self {
-            Self::Vp8 => "VP8",
-            Self::H264Gpu | Self::OpenH264 => "H264",
         }
     }
 }
