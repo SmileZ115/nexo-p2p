@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode,
-    endpoint::{Connection, PathId, QuicTransportConfig, VarInt, presets},
+    endpoint::{Connection, PathId, PortmapperConfig, QuicTransportConfig, VarInt, presets},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -266,7 +266,10 @@ pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
         } else {
             RelayMode::Default
         });
-    if !lan {
+    if lan {
+        // A LAN-only session has no use for a router port open to the Internet.
+        builder = builder.portmapper_config(PortmapperConfig::Disabled);
+    } else {
         builder = builder.dns_resolver(hybrid_dns_resolver()).proxy_from_env();
     }
     if accept_alpn {

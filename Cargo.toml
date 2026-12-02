@@ -21,7 +21,7 @@ gst = { package = "gstreamer", version = "0.24", features = ["v1_22"] }
 gst-app = { package = "gstreamer-app", version = "0.24", features = ["v1_22"] }
 gst-video = { package = "gstreamer-video", version = "0.24", features = ["v1_22"] }
 janjinha-core = { path = "crates/janjinha-core" }
-iroh = { version = "1.5", default-features = false, features = ["platform-verifier", "tls-ring"] }
+iroh = { version = "1.5", default-features = false, features = ["platform-verifier", "portmapper", "tls-ring"] }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 k256 = { version = "0.13", default-features = false, features = ["schnorr", "std"] }
 resvg = { version = "0.45", default-features = false }
