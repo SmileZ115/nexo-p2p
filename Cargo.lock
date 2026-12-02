@@ -2663,6 +2663,7 @@ dependencies = [
  "k256",
  "libc",
  "libpulse-binding",
+ "netdev",
  "postcard",
  "raw-window-handle",
  "regex",

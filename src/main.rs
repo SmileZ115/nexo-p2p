@@ -12,6 +12,7 @@ mod integrity;
 mod media;
 mod metrics;
 mod moq;
+mod network;
 mod nostr;
 mod preferences;
 mod preview;
@@ -344,6 +345,11 @@ fn run(log: Diagnostics, preferences: Preferences) -> Result<()> {
         .build()?;
     moq::init_runtime(runtime.handle().clone());
     nostr::init_runtime(runtime.handle().clone());
+    if !options.lan {
+        // Opens the media endpoint now, so the relay link is up before the
+        // first broadcast, and tells the settings screen about the network.
+        runtime.spawn(network::watch(log.clone()));
+    }
     #[cfg(target_os = "linux")]
     if !options.test_pattern {
         let log = log.clone();

@@ -374,6 +374,7 @@ pub struct MediaPorts {
 }
 
 /// Where the Internet media endpoint's ports are saved between runs.
+#[cfg(not(test))]
 const MEDIA_PORTS_FILE: &str = "midia.json";
 
 /// The process's one iroh endpoint for media. Every broadcast accepts its
@@ -475,6 +476,14 @@ impl MediaEndpoint {
             ipv4: sockets.iter().find(|a| a.is_ipv4()).map(|a| a.port()),
             ipv6: sockets.iter().find(|a| a.is_ipv6()).map(|a| a.port()),
         }
+    }
+
+    /// iroh's network probe for this endpoint: `None` until its first run,
+    /// then the latest one (it reruns when the network changes).
+    pub fn net_report(
+        &self,
+    ) -> impl iroh::Watcher<Value = Option<iroh::unstable_net_report::NetReport>> + use<> {
+        self.endpoint.net_report()
     }
 
     pub async fn close(&self) {
