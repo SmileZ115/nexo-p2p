@@ -15,8 +15,10 @@ const CRITICAL_FPS_DURATION: Duration = Duration::from_secs(30);
 /// floor that triggers an immediate step-down) before the ladder steps down.
 const CHOKED_FPS_DURATION: Duration = HYSTERESIS_DURATION;
 /// After the encoder could not sustain a rung, recovery does not promote back
-/// into it for this long, so the stream does not flip 60 <-> 30 fps.
+/// into it for this long, so the stream does not flip 60 <-> 30 fps. The wait
+/// doubles with each further failure at the same rung, up to 8x (16 min).
 const ENCODER_RETRY_AFTER: Duration = Duration::from_secs(120);
+const ENCODER_RETRY_MAX_DOUBLINGS: u32 = 3;
 pub const INTERNET_SLOW_START_KBPS: u32 = 4_500;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -177,7 +179,7 @@ pub struct Adaptive {
     critical_fps_since: Option<Instant>,
     choked_since: Option<Instant>,
     /// Rung the encoder could not sustain, and when it may be retried.
-    encoder_limit: Option<(usize, Instant)>,
+    encoder_limit: Option<EncoderLimit>,
     prev_rtt_ms: Option<f64>,
     rtt_ewma_ms: Option<f64>,
     rtt_spike_samples: u8,
@@ -207,6 +209,13 @@ pub struct Signals {
     pub encoded_fps: Option<u32>,
     /// Frame rate of the rung being encoded.
     pub target_fps: u32,
+}
+
+#[derive(Clone, Copy)]
+struct EncoderLimit {
+    failed_step: usize,
+    failures: u32,
+    retry_at: Instant,
 }
 
 pub struct Adaptation {
@@ -289,10 +298,22 @@ impl Adaptive {
 
     /// Whether recovery may promote to the next rung up (`step - 1`).
     fn may_promote(&self, now: Instant) -> bool {
-        match self.encoder_limit {
-            Some((failed_step, retry_at)) => self.step - 1 > failed_step || now >= retry_at,
-            None => true,
-        }
+        self.encoder_limit
+            .is_none_or(|limit| self.step - 1 > limit.failed_step || now >= limit.retry_at)
+    }
+
+    /// Records that the encoder could not sustain `failed_step`.
+    fn encoder_failed_at(&mut self, failed_step: usize, now: Instant) {
+        let failures = match self.encoder_limit {
+            Some(limit) if limit.failed_step == failed_step => limit.failures + 1,
+            _ => 1,
+        };
+        let doublings = (failures - 1).min(ENCODER_RETRY_MAX_DOUBLINGS);
+        self.encoder_limit = Some(EncoderLimit {
+            failed_step,
+            failures,
+            retry_at: now + ENCODER_RETRY_AFTER * (1 << doublings),
+        });
     }
 
     pub fn last_rtt_gradient(&self) -> f64 {
@@ -520,7 +541,7 @@ impl Adaptive {
             self.pressure_samples = 0;
             self.clean_since = None;
             self.recovering = false;
-            self.encoder_limit = Some((previous_step, now + ENCODER_RETRY_AFTER));
+            self.encoder_failed_at(previous_step, now);
             reason = "saturação crítica de CPU · resolução reduzida";
         } else if !stepped_up && sustained_choke && self.step + 1 < PROFILE_STEPS.len() {
             // Between the floor and the target (e.g. 40-55 fps of 60) the CPU
@@ -533,7 +554,7 @@ impl Adaptive {
             self.pressure_samples = 0;
             self.clean_since = None;
             self.recovering = false;
-            self.encoder_limit = Some((previous_step, now + ENCODER_RETRY_AFTER));
+            self.encoder_failed_at(previous_step, now);
             reason = "encoder abaixo do alvo de FPS · perfil reduzido";
         } else if !stepped_up && (below_fps_floor || constrained) {
             self.clean_since = None;
@@ -546,7 +567,7 @@ impl Adaptive {
                     if self.step == 2 {
                         self.step = 3;
                     }
-                    self.encoder_limit = Some((previous_step, now + ENCODER_RETRY_AFTER));
+                    self.encoder_failed_at(previous_step, now);
                     "FPS abaixo do mínimo · resolução reduzida"
                 } else {
                     if self.step == 2 && target < PROFILE_STEPS[2].3 {

@@ -178,3 +178,19 @@ fn a_rung_the_encoder_could_not_sustain_is_not_retried_within_two_minutes() {
         assert_eq!(rung, (1920, 1080, 30), "{max_fps} fps encoder");
     }
 }
+
+#[test]
+fn repeated_encoder_failures_at_a_rung_back_off_longer_each_time() {
+    let mut stream = Stream::internet_1080p60();
+    let mut retries = 0;
+    let mut rung = stream.rung();
+    for _ in (2..=600).step_by(2) {
+        stream.encoder_capped_at(45);
+        if stream.rung() == (1920, 1080, 60) && rung != stream.rung() {
+            retries += 1;
+        }
+        rung = stream.rung();
+    }
+    // Retry windows of 2, 4, 8 min: at most two retries in 10 minutes.
+    assert!(retries <= 2, "1080p60 retried {retries} times in 10 minutes");
+}
