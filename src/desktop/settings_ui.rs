@@ -295,6 +295,15 @@ fn general(
             &mut settings.preferences.room_sounds,
             "Sons de entrada e saída",
         );
+        ui.checkbox(
+            &mut settings.preferences.forward_streams,
+            "Repassar transmissões para amigos sem conexão direta",
+        )
+        .on_hover_text(
+            "Quando um amigo não consegue conexão direta com quem transmite, este \
+             aplicativo pode repassar a transmissão que você já está assistindo. \
+             Usa o seu upload para uma cópia.",
+        );
     });
     section(ui, "", |ui| {
         ui.collapsing("Configurações avançadas", |ui| {

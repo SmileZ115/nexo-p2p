@@ -182,6 +182,14 @@ pub struct Plan<M> {
     pub detours: BTreeMap<Pair<M>, Detour<M>>,
 }
 
+impl<M> Default for Plan<M> {
+    fn default() -> Self {
+        Self {
+            detours: BTreeMap::new(),
+        }
+    }
+}
+
 impl<M: Ord + Clone> Plan<M> {
     pub fn via(&self, broadcaster: &M, viewer: &M) -> Via<M> {
         match self.detour(broadcaster, viewer) {

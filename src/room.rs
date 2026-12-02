@@ -1678,7 +1678,10 @@ mod tests {
                 to: friend,
                 route: Route::Relay,
                 rtt_ms: Some(3_100),
+                age_s: Some(12),
+                goodput_kbps: Some(450),
             }],
+            ..Default::default()
         };
         assert!(guest.publish_network(report.clone()));
         let id = guest.id;

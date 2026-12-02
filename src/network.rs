@@ -13,6 +13,7 @@ use std::{collections::HashMap, net::Ipv6Addr, sync::Mutex, time::Duration};
 
 use iroh::{EndpointId, Watcher as _, unstable_net_report::NetReport};
 use janjinha_core::{
+    forwarding,
     network::{Advice, Ipv6Access, NatKind, NetFacts, advice},
     route::Route,
 };
@@ -167,6 +168,49 @@ pub struct NetworkReport {
     /// One entry per friend this member has a media connection with.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<PathReport>,
+    /// What friend forwarding needs to know about this member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarding: Option<ForwardingReport>,
+}
+
+/// A member's part in friend forwarding: whether it forwards, and what it
+/// sends and receives.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardingReport {
+    /// The user lets this app forward friends' broadcasts.
+    #[serde(default)]
+    pub forwards: bool,
+    #[serde(default = "default_copies")]
+    pub max_copies: u32,
+    /// The member is about to leave: stop counting on its copies.
+    #[serde(default)]
+    pub leaving: bool,
+    /// Upload left after its own broadcasts, not counting forwarded copies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spare_upload_kbps: Option<u32>,
+    /// What its encoders actually put out, when it broadcasts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broadcast_kbps: Option<u32>,
+    /// Every broadcaster it is subscribed to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub watching: Vec<WatchReport>,
+}
+
+fn default_copies() -> u32 {
+    janjinha_core::forwarding::DEFAULT_COPIES
+}
+
+/// One broadcaster a member watches, and how.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchReport {
+    /// The broadcaster's media endpoint.
+    pub broadcaster: EndpointId,
+    /// What arrives, 0 when nothing does.
+    #[serde(default)]
+    pub rate_kbps: u32,
+    /// The friend it receives the broadcast through, if not straight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarder: Option<EndpointId>,
 }
 
 /// The network check's verdict, without any address.
@@ -185,14 +229,25 @@ pub struct PathReport {
     /// Rounded to two significant digits, so jitter does not count as news.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rtt_ms: Option<u32>,
+    /// How long the path has been on `route`, in seconds, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub age_s: Option<u32>,
+    /// What this member's broadcasts delivered to that friend lately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goodput_kbps: Option<u32>,
 }
 
 /// How often a report whose routes did not change goes out for new RTTs.
 const RTT_REFRESH: Duration = Duration::from_secs(30);
 
-/// This app's report, from its media endpoint (if open) and the latest
-/// network check (if done).
-pub fn report(media: Option<&MediaEndpoint>, facts: Option<&NetFacts>) -> NetworkReport {
+/// This app's report, from its media endpoint (if open), the latest
+/// network check (if done) and its part in friend forwarding.
+pub fn report(
+    media: Option<&MediaEndpoint>,
+    facts: Option<&NetFacts>,
+    forwarding: Option<ForwardingReport>,
+) -> NetworkReport {
+    let now = std::time::Instant::now();
     let mut paths: Vec<_> = media
         .map(MediaEndpoint::paths)
         .unwrap_or_default()
@@ -201,6 +256,8 @@ pub fn report(media: Option<&MediaEndpoint>, facts: Option<&NetFacts>) -> Networ
             to: path.remote,
             route: path.route,
             rtt_ms: path.rtt_ms.map(round_rtt),
+            age_s: Some(now.duration_since(path.since).as_secs() as u32),
+            goodput_kbps: path.goodput_kbps,
         })
         .collect();
     paths.sort_by(|a, b| a.to.as_bytes().cmp(b.to.as_bytes()));
@@ -212,6 +269,7 @@ pub fn report(media: Option<&MediaEndpoint>, facts: Option<&NetFacts>) -> Networ
             nat: facts.nat(),
         }),
         paths,
+        forwarding,
     }
 }
 
@@ -224,8 +282,8 @@ fn round_rtt(ms: f64) -> u32 {
     (ms + unit / 2) / unit * unit
 }
 
-/// A new route, endpoint or verdict goes out at once; RTTs alone at most
-/// every 30 s.
+/// A new route, endpoint, verdict or forwarding choice goes out at once;
+/// RTTs, rates and ages alone at most every 30 s.
 pub fn worth_publishing(
     last: Option<&NetworkReport>,
     next: &NetworkReport,
@@ -244,9 +302,74 @@ pub fn worth_publishing(
                 .iter()
                 .map(|path| (path.to, path.route))
                 .collect::<Vec<_>>(),
+            report.forwarding.as_ref().map(|forwarding| {
+                (
+                    forwarding.forwards,
+                    forwarding.leaving,
+                    forwarding.max_copies,
+                    forwarding
+                        .watching
+                        .iter()
+                        .map(|watch| (watch.broadcaster, watch.rate_kbps > 0, watch.forwarder))
+                        .collect::<Vec<_>>(),
+                )
+            }),
         )
     };
     shape(last) != shape(next) || since_last >= RTT_REFRESH
+}
+
+/// The room as friend forwarding sees it, from every member's report.
+/// `seen` says when each member's report last changed, which dates the
+/// ages of its paths.
+pub fn planner_room(
+    members: &[Member],
+    seen: &HashMap<uuid::Uuid, std::time::Instant>,
+    now: std::time::Instant,
+) -> forwarding::Room<EndpointId> {
+    let mut room = forwarding::Room::default();
+    for member in members {
+        let Some(report) = &member.network else {
+            continue;
+        };
+        let Some(id) = report.media else { continue };
+        let at = seen.get(&member.id).copied().unwrap_or(now);
+        let mut planned = forwarding::Member::default();
+        if let Some(part) = &report.forwarding {
+            planned.forwards = part.forwards;
+            planned.leaving = part.leaving;
+            planned.max_copies = part.max_copies;
+            planned.spare_upload_kbps = part.spare_upload_kbps;
+            planned.broadcast_kbps = part.broadcast_kbps;
+            planned.watching = part
+                .watching
+                .iter()
+                .map(|watch| {
+                    (
+                        watch.broadcaster,
+                        forwarding::Watching {
+                            rate_kbps: watch.rate_kbps,
+                            forwarder: watch.forwarder,
+                        },
+                    )
+                })
+                .collect();
+        }
+        room.members.insert(id, planned);
+        for path in &report.paths {
+            let age = Duration::from_secs(path.age_s.unwrap_or(0).into());
+            room.links.insert(
+                (id, path.to),
+                forwarding::Link {
+                    route: path.route,
+                    since: at.checked_sub(age).unwrap_or(at),
+                    rtt_ms: path.rtt_ms,
+                    goodput_kbps: path.goodput_kbps,
+                },
+            );
+        }
+    }
+    room
 }
 
 /// Short text for a route, as the participants list shows it.
@@ -339,7 +462,114 @@ mod tests {
             to,
             route,
             rtt_ms: Some(rtt_ms),
+            age_s: None,
+            goodput_kbps: None,
         }
+    }
+
+    /// Bia broadcasts at 6 Mb/s; Caio watches her straight and has direct
+    /// paths to both; Gabi's path to Bia has been on the relay for
+    /// `gabi_relayed_s`. Caio is the only member that forwards.
+    fn forwarding_room(gabi_relayed_s: u32) -> ([EndpointId; 3], Vec<Member>) {
+        let (bia, caio, gabi) = (
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        );
+        let relayed = |to| PathReport {
+            to,
+            route: Route::Relay,
+            rtt_ms: Some(3_100),
+            age_s: Some(gabi_relayed_s),
+            goodput_kbps: Some(450),
+        };
+        let watching = |rate_kbps| WatchReport {
+            broadcaster: bia,
+            rate_kbps,
+            forwarder: None,
+        };
+        let part = |forwards, broadcast_kbps, watching: Vec<WatchReport>| ForwardingReport {
+            forwards,
+            max_copies: 1,
+            leaving: false,
+            spare_upload_kbps: None,
+            broadcast_kbps,
+            watching,
+        };
+        let members = vec![
+            member(
+                "Bia",
+                Some(NetworkReport {
+                    media: Some(bia),
+                    paths: vec![path(caio, Route::Direct, 12), relayed(gabi)],
+                    forwarding: Some(part(false, Some(6_000), Vec::new())),
+                    ..Default::default()
+                }),
+            ),
+            member(
+                "Caio",
+                Some(NetworkReport {
+                    media: Some(caio),
+                    paths: vec![path(bia, Route::Direct, 14), path(gabi, Route::Direct, 20)],
+                    forwarding: Some(part(true, None, vec![watching(5_900)])),
+                    ..Default::default()
+                }),
+            ),
+            member(
+                "Gabi",
+                Some(NetworkReport {
+                    media: Some(gabi),
+                    paths: vec![relayed(bia), path(caio, Route::Direct, 20)],
+                    forwarding: Some(part(false, None, vec![watching(450)])),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        ([bia, caio, gabi], members)
+    }
+
+    fn plan(members: &[Member]) -> forwarding::Plan<EndpointId> {
+        let now = std::time::Instant::now();
+        let seen = members.iter().map(|member| (member.id, now)).collect();
+        forwarding::Planner::default().update(now, &planner_room(members, &seen, now))
+    }
+
+    #[test]
+    fn a_viewer_long_on_the_relay_is_planned_through_a_friend_with_direct_paths() {
+        let ([bia, caio, gabi], members) = forwarding_room(30);
+        let plan = plan(&members);
+        assert_eq!(plan.via(&bia, &gabi), forwarding::Via::Friend(caio));
+        assert_eq!(plan.via(&bia, &caio), forwarding::Via::Straight);
+    }
+
+    #[test]
+    fn a_relay_path_younger_than_10_s_is_not_stranded_yet() {
+        let ([bia, _, gabi], members) = forwarding_room(3);
+        assert_eq!(plan(&members).via(&bia, &gabi), forwarding::Via::Straight);
+    }
+
+    #[test]
+    fn members_without_forwarding_reports_neither_forward_nor_get_planned() {
+        let ([bia, _, gabi], mut members) = forwarding_room(30);
+        for member in &mut members {
+            member.network.as_mut().unwrap().forwarding = None;
+        }
+        // Gabi still reports her relay path, but no one says what anyone
+        // watches: nothing to plan.
+        let plan = plan(&members);
+        assert!(plan.detours.is_empty());
+        assert_eq!(plan.via(&bia, &gabi), forwarding::Via::Straight);
+    }
+
+    #[test]
+    fn forwarding_reports_round_trip_and_stay_small() -> serde_json::Result<()> {
+        let (_, members) = forwarding_room(30);
+        let report = members[1].network.clone().unwrap();
+        let json = serde_json::to_string(&report)?;
+        assert!(!json.contains("spare_upload_kbps"));
+        assert!(!json.contains("forwarder"));
+        assert_eq!(serde_json::from_str::<NetworkReport>(&json)?, report);
+        Ok(())
     }
 
     #[test]
@@ -420,6 +650,7 @@ mod tests {
                         nat: NatKind::Easy,
                     }),
                     paths: vec![path(caio, Route::Direct, 12)],
+                    forwarding: None,
                 }),
             ),
             member(
@@ -435,6 +666,7 @@ mod tests {
                         path(bia, Route::Direct, 14),
                         path(gabi, Route::Relay, 3_100),
                     ],
+                    forwarding: None,
                 }),
             ),
             member(

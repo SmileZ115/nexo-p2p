@@ -8,21 +8,25 @@ use std::{
 use anyhow::{Result, anyhow, ensure};
 use axum::{Json, extract::State};
 use eframe::egui::{self, RichText, Vec2};
-use janjinha_core::route::Route;
+use iroh::EndpointId;
+use janjinha_core::{
+    forwarding::{DEFAULT_COPIES, Plan, Planner},
+    route::Route,
+};
 use tokio::{runtime::Handle, task::AbortHandle};
 use uuid::Uuid;
 
 use crate::{
     Answer, Host, Invitation, Remove, Status, answer, invite_stream,
     moq::MediaEndpoint,
-    network::{self, NetworkReport, PathReport},
+    network::{self, ForwardingReport, NetworkReport, PathReport, WatchReport},
     preferences::{Preferences, read_config, write_config},
     profile::{
         ASSET_BYTES, BadgeLevels, FULL_AVATAR_BYTES, Nameplate, Profile, ProfileImages,
         RoomProfile, decode_image,
     },
     remove,
-    room::{LiveStream, PeerMessage, RecentRoom, Room, RoomEvent, StreamKey},
+    room::{LiveStream, Member, PeerMessage, RecentRoom, Room, RoomEvent, StreamKey},
     stop,
 };
 
@@ -78,6 +82,8 @@ struct Reception {
     since: Instant,
     phase: WatchPhase,
     revision: u64,
+    /// The friend forwarding this broadcast, when not received straight.
+    via: Option<EndpointId>,
 }
 
 #[derive(Clone, Copy)]
@@ -234,6 +240,13 @@ pub struct Rooms {
     network_checked: Option<Instant>,
     /// The route map's shape as last logged.
     route_map_logged: Option<String>,
+    /// When each member's network report last changed: it dates the ages
+    /// of the paths in it.
+    report_seen: HashMap<Uuid, (Option<NetworkReport>, Instant)>,
+    /// Friend forwarding: who should forward which broadcast to whom.
+    planner: Planner<EndpointId>,
+    plan: Plan<EndpointId>,
+    plan_logged: Option<String>,
     avatars: HashMap<Uuid, ImageCache>,
     animated_avatars: HashMap<Uuid, AnimatedAvatar>,
     recent: Vec<RecentRoom>,
@@ -275,6 +288,10 @@ impl Rooms {
             network_sent: None,
             network_checked: None,
             route_map_logged: None,
+            report_seen: HashMap::new(),
+            planner: Planner::default(),
+            plan: Plan::default(),
+            plan_logged: None,
             avatars: HashMap::new(),
             animated_avatars: HashMap::new(),
             recent,
@@ -415,6 +432,10 @@ impl Rooms {
         self.participants_open = false;
         self.network_sent = None;
         self.route_map_logged = None;
+        self.report_seen.clear();
+        self.planner = Planner::default();
+        self.plan = Plan::default();
+        self.plan_logged = None;
         self.profile_card = ProfileCard::default();
         self.avatars.clear();
         self.animated_avatars.clear();
@@ -511,7 +532,19 @@ impl Rooms {
         {
             self.network_checked = Some(now);
             let media = MediaEndpoint::current(room.is_lan());
-            let next = network::report(media.as_deref(), network::facts().as_ref());
+            let forwarding = ForwardingReport {
+                forwards: preferences.forward_streams,
+                max_copies: DEFAULT_COPIES,
+                leaving: false,
+                spare_upload_kbps: None,
+                broadcast_kbps: broadcast_kbps(status),
+                watching: watching_report(&self.receptions, &room.members, watch),
+            };
+            let next = network::report(
+                media.as_deref(),
+                network::facts().as_ref(),
+                Some(forwarding),
+            );
             let last = self.network_sent.as_ref();
             if network::worth_publishing(
                 last.map(|(report, _)| report),
@@ -520,6 +553,25 @@ impl Rooms {
             ) && room.publish_network(next.clone())
             {
                 self.network_sent = Some((next, now));
+            }
+            let seen = self
+                .report_seen
+                .iter()
+                .map(|(&id, &(_, at))| (id, at))
+                .collect();
+            self.plan = self
+                .planner
+                .update(now, &network::planner_room(&room.members, &seen, now));
+            let text = plan_text(&self.plan, &room.members);
+            if text != self.plan_logged {
+                if let Some(text) = &text {
+                    self.host.log.info("rede", text);
+                } else if self.plan_logged.is_some() {
+                    self.host
+                        .log
+                        .info("rede", "Encaminhamento · ninguém precisa mais");
+                }
+                self.plan_logged = text;
             }
         }
         while let Some(event) = self.room.as_mut().and_then(Room::event) {
@@ -614,6 +666,16 @@ impl Rooms {
                         }
                     }
                     room.validate_file_contacts(&mut members);
+                    let now = Instant::now();
+                    self.report_seen
+                        .retain(|id, _| members.iter().any(|member| member.id == *id));
+                    for member in &members {
+                        let seen = self.report_seen.get(&member.id);
+                        if seen.is_none_or(|(report, _)| *report != member.network) {
+                            self.report_seen
+                                .insert(member.id, (member.network.clone(), now));
+                        }
+                    }
                     room.members = members;
                     let shape = network::route_map(&room.members, false);
                     if shape.is_some() && shape != self.route_map_logged {
@@ -781,6 +843,7 @@ impl Rooms {
                 since: Instant::now(),
                 phase: WatchPhase::Waiting,
                 revision,
+                via: None,
             },
         );
         watch.reconnect_remote(old, request);
@@ -845,6 +908,7 @@ impl Rooms {
                 since: Instant::now(),
                 phase: WatchPhase::Waiting,
                 revision: live.revision,
+                via: None,
             },
         );
         watch.start_remote(key, request);
@@ -1961,6 +2025,85 @@ impl Rooms {
             }
         }
     }
+}
+
+/// What this app's encoders put out, summed; `None` when not broadcasting.
+fn broadcast_kbps(status: &Status) -> Option<u32> {
+    let rates: Vec<u32> = status
+        .broadcasts
+        .iter()
+        .filter_map(|broadcast| broadcast.metrics.as_ref())
+        .map(|sample| sample.video_kbps)
+        .collect();
+    (!rates.is_empty()).then(|| rates.iter().sum())
+}
+
+/// Every broadcaster this app watches, by media endpoint, with what
+/// arrives from it.
+fn watching_report(
+    receptions: &HashMap<StreamKey, Reception>,
+    members: &[Member],
+    watch: &WatchGrid,
+) -> Vec<WatchReport> {
+    let mut watching: Vec<WatchReport> = Vec::new();
+    for (key, reception) in receptions {
+        if reception.phase == WatchPhase::Failed {
+            continue;
+        }
+        let Some(broadcaster) = members
+            .iter()
+            .find(|member| member.id == key.owner)
+            .and_then(|member| member.network.as_ref()?.media)
+        else {
+            continue;
+        };
+        let rate = watch.received_kbps(reception.request).unwrap_or(0);
+        match watching
+            .iter_mut()
+            .find(|known| known.broadcaster == broadcaster)
+        {
+            Some(known) => known.rate_kbps += rate,
+            None => watching.push(WatchReport {
+                broadcaster,
+                rate_kbps: rate,
+                forwarder: reception.via,
+            }),
+        }
+    }
+    watching.sort_by(|a, b| a.broadcaster.cmp(&b.broadcaster));
+    watching
+}
+
+/// The forwarding plan as one log line; `None` when nobody needs one.
+fn plan_text(plan: &Plan<EndpointId>, members: &[Member]) -> Option<String> {
+    let nick = |id: &EndpointId| {
+        members
+            .iter()
+            .find(|member| member.network.as_ref().and_then(|report| report.media) == Some(*id))
+            .map_or("?", |member| member.nick.as_str())
+    };
+    let parts: Vec<String> = plan
+        .detours
+        .iter()
+        .map(|(pair, detour)| {
+            let route = match &detour.forwarder {
+                Some(forwarder) => format!("via {}", nick(forwarder)),
+                None => "relay (nenhum amigo pode repassar)".to_owned(),
+            };
+            let draining = detour
+                .draining
+                .as_ref()
+                .map_or_else(String::new, |(old, _)| {
+                    format!(" (saindo de {})", nick(old))
+                });
+            format!(
+                "{}→{} {route}{draining}",
+                nick(&pair.broadcaster),
+                nick(&pair.viewer)
+            )
+        })
+        .collect();
+    (!parts.is_empty()).then(|| format!("Encaminhamento · {}", parts.join(" · ")))
 }
 
 /// How this app's media reaches a friend, at the end of their row.

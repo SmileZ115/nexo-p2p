@@ -431,6 +431,8 @@ pub struct MediaEndpoint {
     /// Every media connection, to tell which path each friend is on.
     /// Weak, so a finished connection is not kept open.
     links: Mutex<Vec<WeakConnectionHandle>>,
+    /// The route last seen to each friend, and since when.
+    routes: Mutex<HashMap<EndpointId, (Route, Instant)>>,
 }
 
 /// The path this app's media takes to one friend's media endpoint.
@@ -439,6 +441,11 @@ pub struct MediaPath {
     pub remote: EndpointId,
     pub route: Route,
     pub rtt_ms: Option<f64>,
+    /// Since when the path has been on `route`, as this endpoint saw it.
+    pub since: Instant,
+    /// What this app's broadcasts delivered to that friend lately, as the
+    /// friend reported it; `None` when it watches none of them.
+    pub goodput_kbps: Option<u32>,
 }
 
 #[cfg(not(test))]
@@ -467,6 +474,7 @@ impl MediaEndpoint {
             lan,
             publishers: Mutex::new(HashMap::new()),
             links: Mutex::new(Vec::new()),
+            routes: Mutex::new(HashMap::new()),
         });
         let weak = Arc::downgrade(&media);
         tokio::spawn(async move {
@@ -590,16 +598,21 @@ impl MediaEndpoint {
     /// with. Two connections to one friend (each watching the other) share
     /// the path; the better report wins.
     pub fn paths(&self) -> Vec<MediaPath> {
+        let now = Instant::now();
+        let goodput = self.goodput();
         let mut paths: Vec<MediaPath> = Vec::new();
         let mut links = self.links.lock().unwrap();
         links.retain(|link| {
             let Some(conn) = link.upgrade().filter(|conn| conn.close_reason().is_none()) else {
                 return false;
             };
+            let remote = conn.remote_id();
             let path = MediaPath {
-                remote: conn.remote_id(),
+                remote,
                 route: selected_route(&conn),
                 rtt_ms: selected_path_rtt_ms(&conn),
+                since: now,
+                goodput_kbps: goodput.get(&remote).copied(),
             };
             match paths.iter_mut().find(|known| known.remote == path.remote) {
                 Some(known) if better_path(&path, known) => *known = path,
@@ -608,7 +621,39 @@ impl MediaEndpoint {
             }
             true
         });
+        drop(links);
+        let mut routes = self.routes.lock().unwrap();
+        routes.retain(|remote, _| paths.iter().any(|path| path.remote == *remote));
+        for path in &mut paths {
+            let (route, since) = routes.entry(path.remote).or_insert((path.route, now));
+            if *route != path.route {
+                *route = path.route;
+                *since = now;
+            }
+            path.since = *since;
+        }
         paths
+    }
+
+    /// The rate each viewer of this endpoint's broadcasts reports
+    /// receiving, summed per friend.
+    fn goodput(&self) -> HashMap<EndpointId, u32> {
+        let publishers: Vec<_> = self
+            .publishers
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let mut goodput = HashMap::new();
+        for peer in publishers.iter().flat_map(|publisher| publisher.peers_snapshot()) {
+            let (Some(remote), Some(kbps)) = (peer.remote_id(), peer.telemetry.lock().unwrap().kbps)
+            else {
+                continue;
+            };
+            *goodput.entry(remote).or_insert(0) += kbps;
+        }
+        goodput
     }
 
     fn register(&self, publisher: &Arc<Publisher>) {
