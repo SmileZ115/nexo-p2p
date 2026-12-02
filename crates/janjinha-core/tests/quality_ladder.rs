@@ -69,6 +69,29 @@ impl Stream {
 }
 
 #[test]
+fn a_freshly_promoted_rung_survives_one_rtt_bump() {
+    let mut stream = Stream::internet_1080p60();
+    for _ in 0..12 {
+        stream.sample(0.5, 500.0); // severe congestion: bottom of the ladder
+    }
+    assert_eq!(stream.rung(), (480, 270, 30));
+    let mut waited = Duration::ZERO;
+    while stream.rung() != (640, 360, 30) {
+        assert!(waited < Duration::from_secs(120), "never climbed to 360p");
+        stream.clean_for(SAMPLE_EVERY);
+        waited += SAMPLE_EVERY;
+    }
+
+    // Queueing delay builds up for a moment (no loss), then drains.
+    for rtt_ms in [400.0, 800.0, 1_400.0] {
+        stream.sample(0.0, rtt_ms);
+    }
+    stream.clean_for(Duration::from_secs(8));
+
+    assert_eq!(stream.rung(), (640, 360, 30));
+}
+
+#[test]
 fn one_congestion_cut_after_internet_slow_start_keeps_1080p60() {
     let mut stream = Stream::internet_1080p60();
 
