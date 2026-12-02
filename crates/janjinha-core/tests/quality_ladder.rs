@@ -16,6 +16,7 @@ struct Stream {
     pcc: Adaptive,
     nominal: Preset,
     now: Instant,
+    viewers: usize,
 }
 
 impl Stream {
@@ -35,7 +36,12 @@ impl Stream {
             now,
         );
         pcc.enable_internet_slow_start();
-        Self { pcc, nominal, now }
+        Self {
+            pcc,
+            nominal,
+            now,
+            viewers: 1,
+        }
     }
 
     /// The resolution and frame rate currently being encoded.
@@ -86,8 +92,8 @@ impl Stream {
         self.pcc.adjust_pcc(
             self.now,
             Signals {
-                viewers: 1,
-                total_viewers: 1,
+                viewers: self.viewers,
+                total_viewers: self.viewers,
                 loss_rate: Some(loss),
                 rtt_ms: Some(rtt_ms),
                 below_fps_floor,
@@ -245,4 +251,48 @@ fn stepping_down_for_the_encoder_also_lowers_the_bitrate_to_the_smaller_rung() {
         );
     }
     assert_eq!(stream.rung(), (480, 270, 30));
+}
+
+/// Frame loss a viewer reports when the bitrate exceeds what its path
+/// carries: only the start of each GOP fits, the tail is cut.
+fn frame_loss_on(path_kbps: f64, target_kbps: u32) -> f64 {
+    (1.0 - path_kbps / f64::from(target_kbps)).max(0.0)
+}
+
+#[test]
+fn a_viewer_on_a_900_kbps_path_keeps_full_frame_rate_after_settling() {
+    let mut stream = Stream::internet_1080p60();
+    let mut lossy = Vec::new();
+    for second in (2..=600).step_by(2) {
+        let loss = frame_loss_on(900.0, stream.pcc.target_kbps);
+        if second > 60 && loss > 0.0 {
+            lossy.push(second);
+        }
+        stream.sample(loss, 30.0);
+    }
+
+    // After the first minute the viewer may lose frames in at most one
+    // 2-second sample per minute while the bitrate probes for more.
+    assert!(lossy.len() <= 9, "frames lost at {lossy:?} s");
+    assert_eq!(stream.rung().2, 30);
+}
+
+#[test]
+fn when_the_viewer_on_the_narrow_path_leaves_the_bitrate_climbs_again() {
+    let mut stream = Stream::internet_1080p60();
+    stream.viewers = 2;
+    for _ in (2..=300).step_by(2) {
+        let loss = frame_loss_on(900.0, stream.pcc.target_kbps);
+        stream.sample(loss, 30.0);
+    }
+    assert!(stream.pcc.target_kbps < 1_000);
+
+    stream.viewers = 1; // the relayed viewer leaves; the other path is wide
+    stream.clean_for(Duration::from_secs(60));
+
+    assert!(
+        stream.pcc.target_kbps >= 2_000,
+        "still at {} kb/s a minute later",
+        stream.pcc.target_kbps
+    );
 }

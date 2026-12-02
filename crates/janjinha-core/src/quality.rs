@@ -19,6 +19,15 @@ const CHOKED_FPS_DURATION: Duration = HYSTERESIS_DURATION;
 /// doubles with each further failure at the same rung, up to 8x (16 min).
 const ENCODER_RETRY_AFTER: Duration = Duration::from_secs(120);
 const ENCODER_RETRY_MAX_DOUBLINGS: u32 = 3;
+/// When raising the bitrate makes viewers lose frames again, the bitrate
+/// stays at the last loss-free rate this long before the next probe, so a
+/// viewer on a path that carries less than the stream does not stutter every
+/// 20 s. A first loss only waits for the usual hysteresis; each further
+/// failed probe doubles the wait, up to 8x (8 min).
+const PROBE_RETRY_AFTER: Duration = Duration::from_secs(60);
+const PROBE_RETRY_MAX_DOUBLINGS: u32 = 3;
+/// Failed probes are forgotten after this long without frame loss.
+const PROBE_FAILURES_FORGOTTEN_AFTER: Duration = Duration::from_secs(600);
 pub const INTERNET_SLOW_START_KBPS: u32 = 4_500;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -180,6 +189,8 @@ pub struct Adaptive {
     choked_since: Option<Instant>,
     /// Rung the encoder could not sustain, and when it may be retried.
     encoder_limit: Option<EncoderLimit>,
+    /// A higher bitrate made viewers lose frames: when to probe again.
+    probe_backoff: Option<ProbeBackoff>,
     prev_rtt_ms: Option<f64>,
     rtt_ewma_ms: Option<f64>,
     rtt_spike_samples: u8,
@@ -210,6 +221,16 @@ pub struct Signals {
     pub encoded_fps: Option<u32>,
     /// Frame rate of the rung being encoded.
     pub target_fps: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ProbeBackoff {
+    failures: u32,
+    last_loss: Instant,
+    retry_at: Instant,
+    /// Viewers when the probe failed: if one leaves, its path may have been
+    /// the narrow one.
+    viewers: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -283,6 +304,7 @@ impl Adaptive {
             critical_fps_since: None,
             choked_since: None,
             encoder_limit: None,
+            probe_backoff: None,
             prev_rtt_ms: None,
             rtt_ewma_ms: None,
             rtt_spike_samples: 0,
@@ -315,6 +337,45 @@ impl Adaptive {
             failures,
             retry_at: now + ENCODER_RETRY_AFTER * (1 << doublings),
         });
+    }
+
+    /// Records that viewers lost frames. A loss right after the bitrate was
+    /// raised is a failed probe and doubles the wait; further losses while
+    /// cutting only restart it.
+    fn frames_lost(&mut self, probing: bool, viewers: usize, now: Instant) {
+        let failures = match self.probe_backoff {
+            Some(backoff)
+                if now.saturating_duration_since(backoff.last_loss)
+                    >= PROBE_FAILURES_FORGOTTEN_AFTER =>
+            {
+                1
+            }
+            Some(backoff) if probing => backoff.failures + 1,
+            Some(backoff) => backoff.failures,
+            None => 1,
+        };
+        let wait = match failures {
+            1 => Duration::ZERO,
+            _ => PROBE_RETRY_AFTER * (1 << (failures - 2).min(PROBE_RETRY_MAX_DOUBLINGS)),
+        };
+        self.probe_backoff = Some(ProbeBackoff {
+            failures,
+            last_loss: now,
+            retry_at: now + wait,
+            viewers,
+        });
+    }
+
+    /// Whether a recent loss still keeps the bitrate from being raised.
+    fn probe_held(&mut self, viewers: usize, now: Instant) -> bool {
+        if self
+            .probe_backoff
+            .is_some_and(|backoff| viewers < backoff.viewers)
+        {
+            self.probe_backoff = None;
+        }
+        self.probe_backoff
+            .is_some_and(|backoff| now < backoff.retry_at)
     }
 
     pub fn last_rtt_gradient(&self) -> f64 {
@@ -441,6 +502,9 @@ impl Adaptive {
             // Checked before the CPU lock: viewers losing frames need a lower
             // bitrate whatever the encoder is doing, or a relayed viewer stays
             // at 5-8 fps for as long as a game keeps the encoder busy.
+            if loss >= 0.04 {
+                self.frames_lost(self.recovering, viewers, now);
+            }
             self.clean_since = None;
             self.recovering = false;
             self.stable_samples = 0;
@@ -482,7 +546,9 @@ impl Adaptive {
                 } else {
                     limit
                 };
-                if self.target_kbps < step_ceiling {
+                if self.target_kbps < step_ceiling && self.probe_held(viewers, now) {
+                    self.target_kbps
+                } else if self.target_kbps < step_ceiling {
                     self.pcc_dir = 1;
                     self.recovering = true;
                     let increment = (self.target_kbps / 4).clamp(200, 500);
