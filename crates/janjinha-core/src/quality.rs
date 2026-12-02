@@ -195,6 +195,14 @@ const PROFILE_STEPS: [(u32, u32, u32, u32); 7] = [
     (480, 270, 30, 0),
 ];
 
+/// A rung is kept until the bitrate falls below 3/4 of the bitrate that
+/// promotes into it. One 24% congestion cut (PCC's mildest) therefore never
+/// changes resolution or frame rate by itself, and a rung that was just
+/// promoted at its threshold does not bounce straight back down.
+fn keeps_rung(target_kbps: u32, step: usize) -> bool {
+    u64::from(target_kbps) * 4 >= u64::from(PROFILE_STEPS[step].3) * 3
+}
+
 pub fn smaller_profile(original: Preset, step: usize) -> Preset {
     let (w, h, fps, _) = PROFILE_STEPS[step.min(PROFILE_STEPS.len() - 1)];
     Preset {
@@ -238,6 +246,11 @@ impl Adaptive {
             prev_utility: None,
             pcc_dir: 1,
         }
+    }
+
+    /// Current rung of the quality ladder (0 = full profile); see `smaller_profile`.
+    pub fn step(&self) -> usize {
+        self.step
     }
 
     pub fn last_rtt_gradient(&self) -> f64 {
@@ -434,7 +447,7 @@ impl Adaptive {
         };
 
         let target = target_raw.max(MIN_VIDEO_KBPS).min(limit);
-        let constrained = self.scale_for_network && target < PROFILE_STEPS[self.step].3;
+        let constrained = self.scale_for_network && !keeps_rung(target, self.step);
         let critical_fps = encoded_fps.is_some_and(|fps| fps < target_fps / 2);
         let critical_cpu_step_down = if critical_fps {
             now.saturating_duration_since(*self.critical_fps_since.get_or_insert(now))
