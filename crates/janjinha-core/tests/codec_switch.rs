@@ -76,3 +76,16 @@ fn after_a_switch_the_new_codec_is_kept() {
     assert_eq!(switch.decide(t0 + secs(1), [Some(EVERYTHING), None]), None);
     assert_eq!(switch.current(), VideoCodec::H264Gpu);
 }
+
+/// A viewer on an older version builds one decoder, for the codec its invite
+/// names, and never changes it: the invite names the codec such a viewer
+/// would get, whatever the broadcast runs now.
+#[test]
+fn an_invite_names_the_codec_an_older_viewer_decodes() {
+    let mut switch = gpu_broadcast(VideoCodec::Av1Gpu);
+    assert_eq!(switch.offered(), Some(VideoCodec::H264Gpu));
+
+    // Without an H.264 encoder, an older viewer would get VP8.
+    switch.failed(VideoCodec::H264Gpu);
+    assert_eq!(switch.offered(), Some(VideoCodec::Vp8));
+}

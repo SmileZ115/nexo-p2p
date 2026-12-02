@@ -212,6 +212,13 @@ impl CodecSwitch {
         self.current
     }
 
+    /// The codec an invite names: what a viewer that does not say what it
+    /// decodes would get. Such a viewer (0.22.12 and older) builds one
+    /// decoder, for that codec, and never changes it.
+    pub fn offered(&self) -> Option<VideoCodec> {
+        negotiate(&self.candidates, [None])
+    }
+
     /// The codec to switch to now, if any. Each viewer is the formats it
     /// said it decodes, `None` for one that did not say (as in `negotiate`).
     pub fn decide<'a>(
