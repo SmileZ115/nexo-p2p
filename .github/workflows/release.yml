@@ -4,10 +4,18 @@ on:
   push:
     tags:
       - 'v*'
+    # Builds on main only fill the caches: a tag can restore caches saved on
+    # main, never ones saved on another tag. The release job runs on tags only.
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,19 +30,24 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Instalar dependências de build e runtime GStreamer
+      - name: Instalar dependências de build e runtime GStreamer e Rust estável
         run: |
           set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          # Disposable container: without fsync dpkg unpacks much faster.
+          echo force-unsafe-io > /etc/dpkg/dpkg.cfg.d/ci-unsafe-io
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          apt-get install -y --no-install-recommends ca-certificates curl
+          # Rust downloads and installs while apt installs everything else.
+          (curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal) > /tmp/rustup.log 2>&1 &
+          rustup_pid=$!
+          apt-get install -y --no-install-recommends \
             binutils \
             build-essential \
-            ca-certificates \
-            curl \
             file \
             git \
             glib-networking \
-            gstreamer1.0-nice \
             gstreamer1.0-pipewire \
             gstreamer1.0-plugins-bad \
             gstreamer1.0-plugins-base \
@@ -52,14 +65,17 @@ jobs:
             pkg-config \
             python3 \
             xz-utils
+          if ! wait "$rustup_pid"; then
+            cat /tmp/rustup.log
+            exit 1
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@v5
 
-      - name: Instalar Rust estável
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Ler versão do Cargo.toml
         id: meta
@@ -93,18 +109,42 @@ jobs:
     runs-on: windows-latest
     env:
       GST_VERSION: '1.26.11'
+      # Fixed location, so the cached SDK is found at the same path on every run.
+      GST_ROOT: C:\gstreamer-sdk
+    defaults:
+      run:
+        shell: pwsh
     steps:
+      - name: Instalar NSIS (MSYS2) em segundo plano
+        # If this fails, "Aguardar NSIS" installs NSIS itself.
+        continue-on-error: true
+        run: |
+          # pacman runs while GStreamer and Rust build; packaging waits for it.
+          $done = "$env:RUNNER_TEMP\nsis.done"
+          $log = "$env:RUNNER_TEMP\nsis.log"
+          $p = Start-Process pwsh -PassThru -ArgumentList @(
+            '-NoProfile', '-Command',
+            "& 'C:\msys64\usr\bin\pacman.exe' -Sy --noconfirm --needed mingw-w64-x86_64-nsis *> '$log'; Set-Content '$done' `$LASTEXITCODE"
+          )
+          "NSIS_PID=$($p.Id)" >> $env:GITHUB_ENV
+
       - uses: actions/checkout@v5
 
       - name: Ler versão do Cargo.toml
         id: meta
-        shell: pwsh
         run: |
           $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
           "version=$version" >> $env:GITHUB_OUTPUT
 
+      - name: Restaurar GStreamer do cache
+        id: gst-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: C:\gstreamer-sdk
+          key: gstreamer-msvc-x86_64-${{ env.GST_VERSION }}-slim-1
+
       - name: Instalar GStreamer MSVC x86_64 (${{ env.GST_VERSION }})
-        shell: pwsh
+        if: steps.gst-cache.outputs.cache-hit != 'true'
         run: |
           $ErrorActionPreference = 'Stop'
           $base = "https://gstreamer.freedesktop.org/data/pkg/windows/$env:GST_VERSION/msvc"
@@ -118,27 +158,62 @@ jobs:
           if ($p1.ExitCode -ne 0) { throw "msiexec runtime falhou com código $($p1.ExitCode)" }
           $p2 = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$env:TEMP\$devel`" /qn INSTALLDIR=`"C:\gstreamer`" ADDLOCAL=ALL"
           if ($p2.ExitCode -ne 0) { throw "msiexec devel falhou com código $($p2.ExitCode)" }
-          $gstRoot = @(
+          $installed = @(
             "C:\gstreamer\1.0\msvc_x86_64",
             "C:\Program Files\gstreamer\1.0\msvc_x86_64"
           ) | Where-Object { Test-Path "$_\bin" } | Select-Object -First 1
-          if (-not $gstRoot) {
+          if (-not $installed) {
             throw "GStreamer não encontrado após instalação"
           }
-          "GST_ROOT=$gstRoot" >> $env:GITHUB_ENV
+          # Keep only what the build (import libraries, .pc files, pkg-config)
+          # and stage.py (DLLs, plugins, scanner) use: debug symbols, static
+          # libraries, headers and docs take the SDK from 2.1 GB to 0.3 GB.
+          Get-ChildItem $installed -Recurse -File -Include *.pdb, *.a | Remove-Item -Force
+          Remove-Item -Recurse -Force "$installed\include", "$installed\share"
+          Move-Item $installed $env:GST_ROOT
 
-      - name: Configurar ambiente MSVC (rc.exe / link.exe)
-        uses: ilammy/msvc-dev-cmd@v1
+      - name: Guardar GStreamer no cache
+        if: steps.gst-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\gstreamer-sdk
+          key: ${{ steps.gst-cache.outputs.cache-primary-key }}
 
-      - name: Garantir Rust MSVC, pkg-config, objdump e NSIS no PATH
-        shell: pwsh
+      # No VS developer shell is needed: rustc and cc find the MSVC linker and
+      # compiler on their own, and build.rs only needs rc.exe, through RC.
+      - name: Garantir Rust MSVC, pkg-config e rc.exe
         run: |
           $ErrorActionPreference = 'Stop'
           rustup default stable-x86_64-pc-windows-msvc
           "$env:GST_ROOT\bin" >> $env:GITHUB_PATH
-          & "C:\msys64\usr\bin\pacman.exe" -Sy --noconfirm --needed mingw-w64-x86_64-nsis
-          if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar mingw-w64-x86_64-nsis via MSYS2" }
-          if (-not (Test-Path "C:\msys64\mingw64\share\nsis\Stubs\lzma_solid-amd64-unicode")) {
+          "PKG_CONFIG_PATH=$env:GST_ROOT\lib\pkgconfig" >> $env:GITHUB_ENV
+          $rc = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $rc) { throw "rc.exe não encontrado no Windows SDK" }
+          "RC=$($rc.FullName)" >> $env:GITHUB_ENV
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Compilar Janjinha (release)
+        run: cargo build --release --locked
+
+      - name: Aguardar NSIS e localizar objdump
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $done = "$env:RUNNER_TEMP\nsis.done"
+          $deadline = (Get-Date).AddMinutes(3)
+          while (-not (Test-Path $done) -and (Get-Process -Id $env:NSIS_PID -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) {
+            Start-Sleep -Milliseconds 250
+          }
+          $stub = "C:\msys64\mingw64\share\nsis\Stubs\lzma_solid-amd64-unicode"
+          if (-not (Test-Path $stub)) {
+            # The background install failed or never ran: show why, then install here.
+            Get-Content "$env:RUNNER_TEMP\nsis.log" -ErrorAction SilentlyContinue
+            & "C:\msys64\usr\bin\pacman.exe" -Sy --noconfirm --needed mingw-w64-x86_64-nsis
+            if ($LASTEXITCODE -ne 0) { throw "Falha ao instalar mingw-w64-x86_64-nsis via MSYS2" }
+          }
+          if (-not (Test-Path $stub)) {
             throw "Stub amd64-unicode do NSIS não encontrado em C:\msys64\mingw64\share\nsis\Stubs"
           }
           & "C:\msys64\mingw64\bin\makensis.exe" -VERSION
@@ -149,24 +224,8 @@ jobs:
               break
             }
           }
-          $rc = Get-Command rc.exe -ErrorAction SilentlyContinue
-          if (-not $rc) {
-            $rcPath = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\rc.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
-            if ($rcPath) {
-              $rcPath.DirectoryName >> $env:GITHUB_PATH
-              "RC=$($rcPath.FullName)" >> $env:GITHUB_ENV
-            }
-          }
-          "PKG_CONFIG_PATH=$env:GST_ROOT\lib\pkgconfig" >> $env:GITHUB_ENV
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Compilar Janjinha (release)
-        shell: pwsh
-        run: cargo build --release --locked
 
       - name: Empacotar runtime e gerar Setup.exe
-        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $version = "${{ steps.meta.outputs.version }}"
