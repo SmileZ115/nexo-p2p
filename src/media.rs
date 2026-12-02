@@ -1260,7 +1260,9 @@ fn encoder_input(codec: Codec, d3d_capture: bool) -> &'static str {
 /// capsfilter and the `video` tee, with `encoder` for `codec`, without
 /// stopping the stream. The scaled frames wait while the encoders change
 /// (the encoder queue upstream drops what piles up); a new encoder starts
-/// with a keyframe.
+/// with a keyframe. The new encoder is started before the running one is
+/// touched, so one that cannot start (a GPU out of encoder sessions) leaves
+/// the stream as it was.
 fn swap_encoder(
     pipeline: &gst::Pipeline,
     codec: Codec,
@@ -1272,6 +1274,10 @@ fn swap_encoder(
         true,
     )
     .with_context(|| format!("Falha ao preparar o codificador {}.", codec.label()))?;
+    if let Err(error) = chain.set_state(gst::State::Playing) {
+        let _ = chain.set_state(gst::State::Null);
+        return Err(error).with_context(|| format!("O codificador {} não iniciou.", codec.label()));
+    }
     let scaled = pipeline
         .by_name("main_size")
         .and_then(|size| size.static_pad("src"))
@@ -1886,6 +1892,91 @@ pub(crate) mod tests {
         encoders
     }
 
+    /// A live pipeline encoding with `encoder` as a broadcast does, from the
+    /// scaler to the `video` tee, recording each encoded frame's format and
+    /// whether it is a keyframe.
+    struct LiveEncoding {
+        pipeline: gst::Pipeline,
+        frames: Arc<Mutex<Vec<(Option<VideoFormat>, bool)>>>,
+    }
+
+    impl LiveEncoding {
+        fn start(encoder: &TestEncoder, preset: Preset) -> Result<Self> {
+            let Preset {
+                width, height, fps, ..
+            } = preset;
+            let source = if encoder.d3d {
+                format!(
+                    "d3d11testsrc is-live=true pattern=snow ! \
+                     video/x-raw(memory:D3D11Memory),format=BGRA,width={width},height={height},framerate={fps}/1"
+                )
+            } else {
+                format!(
+                    "videotestsrc is-live=true pattern=ball ! \
+                     video/x-raw,width={width},height={height},framerate={fps}/1"
+                )
+            };
+            let pipeline = gst::parse::launch(&format!(
+                "{source} ! {} ! tee name=video ! appsink name=wire sync=false",
+                encode_branch(encoder.codec, preset, encoder.d3d, &encoder.pipeline),
+            ))?
+            .downcast::<gst::Pipeline>()
+            .map_err(|_| anyhow!("not a pipeline"))?;
+            let frames = Arc::new(Mutex::new(Vec::new()));
+            let collected = frames.clone();
+            pipeline
+                .by_name("wire")
+                .and_downcast::<gst_app::AppSink>()
+                .context("appsink")?
+                .set_callbacks(
+                    gst_app::AppSinkCallbacks::builder()
+                        .new_sample(move |sink| {
+                            let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
+                            let format = sample.caps().and_then(wire_format);
+                            let keyframe = sample.buffer().is_some_and(is_video_keyframe);
+                            collected.lock().unwrap().push((format, keyframe));
+                            Ok(gst::FlowSuccess::Ok)
+                        })
+                        .build(),
+                );
+            pipeline.set_state(gst::State::Playing)?;
+            Ok(Self { pipeline, frames })
+        }
+
+        fn count(&self, format: VideoFormat) -> usize {
+            self.frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(got, _)| *got == Some(format))
+                .count()
+        }
+
+        /// Waits up to 10 s for `wanted` frames of `format`.
+        fn wait_for(&self, format: VideoFormat, wanted: usize) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.count(format) < wanted && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Stops the pipeline; fails if it posted an error.
+        fn stop(&self) -> Result<()> {
+            let error = self
+                .pipeline
+                .bus()
+                .context("bus")?
+                .pop_filtered(&[gst::MessageType::Error]);
+            self.pipeline.set_state(gst::State::Null)?;
+            if let Some(gst::MessageView::Error(error)) =
+                error.as_ref().map(|message| message.view())
+            {
+                bail!("{}: {:?}", error.error(), error.debug());
+            }
+            Ok(())
+        }
+    }
+
     /// A broadcast changes codec while it runs, when its viewers change: the
     /// encoder is replaced between the scaler and the `video` tee without
     /// stopping the stream, and the new format starts with a keyframe.
@@ -1902,74 +1993,15 @@ pub(crate) mod tests {
             eprintln!("skipping: no H.264 and H.265 encoders fed alike");
             return Ok(());
         };
-        let d3d = first.d3d;
-        let Preset {
-            width, height, fps, ..
-        } = preset;
-        let source = if d3d {
-            format!(
-                "d3d11testsrc is-live=true pattern=snow ! \
-                 video/x-raw(memory:D3D11Memory),format=BGRA,width={width},height={height},framerate={fps}/1"
-            )
-        } else {
-            format!(
-                "videotestsrc is-live=true pattern=ball ! \
-                 video/x-raw,width={width},height={height},framerate={fps}/1"
-            )
-        };
-        let pipeline = gst::parse::launch(&format!(
-            "{source} ! {} ! tee name=video ! appsink name=wire sync=false",
-            encode_branch(first.codec, preset, d3d, &first.pipeline),
-        ))?
-        .downcast::<gst::Pipeline>()
-        .map_err(|_| anyhow!("not a pipeline"))?;
-        let frames = Arc::new(Mutex::new(Vec::<(Option<VideoFormat>, bool)>::new()));
-        let collected = frames.clone();
-        pipeline
-            .by_name("wire")
-            .and_downcast::<gst_app::AppSink>()
-            .context("appsink")?
-            .set_callbacks(
-                gst_app::AppSinkCallbacks::builder()
-                    .new_sample(move |sink| {
-                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                        let format = sample.caps().and_then(wire_format);
-                        let keyframe = sample.buffer().is_some_and(is_video_keyframe);
-                        collected.lock().unwrap().push((format, keyframe));
-                        Ok(gst::FlowSuccess::Ok)
-                    })
-                    .build(),
-            );
-        let count = |format| {
-            frames
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(got, _)| *got == Some(format))
-                .count()
-        };
-        let wait_for = |format, wanted| {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while count(format) < wanted && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
-        };
-        pipeline.set_state(gst::State::Playing)?;
-        wait_for(VideoFormat::H264, 30);
-        let replaced = pipeline.by_name("video_encoder").context("encoder")?;
-        let swapped = swap_encoder(&pipeline, second.codec, d3d, &second.pipeline);
-        wait_for(VideoFormat::H265, 30);
-        let error = pipeline
-            .bus()
-            .context("bus")?
-            .pop_filtered(&[gst::MessageType::Error]);
-        pipeline.set_state(gst::State::Null)?;
+        let live = LiveEncoding::start(&first, preset)?;
+        live.wait_for(VideoFormat::H264, 30);
+        let replaced = live.pipeline.by_name("video_encoder").context("encoder")?;
+        let swapped = swap_encoder(&live.pipeline, second.codec, first.d3d, &second.pipeline);
+        live.wait_for(VideoFormat::H265, 30);
+        live.stop()?;
         swapped?;
-        if let Some(gst::MessageView::Error(error)) = error.as_ref().map(|message| message.view()) {
-            bail!("{}: {:?}", error.error(), error.debug());
-        }
 
-        let frames = frames.lock().unwrap();
+        let frames = live.frames.lock().unwrap();
         let switch = frames
             .iter()
             .position(|(format, _)| *format == Some(VideoFormat::H265))
@@ -1993,6 +2025,39 @@ pub(crate) mod tests {
         );
         // A GPU allows few encoder sessions: the replaced one must end.
         assert_eq!(replaced.current_state(), gst::State::Null);
+        Ok(())
+    }
+
+    /// An encoder that cannot start (a GPU out of encoder sessions) must not
+    /// cost the stream its video: the running encoder stays.
+    #[test]
+    fn an_encoder_that_cannot_start_leaves_the_running_one_in_place() -> Result<()> {
+        gst::init()?;
+        let preset = PRESETS[0];
+        let Some(first) = test_encoders(VideoFormat::H264, preset).into_iter().next() else {
+            eprintln!("skipping: no H.264 encoder");
+            return Ok(());
+        };
+        let live = LiveEncoding::start(&first, preset)?;
+        live.wait_for(VideoFormat::H264, 30);
+        // Fails to start: its file sink cannot open the file.
+        let unstartable = format!(
+            "identity name=video_encoder ! tee name=unopened ! queue ! \
+             filesink location=janjinha-missing-{}/frames unopened. ! queue",
+            Uuid::new_v4().simple()
+        );
+        let swapped = swap_encoder(&live.pipeline, Codec::H265Gpu, first.d3d, &unstartable);
+        let before = live.count(VideoFormat::H264);
+        live.wait_for(VideoFormat::H264, before + 30);
+        live.stop()?;
+        assert!(
+            swapped.is_err(),
+            "the swap claims an encoder that never started"
+        );
+        assert!(
+            live.count(VideoFormat::H264) >= before + 30,
+            "the stream stopped after a failed swap"
+        );
         Ok(())
     }
 
