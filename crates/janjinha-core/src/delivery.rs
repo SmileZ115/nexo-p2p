@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 const MAX_PENDING: usize = 1_200;
 
 /// Tracks the frames sent to one viewer against the frames it reports.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FrameDelivery {
     /// Frames sent and not yet covered by a report: (pts, sent so far).
     pending: VecDeque<(u64, u64)>,
