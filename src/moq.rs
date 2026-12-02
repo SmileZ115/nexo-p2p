@@ -264,6 +264,7 @@ impl ConnState {
         }
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Self::Connecting => "connecting",
@@ -324,14 +325,53 @@ fn percent(fraction: Option<f64>) -> String {
     fraction.map_or_else(|| "—".to_owned(), |f| format!("{:.0}%", f * 100.0))
 }
 
-fn media_builder(lan: bool, accept_alpn: bool) -> iroh::endpoint::Builder {
-    let transport = QuicTransportConfig::builder()
+/// Congestion control of the media connections this app sends on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Congestion {
+    /// noq's default, loss-based. Inside the relay's TCP tunnel it sees no
+    /// loss and fills the relay's queue, seconds deep on a slow path.
+    Cubic,
+    /// Delay-based, so it should keep the relay's queue short, but noq
+    /// still calls it experimental: only behind `JANJINHA_CC=bbr3` until a
+    /// call over the relay shows it helps.
+    Bbr3,
+}
+
+impl Congestion {
+    /// The choice for this run, from `JANJINHA_CC` (read once).
+    pub fn current() -> Self {
+        static CHOICE: std::sync::OnceLock<Congestion> = std::sync::OnceLock::new();
+        *CHOICE.get_or_init(|| Self::parse(std::env::var("JANJINHA_CC").ok().as_deref()))
+    }
+
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("bbr3" | "bbr") => Self::Bbr3,
+            _ => Self::Cubic,
+        }
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cubic => "cubic",
+            Self::Bbr3 => "bbr3",
+        }
+    }
+}
+
+fn media_builder(lan: bool, accept_alpn: bool, congestion: Congestion) -> iroh::endpoint::Builder {
+    let mut transport = QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(5))
         .max_concurrent_uni_streams(VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS))
         .send_window(if lan { 4 * 1024 * 1024 } else { 1_500_000 })
         .receive_window(VarInt::from_u32(if lan { 4 * 1024 * 1024 } else { 2 * 1024 * 1024 }))
-        .stream_receive_window(VarInt::from_u32(if lan { 2 * 1024 * 1024 } else { 1024 * 1024 }))
-        .build();
+        .stream_receive_window(VarInt::from_u32(if lan { 2 * 1024 * 1024 } else { 1024 * 1024 }));
+    if congestion == Congestion::Bbr3 {
+        transport = transport
+            .congestion_controller_factory(Arc::new(noq_proto::congestion::Bbr3Config::default()));
+    }
+    let transport = transport.build();
     let mut builder = Endpoint::builder(presets::Minimal)
         .transport_config(transport)
         .relay_mode(if lan {
@@ -358,7 +398,9 @@ async fn wait_online(endpoint: &Endpoint, lan: bool) {
 }
 
 pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
-    let endpoint = media_builder(lan, accept_alpn).bind().await?;
+    let endpoint = media_builder(lan, accept_alpn, Congestion::current())
+        .bind()
+        .await?;
     wait_online(&endpoint, lan).await;
     Ok(endpoint)
 }
@@ -409,7 +451,17 @@ impl MediaEndpoint {
     /// Binds a media endpoint on `ports` (a port of 0 or `None` picks a free
     /// one) and starts accepting viewers for the broadcasts registered on it.
     pub async fn bind(lan: bool, ports: MediaPorts, log: Diagnostics) -> Result<Arc<Self>> {
-        let endpoint = bind_media(lan, ports, &log).await?;
+        Self::bind_with(lan, ports, Congestion::current(), log).await
+    }
+
+    /// [`Self::bind`] with a given congestion control.
+    pub async fn bind_with(
+        lan: bool,
+        ports: MediaPorts,
+        congestion: Congestion,
+        log: Diagnostics,
+    ) -> Result<Arc<Self>> {
+        let endpoint = bind_media(lan, ports, congestion, &log).await?;
         let media = Arc::new(Self {
             endpoint: endpoint.clone(),
             lan,
@@ -472,10 +524,11 @@ impl MediaEndpoint {
         log.info(
             "moq",
             format_args!(
-                "Ponto de mídia aberto · porta UDP IPv4={} · IPv6={} · modo={}",
+                "Ponto de mídia aberto · porta UDP IPv4={} · IPv6={} · modo={} · controle={}",
                 ports.ipv4.map_or_else(|| "—".to_owned(), |p| p.to_string()),
                 ports.ipv6.map_or_else(|| "—".to_owned(), |p| p.to_string()),
                 if lan { "LAN" } else { "Internet" },
+                Congestion::current().label(),
             ),
         );
         if !lan && ports != saved {
@@ -525,6 +578,12 @@ impl MediaEndpoint {
                 .is_some_and(|conn| conn.close_reason().is_none())
         });
         links.push(conn.weak_handle());
+    }
+
+    #[cfg(test)]
+    fn connections(&self) -> Vec<Connection> {
+        let links = self.links.lock().unwrap();
+        links.iter().filter_map(WeakConnectionHandle::upgrade).collect()
     }
 
     /// The path to each friend this endpoint has an open media connection
@@ -614,11 +673,16 @@ fn better_path(candidate: &MediaPath, known: &MediaPath) -> bool {
 
 /// Binds the media endpoint on `ports`, or on free ports if they are taken
 /// (another copy of the app, or a program that grabbed the port meanwhile).
-async fn bind_media(lan: bool, ports: MediaPorts, log: &Diagnostics) -> Result<Endpoint> {
+async fn bind_media(
+    lan: bool,
+    ports: MediaPorts,
+    congestion: Congestion,
+    log: &Diagnostics,
+) -> Result<Endpoint> {
     if ports.ipv4.is_some() || ports.ipv6.is_some() {
         // A socket closed a moment ago may not be free yet: try twice.
         for attempt in 1..=2 {
-            let fixed = media_builder(lan, true)
+            let fixed = media_builder(lan, true, congestion)
                 .clear_ip_transports()
                 .bind_addr((Ipv4Addr::UNSPECIFIED, ports.ipv4.unwrap_or(0)))?
                 .bind_addr_with_opts(
@@ -640,7 +704,7 @@ async fn bind_media(lan: bool, ports: MediaPorts, log: &Diagnostics) -> Result<E
             }
         }
     }
-    let endpoint = media_builder(lan, true)
+    let endpoint = media_builder(lan, true, congestion)
         .bind()
         .await
         .context("Não foi possível abrir o ponto de mídia.")?;
@@ -2189,6 +2253,90 @@ mod tests {
             }),
             on_audio: Arc::new(|_, _| {}),
         }
+    }
+
+    #[test]
+    fn congestion_control_stays_cubic_unless_bbr3_is_asked_for() {
+        assert_eq!(Congestion::parse(None), Congestion::Cubic);
+        assert_eq!(Congestion::parse(Some("")), Congestion::Cubic);
+        assert_eq!(Congestion::parse(Some("reno")), Congestion::Cubic);
+        assert_eq!(Congestion::parse(Some("bbr3")), Congestion::Bbr3);
+        assert_eq!(Congestion::parse(Some(" BBR ")), Congestion::Bbr3);
+    }
+
+    /// noq's BBR3 once panicked on an integer overflow: frames must keep
+    /// flowing on BBR3 connections. `JANJINHA_BBR3_SECS` makes it a soak.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn video_flows_over_bbr3_connections() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-bbr3-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        init_runtime(Handle::current());
+        let secs: u64 = std::env::var("JANJINHA_BBR3_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        let bind = || {
+            MediaEndpoint::bind_with(true, MediaPorts::default(), Congestion::Bbr3, log.clone())
+        };
+        let (host, viewer) = (bind().await?, bind().await?);
+        let publisher = Publisher::start_on(
+            host.clone(),
+            Uuid::new_v4(),
+            "H264".into(),
+            1280,
+            720,
+            60,
+            false,
+            log.clone(),
+            Arc::new(|| {}),
+        )?;
+        let frames = Arc::new(AtomicU64::new(0));
+        let sub = spawn_subscriber_via(
+            viewer.clone(),
+            publisher.create_invite(4)?,
+            "Amigo".into(),
+            log.clone(),
+            Default::default(),
+            vec![VideoFormat::H264],
+            counting(&frames),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sub.conn_state() != ConnState::Connected {
+            ensure!(Instant::now() < deadline, "the viewer did not connect");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for conn in host.connections().iter().chain(&viewer.connections()) {
+            let controller = conn.congestion_state(PathId::ZERO).context("no controller")?;
+            ensure!(
+                controller.into_any().downcast::<noq_proto::congestion::Bbr3>().is_ok(),
+                "the connection does not run BBR3"
+            );
+        }
+
+        let total = secs * 60;
+        let t0 = Instant::now();
+        for i in 0..total {
+            let keyframe = i % 60 == 0;
+            let size = if keyframe { 60 * 1024 } else { 6 * 1024 };
+            publisher.push_video(VideoFormat::H264, i * 1000 / 60, keyframe, vec![7; size]);
+            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                t0 + Duration::from_micros((i + 1) * 16_666),
+            ))
+            .await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while frames.load(Relaxed) < total * 95 / 100 {
+            ensure!(
+                Instant::now() < deadline,
+                "only {} of {total} frames arrived over BBR3",
+                frames.load(Relaxed)
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        sub.stop();
+        drop(publisher);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
