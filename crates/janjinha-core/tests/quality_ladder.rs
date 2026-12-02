@@ -47,6 +47,16 @@ impl Stream {
     /// Feeds one monitor sample; the encoder keeps up with the current rung.
     fn sample(&mut self, loss: f64, rtt_ms: f64) {
         let target_fps = self.rung().2;
+        self.feed(loss, rtt_ms, target_fps);
+    }
+
+    /// Feeds one clean-network sample with the encoder producing `encoded_fps`.
+    fn encoder_at(&mut self, encoded_fps: u32) {
+        self.feed(0.0, 80.0, encoded_fps);
+    }
+
+    fn feed(&mut self, loss: f64, rtt_ms: f64, encoded_fps: u32) {
+        let target_fps = self.rung().2;
         self.now += SAMPLE_EVERY;
         self.pcc.adjust_pcc(
             self.now,
@@ -55,7 +65,7 @@ impl Stream {
                 total_viewers: 1,
                 loss_rate: Some(loss),
                 rtt_ms: Some(rtt_ms),
-                encoded_fps: Some(target_fps),
+                encoded_fps: Some(encoded_fps),
                 target_fps,
                 ..Signals::default()
             },
@@ -101,4 +111,15 @@ fn one_congestion_cut_after_internet_slow_start_keeps_1080p60() {
     stream.clean_for(Duration::from_secs(8));
 
     assert_eq!(stream.rung(), (1920, 1080, 60));
+}
+
+#[test]
+fn an_encoder_stuck_between_40_and_55_fps_drops_1080p60_to_1080p30() {
+    let mut stream = Stream::internet_1080p60();
+
+    for _ in 0..6 {
+        stream.encoder_at(45); // 12 s at 45/60 fps: above the 40 fps floor
+    }
+
+    assert_eq!(stream.rung(), (1920, 1080, 30));
 }

@@ -11,6 +11,9 @@ const MIN_VIDEO_KBPS: u32 = 420;
 const HYSTERESIS_DURATION: Duration = Duration::from_secs(10);
 const RECOVERY_STEP_DURATION: Duration = Duration::from_secs(5);
 const CRITICAL_FPS_DURATION: Duration = Duration::from_secs(30);
+/// How long the encoder may stay below its healthy frame rate (but above the
+/// floor that triggers an immediate step-down) before the ladder steps down.
+const CHOKED_FPS_DURATION: Duration = HYSTERESIS_DURATION;
 pub const INTERNET_SLOW_START_KBPS: u32 = 4_500;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -169,6 +172,7 @@ pub struct Adaptive {
     last_update: Instant,
     clean_since: Option<Instant>,
     critical_fps_since: Option<Instant>,
+    choked_since: Option<Instant>,
     prev_rtt_ms: Option<f64>,
     rtt_ewma_ms: Option<f64>,
     rtt_spike_samples: u8,
@@ -260,6 +264,7 @@ impl Adaptive {
             last_update: now,
             clean_since: None,
             critical_fps_since: None,
+            choked_since: None,
             prev_rtt_ms: None,
             rtt_ewma_ms: None,
             rtt_spike_samples: 0,
@@ -476,6 +481,13 @@ impl Adaptive {
             self.critical_fps_since = None;
             false
         };
+        let sustained_choke = if encoder_choked {
+            now.saturating_duration_since(*self.choked_since.get_or_insert(now))
+                >= CHOKED_FPS_DURATION
+        } else {
+            self.choked_since = None;
+            false
+        };
         if !stepped_up && critical_cpu_step_down && self.step + 1 < PROFILE_STEPS.len() {
             self.step += 1;
             if self.step == 2 {
@@ -486,6 +498,18 @@ impl Adaptive {
             self.clean_since = None;
             self.recovering = false;
             reason = "saturação crítica de CPU · resolução reduzida";
+        } else if !stepped_up && sustained_choke && self.step + 1 < PROFILE_STEPS.len() {
+            // Between the floor and the target (e.g. 40-55 fps of 60) the CPU
+            // lock only froze the bitrate, so the stream stayed stuck forever.
+            self.step += 1;
+            if self.step == 2 {
+                self.step = 3;
+            }
+            self.choked_since = Some(now);
+            self.pressure_samples = 0;
+            self.clean_since = None;
+            self.recovering = false;
+            reason = "encoder abaixo do alvo de FPS · perfil reduzido";
         } else if !stepped_up && (below_fps_floor || constrained) {
             self.clean_since = None;
             self.recovering = false;
