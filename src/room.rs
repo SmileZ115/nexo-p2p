@@ -1025,6 +1025,69 @@ pub(crate) fn hybrid_dns_resolver() -> iroh::dns::DnsResolver {
     iroh::dns::DnsResolver::custom(HybridDnsResolver::new())
 }
 
+/// Extra relays, comma-separated, from `JANJINHA_RELAYS` when the app was
+/// built (baked into a release for every friend) and when it runs.
+const RELAYS_VAR: &str = "JANJINHA_RELAYS";
+
+/// The relays for Internet mode: n0's public ones plus the extra ones, such
+/// as a self-hosted iroh-relay in São Paulo (n0's are in the US, Europe and
+/// Asia). Each app makes the relay with the lowest latency its home relay,
+/// and friends send to each other through their home relays, so a nearby
+/// relay helps most when everyone has it.
+pub(crate) fn internet_relays() -> RelayMode {
+    let extra = extra_relays();
+    if extra.is_empty() {
+        return RelayMode::Default;
+    }
+    let map = iroh::defaults::prod::default_relay_map();
+    for url in extra {
+        let config = iroh::RelayConfig::new(url.clone(), None);
+        map.insert(url, std::sync::Arc::new(config));
+    }
+    RelayMode::Custom(map)
+}
+
+/// The valid extra relays; invalid entries are left out (see
+/// [`invalid_extra_relays`]).
+pub(crate) fn extra_relays() -> Vec<iroh::RelayUrl> {
+    configured_relays().0
+}
+
+/// Extra relay entries that are not https URLs, to warn about.
+pub(crate) fn invalid_extra_relays() -> Vec<String> {
+    configured_relays().1
+}
+
+fn configured_relays() -> (Vec<iroh::RelayUrl>, Vec<String>) {
+    let runtime = std::env::var(RELAYS_VAR).ok();
+    parse_relays(option_env!("JANJINHA_RELAYS"), runtime.as_deref())
+}
+
+fn parse_relays(
+    built_in: Option<&str>,
+    runtime: Option<&str>,
+) -> (Vec<iroh::RelayUrl>, Vec<String>) {
+    let mut valid: Vec<iroh::RelayUrl> = Vec::new();
+    let mut invalid = Vec::new();
+    for entry in [built_in, runtime]
+        .into_iter()
+        .flatten()
+        .flat_map(|list| list.split([',', ';', ' ', '\n']))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        match entry.parse::<iroh::RelayUrl>() {
+            Ok(url) if entry.starts_with("https://") => {
+                if !valid.contains(&url) {
+                    valid.push(url);
+                }
+            }
+            _ => invalid.push(entry.to_owned()),
+        }
+    }
+    (valid, invalid)
+}
+
 async fn dial(
     endpoint: &Endpoint,
     address: &mut EndpointAddr,
@@ -1097,7 +1160,7 @@ async fn bind(lan: bool, owner: Option<&RoomOwner>, log: &Diagnostics) -> Result
             .relay_mode(if lan {
                 RelayMode::Disabled
             } else {
-                RelayMode::Default
+                internet_relays()
             });
         if lan {
             // A LAN-only room has no use for a router port open to the Internet.
@@ -1494,6 +1557,30 @@ mod tests {
             "https://use1-1.relay.n0.iroh.link./".parse()?
         )));
         Ok(())
+    }
+
+    #[test]
+    fn extra_relays_add_built_in_and_runtime_urls_once() -> Result<()> {
+        let runtime = " https://sp.relay.example.com, https://rj.relay.example.com ;relay.example";
+        let (valid, invalid) = parse_relays(Some("https://sp.relay.example.com"), Some(runtime));
+        let expected: Vec<iroh::RelayUrl> = vec![
+            "https://sp.relay.example.com".parse()?,
+            "https://rj.relay.example.com".parse()?,
+        ];
+        assert_eq!(valid, expected);
+        assert_eq!(invalid, vec!["relay.example".to_owned()]);
+        assert_eq!(parse_relays(None, None), (Vec::new(), Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn extra_relays_join_n0s_relays() {
+        let map = iroh::defaults::prod::default_relay_map();
+        let url: iroh::RelayUrl = "https://sp.relay.example.com".parse().unwrap();
+        let config = iroh::RelayConfig::new(url.clone(), None);
+        map.insert(url.clone(), std::sync::Arc::new(config));
+        assert!(map.contains(&url));
+        assert_eq!(map.len(), iroh::defaults::prod::default_relay_map().len() + 1);
     }
 
     #[test]

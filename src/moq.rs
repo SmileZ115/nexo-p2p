@@ -377,7 +377,7 @@ fn media_builder(lan: bool, accept_alpn: bool, congestion: Congestion) -> iroh::
         .relay_mode(if lan {
             RelayMode::Disabled
         } else {
-            RelayMode::Default
+            crate::room::internet_relays()
         });
     if lan {
         // A LAN-only session has no use for a router port open to the Internet.

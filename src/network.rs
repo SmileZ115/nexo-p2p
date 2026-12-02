@@ -30,6 +30,17 @@ pub fn facts() -> Option<NetFacts> {
 /// Opens the Internet media endpoint and follows its network probe for as
 /// long as the app runs, logging whenever the verdict changes.
 pub async fn watch(log: Diagnostics) {
+    let extra = crate::room::extra_relays();
+    if !extra.is_empty() {
+        let urls: Vec<_> = extra.iter().map(ToString::to_string).collect();
+        log.info("rede", format_args!("Relays extras · {}", urls.join(", ")));
+    }
+    for entry in crate::room::invalid_extra_relays() {
+        log.warn(
+            "rede",
+            format_args!("Relay extra ignorado (use https://…) · {entry}"),
+        );
+    }
     let media = match MediaEndpoint::shared(false, &log).await {
         Ok(media) => media,
         Err(err) => {

@@ -156,7 +156,7 @@ pub async fn bind(key: SecretKey, lan: bool) -> Result<Endpoint> {
         .relay_mode(if lan {
             iroh::RelayMode::Disabled
         } else {
-            iroh::RelayMode::Default
+            crate::room::internet_relays()
         })
         .transport_config(
             iroh::endpoint::QuicTransportConfig::builder()
