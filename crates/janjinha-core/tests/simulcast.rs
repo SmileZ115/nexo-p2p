@@ -1,0 +1,603 @@
+//! Simulcast: a broadcast encodes a top track (the adaptive ladder) and, only
+//! while some viewer needs it, a low track that stays at 60 fps. Each viewer
+//! receives the track its path carries, so one friend on a slow relay no
+//! longer drags four direct friends down to 270p, and each track's bitrate
+//! still follows its own worst viewer (invariant 15, per track).
+//!
+//! The room below replays telemetry the way the sender sees it: once a
+//! second each viewer reports the frames it lost on the track it receives.
+
+use std::time::{Duration, Instant};
+
+use janjinha_core::{
+    preset::{PRESETS, Preset},
+    quality::{Adaptive, Signals},
+    route::Route,
+    simulcast::{Allocator, LOW_MAX_KBPS, LowEncoder, Track, ViewerReport, low_controller},
+};
+
+/// Bitrate of the top track in these rooms: 1080p60 at Internet slow-start.
+const TOP_KBPS: u32 = 4_500;
+/// Lowest bitrate a track is ever encoded at (`quality`'s minimum).
+const MIN_KBPS: u32 = 420;
+
+struct Viewer {
+    name: &'static str,
+    path_kbps: u32,
+    route: Route,
+    /// Frame loss in the viewer's latest report.
+    loss: f64,
+}
+
+/// A broadcast and its viewers, one telemetry report per viewer per second.
+struct Room {
+    allocator: Allocator<&'static str>,
+    now: Instant,
+    top_kbps: u32,
+    low_kbps: u32,
+    viewers: Vec<Viewer>,
+    /// The sender estimates each path's capacity (congestion window over
+    /// round-trip time) and the estimate is exact.
+    measures_capacity: bool,
+    /// The sender starts and stops the low encoder as the allocator says,
+    /// and it is running by the next report.
+    runs_low_encoder: bool,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self {
+            allocator: Allocator::new(),
+            now: Instant::now(),
+            top_kbps: TOP_KBPS,
+            low_kbps: MIN_KBPS,
+            viewers: Vec::new(),
+            measures_capacity: false,
+            runs_low_encoder: true,
+        }
+    }
+
+    fn join(&mut self, name: &'static str, path_kbps: u32, route: Route) {
+        self.viewers.push(Viewer {
+            name,
+            path_kbps,
+            route,
+            loss: 0.0,
+        });
+    }
+
+    fn viewer(&mut self, name: &'static str) -> &mut Viewer {
+        self.viewers
+            .iter_mut()
+            .find(|viewer| viewer.name == name)
+            .expect("viewer in the room")
+    }
+
+    fn leave(&mut self, name: &'static str) {
+        self.viewers.retain(|viewer| viewer.name != name);
+        self.allocator.leave(self.now, &name);
+    }
+
+    fn track(&self, name: &'static str) -> Track {
+        self.allocator.track(&name)
+    }
+
+    fn bitrate(&self, track: Track) -> u32 {
+        match track {
+            Track::Top => self.top_kbps,
+            Track::Low => self.low_kbps,
+        }
+    }
+
+    /// One second passes and every viewer reports. A path narrower than the
+    /// track it receives cuts the tail of every GOP: the viewer loses that
+    /// share of the frames and receives what the path carries.
+    fn second(&mut self) {
+        self.now += Duration::from_secs(1);
+        for index in 0..self.viewers.len() {
+            let (name, path_kbps, route) = {
+                let viewer = &self.viewers[index];
+                (viewer.name, viewer.path_kbps, viewer.route)
+            };
+            let sent = self.bitrate(self.allocator.track(&name));
+            let loss = (1.0 - f64::from(path_kbps) / f64::from(sent)).max(0.0);
+            self.viewers[index].loss = loss;
+            let report = ViewerReport {
+                route,
+                loss: Some(loss),
+                delivered_kbps: Some(path_kbps.min(sent)),
+                capacity_kbps: self.measures_capacity.then_some(path_kbps),
+            };
+            self.allocator.report(self.now, name, report, self.top_kbps);
+        }
+        if self.runs_low_encoder {
+            match self.allocator.low_encoder(self.now) {
+                LowEncoder::Start => {
+                    self.low_kbps = self.allocator.low_start_kbps().max(MIN_KBPS);
+                    self.allocator.low_started(self.now);
+                }
+                LowEncoder::Stop => self.allocator.low_stopped(self.now),
+                LowEncoder::Off | LowEncoder::Keep => {}
+            }
+        }
+    }
+
+    fn seconds(&mut self, count: u64) {
+        for _ in 0..count {
+            self.second();
+        }
+    }
+
+    /// Loss that drives `track`'s encoder: its worst viewer's.
+    fn loss_on(&self, track: Track) -> Option<f64> {
+        let losses = self
+            .viewers
+            .iter()
+            .map(|viewer| (&viewer.name, viewer.loss));
+        self.allocator.track_loss(self.now, track, losses)
+    }
+}
+
+/// The call that motivated simulcast: four friends on direct paths and one
+/// on a slow relay.
+fn four_direct_and_one_relayed() -> Room {
+    let mut room = Room::new();
+    for name in ["ana", "bia", "caio", "duda"] {
+        room.join(name, 6_000, Route::Direct);
+    }
+    room.join("eli", 500, Route::Relay);
+    room
+}
+
+#[test]
+fn a_viewer_on_a_slow_relay_moves_to_the_low_track_and_four_direct_viewers_stay_on_top() {
+    let mut room = four_direct_and_one_relayed();
+
+    room.seconds(3);
+
+    for name in ["ana", "bia", "caio", "duda"] {
+        assert_eq!(room.track(name), Track::Top, "{name}");
+    }
+    assert_eq!(room.track("eli"), Track::Low);
+    assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Keep);
+}
+
+#[test]
+fn until_the_low_encoder_runs_the_viewer_that_needs_it_stays_on_top() {
+    let mut room = four_direct_and_one_relayed();
+    room.runs_low_encoder = false;
+
+    room.seconds(2);
+
+    assert_eq!(room.allocator.wanted(&"eli"), Track::Low);
+    assert_eq!(room.track("eli"), Track::Top);
+    assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Start);
+
+    room.allocator.low_started(room.now);
+
+    assert_eq!(room.track("eli"), Track::Low);
+    assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Keep);
+}
+
+#[test]
+fn nobody_needing_the_low_track_leaves_the_low_encoder_off() {
+    let mut room = Room::new();
+    for name in ["ana", "bia", "caio"] {
+        room.join(name, 6_000, Route::Direct);
+    }
+
+    room.seconds(30);
+
+    assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Off);
+    assert_eq!(room.track("ana"), Track::Top);
+}
+
+#[test]
+fn each_encoder_hears_only_the_loss_its_own_viewers_saw_on_its_track() {
+    let mut room = four_direct_and_one_relayed();
+    room.measures_capacity = true;
+
+    for second in 1..=60 {
+        room.second();
+        // Eli's first report shows 89% loss on the top track: it moves eli to
+        // the low track and must not reach the top's controller, nor the low
+        // one, which did not send those frames.
+        assert_eq!(room.loss_on(Track::Top), Some(0.0), "top after {second} s");
+        assert_eq!(
+            room.loss_on(Track::Low).unwrap_or(0.0),
+            0.0,
+            "low after {second} s"
+        );
+    }
+    assert_eq!(room.track("eli"), Track::Low);
+}
+
+#[test]
+fn the_low_encoder_hears_its_viewer_once_it_receives_the_low_track() {
+    let mut room = four_direct_and_one_relayed();
+    room.measures_capacity = true;
+    room.viewer("eli").path_kbps = 300; // narrower than the lowest bitrate
+
+    room.seconds(10);
+
+    let loss = room
+        .loss_on(Track::Low)
+        .expect("eli counts for the low track");
+    assert!(
+        (loss - (1.0 - 300.0 / 420.0)).abs() < 1e-9,
+        "low loss {loss}"
+    );
+    assert_eq!(room.loss_on(Track::Top), Some(0.0));
+}
+
+#[test]
+fn a_viewer_waiting_for_the_low_encoder_does_not_drag_the_top_track_down() {
+    let mut room = four_direct_and_one_relayed();
+    room.runs_low_encoder = false;
+
+    for second in 1..=4 {
+        room.second();
+        assert_eq!(room.track("eli"), Track::Top);
+        assert_eq!(room.loss_on(Track::Top), Some(0.0), "after {second} s");
+    }
+}
+
+#[test]
+fn if_the_low_encoder_never_starts_the_waiting_viewer_counts_for_top_again() {
+    let mut room = four_direct_and_one_relayed();
+    room.runs_low_encoder = false;
+
+    room.seconds(10);
+
+    // Eli still receives the top track: hiding its loss for good would leave
+    // it stuttering at 5 fps with nobody adapting to it.
+    let loss = room.loss_on(Track::Top).expect("top loss");
+    assert!(loss > 0.8, "top loss {loss}");
+}
+
+#[test]
+fn a_viewer_alone_on_a_slow_path_stays_on_top_and_needs_no_low_encoder() {
+    let mut room = Room::new();
+    room.join("eli", 500, Route::Relay);
+
+    room.seconds(30);
+
+    // The top track's controller lowers its bitrate for eli, as without
+    // simulcast: a second encoder would serve nobody else.
+    assert_eq!(room.track("eli"), Track::Top);
+    assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Off);
+    assert!(room.loss_on(Track::Top).is_some_and(|loss| loss > 0.8));
+}
+
+#[test]
+fn viewers_who_all_lose_frames_stay_on_top_for_its_controller_to_cut() {
+    // Too high a bitrate for everyone, or a full upload: nobody carries the
+    // top track, so it is the track that must shrink.
+    let mut room = Room::new();
+    for name in ["ana", "bia", "caio"] {
+        room.join(name, 3_000, Route::Direct);
+    }
+
+    room.seconds(30);
+
+    for name in ["ana", "bia", "caio"] {
+        assert_eq!(room.track(name), Track::Top, "{name}");
+    }
+    assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Off);
+}
+
+#[test]
+fn a_viewer_slightly_short_of_the_top_bitrate_shares_the_top_track() {
+    // 4 Mb/s against 4.5 Mb/s: one cut of the top's bitrate fixes it, which
+    // costs the others far less than 540p would cost her.
+    let mut room = four_direct_and_one_relayed();
+    room.viewer("ana").path_kbps = 4_000;
+    room.measures_capacity = true;
+
+    room.seconds(10);
+
+    assert_eq!(room.track("ana"), Track::Top);
+    let loss = room.loss_on(Track::Top).expect("top loss");
+    assert!(
+        (loss - (1.0 - 4_000.0 / 4_500.0)).abs() < 1e-9,
+        "top loss {loss}"
+    );
+}
+
+#[test]
+fn a_recovered_viewer_moves_back_to_top_only_after_10_s_of_good_health() {
+    let mut room = four_direct_and_one_relayed();
+    room.measures_capacity = true;
+    room.seconds(10);
+    assert_eq!(room.track("eli"), Track::Low);
+
+    room.viewer("eli").path_kbps = 6_000;
+    for second in 1..=10 {
+        room.second();
+        assert_eq!(room.track("eli"), Track::Low, "moved up after {second} s");
+    }
+    room.second();
+
+    assert_eq!(room.track("eli"), Track::Top);
+}
+
+#[test]
+fn a_viewer_moves_up_only_once_the_top_track_fits_in_80_percent_of_its_estimate() {
+    let mut room = four_direct_and_one_relayed();
+    room.measures_capacity = true;
+    room.seconds(10);
+
+    // 80% of 5 Mb/s is 4 Mb/s, short of the 4.5 Mb/s top track: encoders
+    // overshoot their target in bursts, and the estimate is noisy.
+    room.viewer("eli").path_kbps = 5_000;
+    room.seconds(60);
+    assert_eq!(room.track("eli"), Track::Low);
+
+    room.viewer("eli").path_kbps = 5_700;
+    room.seconds(11);
+    assert_eq!(room.track("eli"), Track::Top);
+}
+
+#[test]
+fn a_viewer_whose_path_narrows_moves_down_at_once() {
+    let mut room = four_direct_and_one_relayed();
+    room.measures_capacity = true;
+    room.seconds(10);
+    assert_eq!(room.track("ana"), Track::Top);
+
+    room.viewer("ana").path_kbps = 1_000;
+    room.second();
+
+    assert_eq!(room.track("ana"), Track::Low);
+}
+
+#[test]
+fn a_low_estimate_alone_does_not_move_down_a_viewer_that_loses_nothing() {
+    // A still screen: the encoder sends a fraction of its target and the
+    // congestion window, which only grows when the sender has data to
+    // send, says the path is narrow. Only lost frames prove it.
+    let mut room = four_direct_and_one_relayed();
+    room.measures_capacity = true;
+    room.seconds(10);
+
+    let still = ViewerReport {
+        route: Route::Direct,
+        loss: Some(0.0),
+        delivered_kbps: Some(300),
+        capacity_kbps: Some(900),
+    };
+    room.allocator.report(room.now, "ana", still, TOP_KBPS);
+
+    assert_eq!(room.track("ana"), Track::Top);
+}
+
+/// Seconds at which `name` moved up to the top track during `seconds`.
+fn moves_up(room: &mut Room, name: &'static str, seconds: u64) -> Vec<u64> {
+    let mut moves = Vec::new();
+    let mut previous = room.allocator.wanted(&name);
+    for second in 1..=seconds {
+        room.second();
+        let wanted = room.allocator.wanted(&name);
+        if previous == Track::Low && wanted == Track::Top {
+            moves.push(second);
+        }
+        previous = wanted;
+    }
+    moves
+}
+
+#[test]
+fn without_an_estimate_a_viewer_retries_the_top_track_less_and_less_often() {
+    // Nothing tells the sender what eli's relay could carry, so moving up is
+    // the probe; it fails every time on 0.5 Mb/s.
+    let mut room = four_direct_and_one_relayed();
+
+    let moves = moves_up(&mut room, "eli", 600);
+
+    // After 10 s, then 1, 2 and 4 min apart: four tries in ten minutes,
+    // not one every 12 s.
+    assert_eq!(moves.len(), 4, "moved up at {moves:?} s");
+    let gaps: Vec<u64> = moves.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(
+        gaps.windows(2).all(|pair| pair[1] > pair[0]),
+        "gaps {gaps:?}"
+    );
+    assert!(gaps[0] >= 60, "gaps {gaps:?}");
+}
+
+#[test]
+fn a_failed_move_up_never_reaches_the_top_tracks_controller() {
+    let mut room = four_direct_and_one_relayed();
+
+    for second in 1..=600 {
+        room.second();
+        assert_eq!(room.loss_on(Track::Top), Some(0.0), "after {second} s");
+    }
+}
+
+#[test]
+fn a_route_switch_forgets_the_failed_moves_up_of_the_old_path() {
+    // Same five minutes in both rooms: eli's tries fail on the relay and
+    // its next one is minutes away.
+    let mut stays_relayed = four_direct_and_one_relayed();
+    let mut goes_direct = four_direct_and_one_relayed();
+    stays_relayed.seconds(300);
+    goes_direct.seconds(300);
+
+    stays_relayed.viewer("eli").path_kbps = 6_000;
+    goes_direct.viewer("eli").path_kbps = 6_000;
+    goes_direct.viewer("eli").route = Route::Direct;
+    stays_relayed.seconds(11);
+    goes_direct.seconds(11);
+
+    assert_eq!(goes_direct.track("eli"), Track::Top);
+    assert_eq!(stays_relayed.track("eli"), Track::Low);
+}
+
+#[test]
+fn the_low_encoder_stops_after_2_minutes_with_nobody_on_it() {
+    let mut room = four_direct_and_one_relayed();
+    room.measures_capacity = true;
+    room.seconds(10);
+    room.leave("eli");
+    room.runs_low_encoder = false;
+
+    for second in 1..=119 {
+        room.second();
+        assert_eq!(
+            room.allocator.low_encoder(room.now),
+            LowEncoder::Keep,
+            "after {second} s"
+        );
+    }
+    room.second();
+    assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Stop);
+
+    room.allocator.low_stopped(room.now);
+    assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Off);
+}
+
+#[test]
+fn a_viewer_that_needs_the_low_track_again_within_2_minutes_gets_it_at_once() {
+    let mut room = four_direct_and_one_relayed();
+    room.measures_capacity = true;
+    room.seconds(10);
+    room.viewer("eli").path_kbps = 6_000;
+    room.seconds(11);
+    assert_eq!(room.track("eli"), Track::Top);
+
+    room.seconds(60);
+    room.viewer("eli").path_kbps = 500;
+    room.second();
+
+    assert_eq!(room.track("eli"), Track::Low);
+}
+
+#[test]
+fn the_low_encoder_starts_at_what_its_viewer_received_and_at_most_2_5_mbps() {
+    let mut room = four_direct_and_one_relayed();
+    room.runs_low_encoder = false;
+    room.second();
+    // 80% of the 0.5 Mb/s eli received while losing frames on top.
+    assert_eq!(room.allocator.low_start_kbps(), 400);
+
+    let mut room = Room::new();
+    room.top_kbps = 8_000;
+    room.runs_low_encoder = false;
+    room.join("ana", 20_000, Route::Direct);
+    room.join("bia", 5_000, Route::Direct);
+    room.second();
+    assert_eq!(room.allocator.wanted(&"bia"), Track::Low);
+    assert_eq!(room.allocator.low_start_kbps(), 2_500);
+}
+
+#[test]
+fn a_viewer_that_stopped_reporting_does_not_count_as_carrying_top() {
+    let mut room = Room::new();
+    room.join("ana", 6_000, Route::Direct);
+    room.second();
+    room.viewers.clear(); // ana's telemetry stalls for 10 s
+    room.seconds(10);
+    room.join("eli", 500, Route::Relay);
+
+    room.seconds(20);
+
+    assert_eq!(room.track("eli"), Track::Top);
+    assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Off);
+}
+
+/// The low track's encoder and its bitrate controller, driven the way
+/// `Broadcast::monitor` drives the top one: a sample every 2 s from a single
+/// viewer, on a path that cuts the tail of every GOP it cannot carry.
+struct LowTrack {
+    pcc: Adaptive,
+    nominal: Preset,
+    encoding: Preset,
+    now: Instant,
+}
+
+impl LowTrack {
+    fn start_at(kbps: u32) -> Self {
+        let nominal = PRESETS
+            .iter()
+            .copied()
+            .find(|preset| preset.id == "1080p60")
+            .expect("1080p60 preset");
+        let now = Instant::now();
+        let pcc = low_controller(Some(100_000), kbps, now);
+        Self {
+            encoding: pcc.profile(nominal),
+            pcc,
+            nominal,
+            now,
+        }
+    }
+
+    fn rung(&self) -> (u32, u32, u32) {
+        (self.encoding.width, self.encoding.height, self.encoding.fps)
+    }
+
+    fn sample(&mut self, path_kbps: u32) {
+        let fps = self.encoding.fps;
+        let loss = (1.0 - f64::from(path_kbps) / f64::from(self.pcc.target_kbps)).max(0.0);
+        self.now += Duration::from_secs(2);
+        let change = self.pcc.adjust_pcc(
+            self.now,
+            Signals {
+                viewers: 1,
+                total_viewers: 1,
+                loss_rate: Some(loss),
+                rtt_ms: Some(80.0),
+                capture_fps: Some(fps),
+                encoded_fps: Some(fps),
+                target_fps: fps,
+                ..Signals::default()
+            },
+        );
+        if change.is_some() {
+            self.encoding = self.pcc.profile(self.nominal);
+        }
+    }
+}
+
+#[test]
+fn the_low_track_starts_on_the_rung_its_start_bitrate_keeps() {
+    assert_eq!(LowTrack::start_at(400).rung(), (480, 270, 60));
+    assert_eq!(LowTrack::start_at(1_000).rung(), (640, 360, 60));
+    assert_eq!(LowTrack::start_at(1_400).rung(), (960, 540, 60));
+    assert_eq!(LowTrack::start_at(6_000).rung(), (960, 540, 60));
+    assert_eq!(LowTrack::start_at(6_000).pcc.target_kbps, LOW_MAX_KBPS);
+}
+
+#[test]
+fn the_low_track_climbs_to_540p60_and_no_higher() {
+    let mut low = LowTrack::start_at(400);
+
+    for second in (2..=600).step_by(2) {
+        low.sample(50_000);
+        let (_, height, fps) = low.rung();
+        assert!(height <= 540, "{height}p after {second} s");
+        assert_eq!(fps, 60, "after {second} s");
+        assert!(
+            low.pcc.target_kbps <= LOW_MAX_KBPS,
+            "{} kb/s",
+            low.pcc.target_kbps
+        );
+    }
+
+    assert_eq!(low.rung(), (960, 540, 60));
+    assert_eq!(low.pcc.target_kbps, LOW_MAX_KBPS);
+}
+
+#[test]
+fn the_network_never_takes_the_low_tracks_60_fps() {
+    // A path narrower than the lowest bitrate: only resolution gives way.
+    let mut low = LowTrack::start_at(1_400);
+
+    for second in (2..=300).step_by(2) {
+        low.sample(200);
+        assert_eq!(low.rung().2, 60, "after {second} s");
+    }
+
+    assert_eq!(low.rung(), (480, 270, 60));
+}

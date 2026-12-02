@@ -14,3 +14,4 @@ pub mod playback;
 pub mod preset;
 pub mod quality;
 pub mod route;
+pub mod simulcast;
