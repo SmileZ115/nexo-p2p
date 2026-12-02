@@ -148,17 +148,18 @@ impl Quality {
         };
         let budget = video_budget(upload, parallel);
         let encoder_fps = encoder_fps / parallel.max(1) as u32;
-        // Keep full HD when the encoder can sustain 30 fps with headroom.
+        // Frame rate first, as in the ladder: this profile is also the highest
+        // the ladder may reach, so a 30 fps start would cap the whole
+        // broadcast at 30 fps. Resolution for the upload is the ladder's job.
         let (id, width, height, fps, kbps) = match (encoder_fps, budget) {
             (165.., 15_000..) => ("1440p60", 2560, 1440, 60, 15_000),
             // The benchmark already measures a full 1080p pipeline. About 20% of
             // headroom above the target is sufficient; requiring 85 fps made a
             // measured 73 fps machine fall back to 720p despite ample upload.
-            (72.., 7_800..) => ("1080p60", 1920, 1080, 60, 8_000),
-            (37.., 3_800..) => ("1080p30", 1920, 1080, 30, 6_500),
-            (42.., 3_700..) => ("720p60", 1280, 720, 60, 5_200),
-            (27.., 2_100..) => ("720p30", 1280, 720, 30, 3_200),
-            (18.., 1_000..) => ("480p30", 854, 480, 30, 1_600),
+            (72.., 4_500..) => ("1080p60", 1920, 1080, 60, 8_000),
+            // 720p60 is 45% of 1080p60's pixels, and the ladder steps down
+            // to 540p60 (25%) if even that is too much.
+            (18.., 1_000..) => ("720p60", 1280, 720, 60, 5_200),
             _ => ("360p30", 640, 360, 30, 900),
         };
         Preset {
@@ -865,7 +866,7 @@ mod tests {
         assert_eq!((original.width, original.fps), (1920, 60));
         assert_eq!(
             (quality.initial(48, 1).width, quality.initial(48, 1).fps),
-            (1920, 30)
+            (1280, 60)
         );
         let mut controller = Adaptive::new(quality, original.kbps, Instant::now());
         for _ in 0..4 {
