@@ -49,14 +49,20 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Instalar dependências de build e runtime GStreamer
+      - name: Instalar dependências de build e runtime GStreamer e Rust estável
         run: |
           set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          # Disposable container: without fsync dpkg unpacks much faster.
+          echo force-unsafe-io > /etc/dpkg/dpkg.cfg.d/ci-unsafe-io
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          apt-get install -y --no-install-recommends ca-certificates curl
+          # Rust downloads and installs while apt installs everything else.
+          (curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal) > /tmp/rustup.log 2>&1 &
+          rustup_pid=$!
+          apt-get install -y --no-install-recommends \
             build-essential \
-            ca-certificates \
-            curl \
             git \
             glib-networking \
             gstreamer1.0-pipewire \
