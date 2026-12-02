@@ -51,3 +51,25 @@ impl VideoCodec {
         }
     }
 }
+
+/// Encoders this machine offers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Encoders {
+    /// A hardware H.264 encoder may be used (allowed in the settings and present).
+    pub gpu: bool,
+    /// The OpenH264 software encoder is installed.
+    pub openh264: bool,
+}
+
+/// Codecs to try for `preference`, best first. The broadcast and the startup
+/// benchmark both take the first one that works, so the benchmark always
+/// measures the codec that will be streamed.
+pub fn candidates(preference: VideoEncoder, available: Encoders) -> Vec<VideoCodec> {
+    match preference {
+        VideoEncoder::Vp8 => vec![VideoCodec::Vp8],
+        VideoEncoder::OpenH264 => vec![VideoCodec::OpenH264],
+        VideoEncoder::Automatic if available.gpu => vec![VideoCodec::H264Gpu, VideoCodec::Vp8],
+        VideoEncoder::Automatic if available.openh264 => vec![VideoCodec::OpenH264],
+        VideoEncoder::Automatic => vec![VideoCodec::Vp8],
+    }
+}

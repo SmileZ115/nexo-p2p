@@ -43,7 +43,7 @@ const ENCODER_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub use janjinha_core::preset::{PRESETS, Preset};
 
-use janjinha_core::codec::VideoCodec as Codec;
+use janjinha_core::codec::{self, Encoders, VideoCodec as Codec};
 
 /// GStreamer side of a codec: live bitrate changes on its encoder element.
 trait EncoderBitrate {
@@ -321,19 +321,16 @@ impl Broadcast {
         let test = matches!(capture.display.target, Target::Test);
         let threads =
             (thread::available_parallelism().map_or(2, usize::from) / options.parallel).max(1);
-        let gpu = !test
-            && options.encoder == VideoEncoder::Automatic
-            && options.hardware
-            && !hardware_encoders(PRESETS[1]).is_empty();
-        let codec = if options.encoder == VideoEncoder::OpenH264
-            || (options.encoder == VideoEncoder::Automatic
-                && !gpu
-                && gst::ElementFactory::find("openh264enc").is_some())
-        {
-            Codec::OpenH264
-        } else {
-            Codec::Vp8
-        };
+        let candidates = codec::candidates(
+            options.encoder,
+            Encoders {
+                gpu: !test && options.hardware && !hardware_encoders(PRESETS[1]).is_empty(),
+                openh264: gst::ElementFactory::find("openh264enc").is_some(),
+            },
+        );
+        // Hardware H.264 first when offered; `codec` is the software fallback.
+        let gpu = candidates.first() == Some(&Codec::H264Gpu);
+        let codec = *candidates.last().context("Nenhum codificador de vídeo disponível.")?;
         let requested = |codec: Codec| {
             let measured = options
                 .performance
@@ -1314,20 +1311,26 @@ pub(crate) fn is_video_keyframe(buffer: &gst::BufferRef) -> bool {
 
 pub fn test_performance(encoder: VideoEncoder, hardware: bool) -> Result<Performance> {
     let threads = thread::available_parallelism().map_or(2, usize::from);
-    let (codec, encoder_fps) = match encoder {
-        VideoEncoder::OpenH264 => (Codec::OpenH264, benchmark(Codec::OpenH264, threads)?),
-        VideoEncoder::Automatic if hardware => match benchmark(Codec::H264Gpu, threads) {
-            Ok(fps) => (Codec::H264Gpu, fps),
-            Err(_) => (Codec::Vp8, benchmark(Codec::Vp8, threads)?),
-        },
-        _ => (Codec::Vp8, benchmark(Codec::Vp8, threads)?),
+    let available = Encoders {
+        gpu: hardware,
+        openh264: gst::ElementFactory::find("openh264enc").is_some(),
     };
-    Ok(Performance {
-        upload_kbps: None,
-        threads,
-        encoder: codec.label().into(),
-        encoder_fps,
-    })
+    // Measure the codec Broadcast::start will stream: the first that works.
+    let mut failure = None;
+    for codec in codec::candidates(encoder, available) {
+        match benchmark(codec, threads) {
+            Ok(encoder_fps) => {
+                return Ok(Performance {
+                    upload_kbps: None,
+                    threads,
+                    encoder: codec.label().into(),
+                    encoder_fps,
+                });
+            }
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(failure.unwrap_or_else(|| anyhow!("Nenhum codificador de vídeo disponível.")))
 }
 
 fn benchmark(codec: Codec, threads: usize) -> Result<u32> {
@@ -1478,6 +1481,28 @@ fn hardware_encoders(preset: Preset) -> Vec<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn automatic_benchmark_without_a_gpu_measures_the_codec_the_broadcast_streams() -> Result<()>
+    {
+        gst::init()?;
+        if gst::ElementFactory::find("vp8enc").is_none() {
+            eprintln!("skipping: no software encoder (vp8enc) installed");
+            return Ok(());
+        }
+        // Broadcast::start streams OpenH264 in Automatic mode without a GPU
+        // whenever it is installed, and VP8 otherwise.
+        let streamed = if gst::ElementFactory::find("openh264enc").is_some() {
+            Codec::OpenH264
+        } else {
+            Codec::Vp8
+        };
+
+        let report = test_performance(VideoEncoder::Automatic, false)?;
+
+        assert_eq!(report.encoder, streamed.label());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn h264parse_keyframes_flow_through_moq() -> Result<()> {
