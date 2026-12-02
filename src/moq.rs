@@ -32,6 +32,8 @@ const FLAG_KEYFRAME: u8 = 1 << 0;
 const MAX_CONTROL_BYTES: usize = 64 * 1024;
 const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 const GOP_WRITE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// How long a video sender waits for stream credit before dropping the GOP.
+const GOP_OPEN_TIMEOUT: Duration = GOP_WRITE_TIMEOUT;
 const AUDIO_GROUP_FRAMES: usize = 5;
 /// Uni streams a peer may keep open towards this endpoint. Audio opens one per
 /// 100 ms group and video one per GOP, and a stream's credit only returns once
@@ -797,8 +799,8 @@ impl Publisher {
                 if let Ok(mut t) = peer.telemetry.try_lock() {
                     t.sent_groups_local += 1;
                 }
-                match conn.open_uni().await {
-                    Ok(mut stream) => {
+                match timeout(GOP_OPEN_TIMEOUT, conn.open_uni()).await {
+                    Ok(Ok(mut stream)) => {
                         let _ = stream.set_priority(VIDEO_PRIORITY);
                         if write_uni_header(&mut stream, TRACK_VIDEO, frame.group_id)
                             .await
@@ -810,7 +812,18 @@ impl Publisher {
                             continue;
                         }
                     }
-                    Err(_) => break,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        // No stream credit: the viewer's backlog is not draining.
+                        // Drop this GOP like a write timeout instead of blocking
+                        // every later frame behind it.
+                        if let Ok(mut t) = peer.telemetry.try_lock() {
+                            t.lost_groups_local += 1;
+                        }
+                        skip_until_keyframe = true;
+                        (kf_trigger)();
+                        continue;
+                    }
                 }
             }
             let Some((group_id, stream)) = current.as_mut() else {
@@ -1280,6 +1293,71 @@ mod tests {
             write_uni_header(&mut stream, TRACK_AUDIO, group).await?;
             stream.finish()?;
         }
+        Ok(())
+    }
+
+    fn test_peer() -> Arc<PeerInvite> {
+        let (stop, _) = watch::channel(false);
+        Arc::new(PeerInvite {
+            id: Uuid::new_v4(),
+            token: Uuid::new_v4(),
+            created: Instant::now(),
+            nick: Mutex::new(None),
+            state: AtomicU8::new(ConnState::Connected as u8),
+            ended_at: Mutex::new(None),
+            telemetry: Mutex::new(PeerTelemetry::default()),
+            video_tx: Mutex::new(None),
+            audio_tx: Mutex::new(None),
+            stop,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_video_sender_without_stream_credit_drops_the_gop_instead_of_hanging() -> Result<()> {
+        // A viewer that grants a single uni stream and never reads it.
+        let transport = QuicTransportConfig::builder()
+            .max_concurrent_uni_streams(VarInt::from_u32(1))
+            .build();
+        let viewer = Endpoint::builder(presets::Minimal)
+            .transport_config(transport)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let (_publisher, conn, _viewer_conn) = publisher_connection_to(&viewer).await?;
+        let peer = test_peer();
+        let keyframe_requests = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel(64);
+        let sender = tokio::spawn({
+            let (peer, requests) = (peer.clone(), keyframe_requests.clone());
+            let mut stop = peer.stop.subscribe();
+            async move {
+                let request: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    requests.fetch_add(1, Relaxed);
+                });
+                Publisher::run_video_sender(conn, rx, peer, request, &mut stop).await;
+            }
+        });
+
+        for group_id in 0..3u64 {
+            for object_id in 0..3u32 {
+                tx.send(MediaFrame {
+                    track: TRACK_VIDEO,
+                    group_id,
+                    object_id,
+                    pts_ms: group_id * 1000 + u64::from(object_id) * 16,
+                    keyframe: object_id == 0,
+                    payload: Arc::from(vec![0u8; 1_000]),
+                })
+                .await?;
+            }
+        }
+        drop(tx);
+
+        timeout(Duration::from_secs(15), sender)
+            .await
+            .context("the video sender hung waiting for stream credit")??;
+        assert!(peer.telemetry.lock().unwrap().lost_groups_local >= 1);
+        assert!(keyframe_requests.load(Relaxed) >= 1);
         Ok(())
     }
 
