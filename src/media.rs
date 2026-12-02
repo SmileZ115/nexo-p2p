@@ -12,6 +12,8 @@ use gst::prelude::*;
 use serde::Serialize;
 use uuid::Uuid;
 
+use janjinha_core::keyframe::{KeyframePacer, Request as KeyframeRequest};
+
 use crate::{
     audio,
     capture::{self, Capture, CaptureSource},
@@ -34,6 +36,9 @@ pub fn set_saved_turn(value: Option<String>) {
 }
 
 pub const MAX_PEERS: usize = 8;
+/// At most one forced keyframe per broadcast per interval, however many
+/// viewers ask (every encoder already emits one per GOP of `fps` frames).
+const MIN_FORCED_KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
 const ENCODER_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub use janjinha_core::preset::{PRESETS, Preset};
@@ -86,7 +91,6 @@ pub struct Broadcast {
     id: Uuid,
     title: String,
     pipeline: gst::Pipeline,
-    video: gst::Element,
     audio: Option<gst::Element>,
     rate_limit: RateLimit,
     setup: BroadcastOptions,
@@ -108,6 +112,7 @@ pub struct Broadcast {
     _capture: Option<Capture>,
     started: Instant,
     last_keyframe: Instant,
+    request_keyframe: Arc<dyn Fn() + Send + Sync>,
     preview: Preview,
 }
 
@@ -685,6 +690,19 @@ impl Broadcast {
 
         let kf_video = video.clone();
         let kf_encoder = pipeline.by_name("video_encoder");
+        let force_keyframe: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
+                .all_headers(true)
+                .build();
+            if let Some(enc) = kf_encoder.as_ref() {
+                let _ = enc.send_event(ev.clone());
+            }
+            if let Some(pad) = kf_video.static_pad("sink") {
+                let _ = pad.push_event(ev);
+            }
+        });
+        let keyframes = Arc::new(Mutex::new(KeyframePacer::new(MIN_FORCED_KEYFRAME_INTERVAL)));
+        let request_keyframe = paced_keyframes(keyframes.clone(), force_keyframe);
         let publisher = moq::Publisher::start(
             options.id,
             options.lan,
@@ -694,17 +712,7 @@ impl Broadcast {
             preset.fps,
             audio_pipeline.is_some(),
             log.clone(),
-            Arc::new(move || {
-                let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
-                    .all_headers(true)
-                    .build();
-                if let Some(enc) = kf_encoder.as_ref() {
-                    let _ = enc.send_event(ev.clone());
-                }
-                if let Some(pad) = kf_video.static_pad("sink") {
-                    let _ = pad.push_event(ev);
-                }
-            }),
+            request_keyframe.clone(),
         )?;
 
         if let Some(video_sink) = pipeline
@@ -712,6 +720,7 @@ impl Broadcast {
             .and_downcast::<gst_app::AppSink>()
         {
             let pub_v = publisher.clone();
+            let produced = keyframes.clone();
             video_sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
@@ -721,6 +730,9 @@ impl Broadcast {
                         if let Some(buffer) = sample.buffer() {
                             let pts_ms = buffer.pts().map_or(0, |t| t.mseconds());
                             let keyframe = is_video_keyframe(buffer);
+                            if keyframe && let Ok(mut pacer) = produced.lock() {
+                                pacer.keyframe_produced(Instant::now());
+                            }
                             if let Ok(map) = buffer.map_readable() {
                                 pub_v.push_video(pts_ms, keyframe, map.as_slice().to_vec());
                             }
@@ -768,7 +780,6 @@ impl Broadcast {
         let mut broadcast = Self {
             id: options.id,
             title: options.title.clone(),
-            video,
             audio: pipeline.by_name("audio"),
             rate_limit,
             setup: options.clone(),
@@ -791,6 +802,7 @@ impl Broadcast {
             _capture: None,
             started: Instant::now(),
             last_keyframe: Instant::now(),
+            request_keyframe,
             preview,
         };
         if let Err(error) = broadcast.pipeline.set_state(gst::State::Playing) {
@@ -988,13 +1000,7 @@ impl Broadcast {
                 Duration::from_secs(4)
             };
             if viewers > 0 && self.last_keyframe.elapsed() >= keyframe_interval {
-                if let Some(pad) = self.video.static_pad("sink") {
-                    pad.push_event(
-                        gst_video::UpstreamForceKeyUnitEvent::builder()
-                            .all_headers(true)
-                            .build(),
-                    );
-                }
+                (self.request_keyframe)();
                 self.last_keyframe = Instant::now();
             }
             let loss = aggregate_peer_metric(losses);
@@ -1283,6 +1289,35 @@ fn encoder_pipeline(codec: Codec, preset: Preset, threads: usize) -> Result<Stri
             ))
         }
     }
+}
+
+/// Routes every keyframe request of a broadcast through its pacer. A request
+/// made during the cooldown arms one timer that forces the keyframe when due,
+/// unless the encoder emits one on its own first.
+fn paced_keyframes(
+    pacer: Arc<Mutex<KeyframePacer>>,
+    force: Arc<dyn Fn() + Send + Sync>,
+) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        let Ok(request) = pacer.lock().map(|mut pacer| pacer.request(Instant::now())) else {
+            return;
+        };
+        match request {
+            KeyframeRequest::Force => force(),
+            KeyframeRequest::Wait(delay) => {
+                let (pacer, force) = (pacer.clone(), force.clone());
+                let _ = thread::Builder::new()
+                    .name("keyframe-pacer".into())
+                    .spawn(move || {
+                        thread::sleep(delay);
+                        if pacer.lock().is_ok_and(|mut pacer| pacer.poll(Instant::now())) {
+                            force();
+                        }
+                    });
+            }
+            KeyframeRequest::Pending => {}
+        }
+    })
 }
 
 pub(crate) fn is_video_keyframe(buffer: &gst::BufferRef) -> bool {
