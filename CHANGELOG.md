@@ -1,5 +1,17 @@
 # Changelog
 
+## Janjinha 0.22.13
+
+- **H.265 (HEVC) e AV1 pela GPU, escolhidos por espectador:** a transmissão com GPU começa no codec mais eficiente que a placa codifica (AV1, depois H.265, depois H.264; VP8 por software como último recurso) e acompanha quem está assistindo. Na mesma qualidade, H.265 precisa de ~25% menos bitrate que H.264 e AV1 de ~40% menos, então a escada de qualidade promove a resolução com menos banda (fator de bitrate `0,75` em H.265 e `0,6` em AV1): numa rota estreita o espectador fica em uma resolução maior a 60 fps.
+  - **Cada espectador diz o que decodifica (`src/moq.rs`, `src/viewer.rs`):** ao entrar, o espectador informa os formatos que seu computador decodifica (campo opcional `decoders`; o decodificador é o da GPU quando existe: D3D11 no Windows, VA-API no Linux). A transmissão usa o codec mais eficiente que todos os espectadores conectados decodificam (`janjinha-core::codec::CodecSwitch`): um espectador que não decodifica o codec atual provoca a troca na hora; a volta para o codec mais eficiente espera 10 s com todos decodificando, para que entradas e saídas em sequência custem uma troca só. Convites ainda não respondidos não contam.
+  - **Troca de codec ao vivo (`src/media.rs`):** o encoder é trocado sem parar a transmissão, e o novo começa por um keyframe; no espectador, a imagem para por ~200 ms e o decodificador é refeito sozinho no primeiro keyframe do novo formato. Um encoder que não inicia (GPU sem sessões livres, por exemplo) não derruba o vídeo: o encoder em uso continua e aquele codec não é tentado de novo.
+  - **Compatível com 0.22.12 e anteriores:** essas versões montam um único decodificador, para o codec que o convite nomeia. O convite sempre nomeia um codec que elas decodificam (H.264 com GPU, mesmo com a transmissão em H.265 ou AV1) e elas recebem só esse formato; a entrada de uma delas leva a transmissão para H.264. As versões novas recebem o vídeo numa trilha que identifica o formato de cada GOP.
+  - **Encoders de GPU:** AMD AMF (`amfh265enc`, `amfav1enc`) e Media Foundation (`mfh265enc`, NVIDIA e Intel) no Windows; VA-API (`vah265enc`, `vaav1enc`) no Linux. O teste de desempenho mede o codec com que a transmissão começa.
+  - **Pacotes:** o instalador do Windows passa a incluir o decodificador de AV1 por software (`dav1d`). No Linux (AppImage), H.265 e AV1 são decodificados pela VA-API; sem ela, o espectador recebe H.264.
+- **Imagem de teste (`--test-pattern`) usa a GPU** quando a codificação por hardware está ligada, como uma transmissão de tela.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.12
 
 - **Fim do espectador a 5–8 fps com 0% de perda (rota mais estreita que o bitrate):** numa rota mais lenta que o bitrate (relay ou upload limitado do transmissor), o espectador recebia o keyframe e o começo de cada GOP e o resto era cortado quando o GOP seguinte começava. Nenhum grupo inteiro se perdia, então a perda ficava em 0% e o bitrate nunca caía (Felipe assistindo o Caio a 7 fps enquanto outro espectador via 30). Agora:
