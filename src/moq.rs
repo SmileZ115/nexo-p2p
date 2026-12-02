@@ -486,6 +486,15 @@ impl PeerInvite {
         }
     }
 
+    /// Every video format this viewer can decode.
+    pub fn decodable(&self) -> Vec<VideoFormat> {
+        self.decoders
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.offered.into_iter().collect())
+    }
+
     /// Whether this viewer reads `TRACK_VIDEO_TAGGED`.
     fn reads_tagged_video(&self) -> bool {
         self.decoders.lock().unwrap().is_some()
@@ -584,6 +593,11 @@ impl Publisher {
         });
 
         Ok(publisher)
+    }
+
+    /// Names `codec` in the invites made from now on.
+    pub fn set_codec(&self, codec: &str) {
+        *self.codec.lock().unwrap() = codec.to_owned();
     }
 
     pub fn update_meta(&self, width: u32, height: u32, fps: u32) {
@@ -1456,7 +1470,7 @@ pub fn spawn_subscriber(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[cfg(unix)]
@@ -1890,12 +1904,20 @@ mod tests {
         assert!(t.loss_frac.is_some_and(|loss| loss > 0.8), "{:?}", t.loss_frac);
     }
 
+    /// A video frame as a viewer receives it.
+    pub(crate) struct ReceivedFrame {
+        pub group: u64,
+        pub object: u32,
+        pub keyframe: bool,
+        pub payload: Vec<u8>,
+    }
+
     /// Subscribes to `offer` as a 0.22.12 viewer does, which does not say
     /// what it decodes and knows only the legacy video track, and collects
-    /// the payloads of the video frames it gets.
-    async fn watch_as_older_viewer(
+    /// the video frames it gets.
+    pub(crate) async fn watch_as_older_viewer(
         offer: MoqOffer,
-        frames: Arc<Mutex<Vec<Vec<u8>>>>,
+        frames: Arc<Mutex<Vec<ReceivedFrame>>>,
     ) -> Result<()> {
         let endpoint = bind_endpoint(true, false).await?;
         let conn = endpoint.connect(offer.addr.clone(), ALPN).await?;
@@ -1919,8 +1941,14 @@ mod tests {
                 if recv.read_exact(&mut header).await.is_err() || header[0] != TRACK_VIDEO {
                     return;
                 }
-                while let Ok(Some((_, _, _, payload))) = read_object(&mut recv).await {
-                    frames.lock().unwrap().push(payload);
+                let group = u64::from_be_bytes(header[1..].try_into().unwrap());
+                while let Ok(Some((object, _, keyframe, payload))) = read_object(&mut recv).await {
+                    frames.lock().unwrap().push(ReceivedFrame {
+                        group,
+                        object,
+                        keyframe,
+                        payload,
+                    });
                 }
             });
         }
@@ -2011,9 +2039,9 @@ mod tests {
         }
         let older_frames = older_frames.lock().unwrap();
         assert!(!older_frames.is_empty(), "the older viewer got no frame");
-        for payload in older_frames.iter() {
+        for frame in older_frames.iter() {
             assert_eq!(
-                payload.as_slice(),
+                frame.payload.as_slice(),
                 b"H264",
                 "the older viewer got a frame it cannot decode"
             );

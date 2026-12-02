@@ -43,7 +43,7 @@ const ENCODER_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub use janjinha_core::preset::{PRESETS, Preset};
 
-use janjinha_core::codec::{self, Encoders, VideoCodec as Codec, VideoFormat};
+use janjinha_core::codec::{self, CodecSwitch, Encoders, VideoCodec as Codec, VideoFormat};
 
 /// GStreamer side of a codec: live bitrate changes on its encoder element.
 trait EncoderBitrate {
@@ -81,6 +81,12 @@ pub struct Broadcast {
     setup: BroadcastOptions,
     captured_audio: Option<audio::Source>,
     codec: Codec,
+    /// When to move to another codec, as viewers join and leave.
+    switch: CodecSwitch,
+    /// Whether frames reach the encoder in D3D11 GPU memory.
+    d3d_capture: bool,
+    /// Threads for a software encoder.
+    threads: usize,
     preset: Preset,
     requested: Preset,
     nominal: Preset,
@@ -319,21 +325,12 @@ impl Broadcast {
             capture.display.height = height;
         }
         let test = matches!(capture.display.target, Target::Test);
-        let threads =
-            (thread::available_parallelism().map_or(2, usize::from) / options.parallel).max(1);
-        let candidates = codec::candidates(
-            options.encoder,
-            Encoders {
-                gpu: !test
-                    && options.hardware
-                    && !hardware_encoders(VideoFormat::H264, PRESETS[1]).is_empty(),
-                openh264: gst::ElementFactory::find("openh264enc").is_some(),
-                ..Encoders::default()
-            },
-        );
-        // Hardware H.264 first when offered; `codec` is the software fallback.
-        let gpu = candidates.first() == Some(&Codec::H264Gpu);
-        let codec = *candidates.last().context("Nenhum codificador de vídeo disponível.")?;
+        let threads = encoder_threads(&options);
+        // The most efficient GPU codec first; the last one is software.
+        let candidates = codec::candidates(options.encoder, available_encoders(options.hardware));
+        let first = *candidates
+            .first()
+            .context("Nenhum codificador de vídeo disponível.")?;
         let requested = |codec: Codec| {
             let measured = options
                 .performance
@@ -341,7 +338,7 @@ impl Broadcast {
                 .filter(|report| report.encoder == codec.label())
                 .map(|report| report.encoder_fps);
             let capacity = measured.unwrap_or_else(|| match codec {
-                Codec::H264Gpu => 100,
+                _ if codec.is_gpu() => 100,
                 _ if threads >= 8 => 85,
                 _ if threads >= 4 => 54,
                 _ if threads >= 2 => 35,
@@ -363,7 +360,7 @@ impl Broadcast {
                 capture.display.height,
             )
         };
-        let camera_profile = preset(&capture, if gpu { Codec::H264Gpu } else { codec });
+        let camera_profile = preset(&capture, first);
         capture.start_camera(camera_profile, options.camera_effects)?;
         if let Some(audio::Source::Applications(apps)) = audio.as_ref() {
             log.info(
@@ -458,16 +455,17 @@ impl Broadcast {
                 log.clone(),
             )
         };
+        let mut switch = CodecSwitch::new(candidates.clone(), first);
         let mut accelerated = None;
-        if gpu {
-            let profile = preset(&capture, Codec::H264Gpu);
-            for encoder in hardware_encoders(VideoFormat::H264, profile) {
+        for codec in candidates.iter().copied().filter(|codec| codec.is_gpu()) {
+            let profile = preset(&capture, codec);
+            for encoder in hardware_encoders(codec.format(), profile) {
                 let factory = encoder
                     .split_ascii_whitespace()
                     .next()
                     .unwrap_or_default()
                     .to_owned();
-                match open(&capture, Codec::H264Gpu, profile, Some(encoder)) {
+                match open(&capture, codec, profile, Some(encoder)) {
                     Ok(broadcast) => {
                         accelerated = Some(broadcast);
                         break;
@@ -482,11 +480,23 @@ impl Broadcast {
                     }
                 }
             }
+            if accelerated.is_some() {
+                break;
+            }
+            switch.failed(codec);
         }
         let mut broadcast = match accelerated {
             Some(broadcast) => broadcast,
-            None => open(&capture, codec, preset(&capture, codec), None)?,
+            None => {
+                let codec = *candidates
+                    .last()
+                    .context("Nenhum codificador de vídeo disponível.")?;
+                open(&capture, codec, preset(&capture, codec), None)?
+            }
         };
+        switch.switched(broadcast.codec);
+        broadcast.switch = switch;
+        broadcast.name_offered_codec();
         let preset = broadcast.preset;
         broadcast.requested = requested(broadcast.codec);
         if broadcast.adaptive.network {
@@ -662,16 +672,23 @@ impl Broadcast {
         let metrics = Metrics::attach(&pipeline, &video)?;
         let preview = Preview::attach(&pipeline, options.preview)?;
 
-        let kf_video = video.clone();
-        let kf_encoder = pipeline.by_name("video_encoder");
+        // The encoder changes with the codec: look it up on each request.
+        // Weak: the publisher holding this closure is held by the pipeline.
+        let kf_pipeline = pipeline.downgrade();
         let force_keyframe: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let Some(pipeline) = kf_pipeline.upgrade() else {
+                return;
+            };
             let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
                 .all_headers(true)
                 .build();
-            if let Some(enc) = kf_encoder.as_ref() {
+            if let Some(enc) = pipeline.by_name("video_encoder") {
                 let _ = enc.send_event(ev.clone());
             }
-            if let Some(pad) = kf_video.static_pad("sink") {
+            if let Some(pad) = pipeline
+                .by_name("video")
+                .and_then(|video| video.static_pad("sink"))
+            {
                 let _ = pad.push_event(ev);
             }
         });
@@ -701,6 +718,11 @@ impl Broadcast {
                         let Ok(sample) = sink.pull_sample() else {
                             return Err(gst::FlowError::Error);
                         };
+                        // The encoder may have changed since the broadcast started.
+                        let format = sample
+                            .caps()
+                            .and_then(wire_format)
+                            .unwrap_or(codec.format());
                         if let Some(buffer) = sample.buffer() {
                             let pts_ms = buffer.pts().map_or(0, |t| t.mseconds());
                             let keyframe = is_video_keyframe(buffer);
@@ -708,12 +730,7 @@ impl Broadcast {
                                 pacer.keyframe_produced(Instant::now());
                             }
                             if let Ok(map) = buffer.map_readable() {
-                                pub_v.push_video(
-                                    codec.format(),
-                                    pts_ms,
-                                    keyframe,
-                                    map.as_slice().to_vec(),
-                                );
+                                pub_v.push_video(format, pts_ms, keyframe, map.as_slice().to_vec());
                             }
                         }
                         Ok(gst::FlowSuccess::Ok)
@@ -746,6 +763,7 @@ impl Broadcast {
         }
 
         let mut adaptive = Adaptive::new(options.quality, preset.kbps, Instant::now());
+        adaptive.set_format(codec.format());
         let mut active_preset = preset;
         if !options.lan {
             let start_kbps = adaptive.enable_internet_slow_start();
@@ -765,6 +783,9 @@ impl Broadcast {
             captured_audio: audio.cloned(),
             pipeline,
             codec,
+            switch: CodecSwitch::new(vec![codec], codec),
+            d3d_capture,
+            threads: encoder_threads(options),
             preset: active_preset,
             requested: preset,
             nominal: preset,
@@ -936,6 +957,7 @@ impl Broadcast {
 
     pub fn monitor(&mut self, total_viewers: usize) {
         self.metrics.poll(self.preset.fps, &self.log);
+        self.follow_viewers();
         {
             let adaptive = &mut self.adaptive;
             let snapshot = self.publisher.peers_snapshot();
@@ -1078,6 +1100,77 @@ impl Broadcast {
         }
     }
 
+    /// Moves the broadcast to the most efficient codec every connected
+    /// viewer decodes (`CodecSwitch`), changing the encoder while it runs.
+    fn follow_viewers(&mut self) {
+        let viewers: Vec<Vec<VideoFormat>> = self
+            .publisher
+            .peers_snapshot()
+            .iter()
+            .filter(|peer| peer.conn_state() == moq::ConnState::Connected)
+            .map(|peer| peer.decodable())
+            .collect();
+        let Some(codec) = self.switch.decide(
+            Instant::now(),
+            viewers.iter().map(|decodes| Some(decodes.as_slice())),
+        ) else {
+            return;
+        };
+        let previous = self.codec;
+        match self.swap_to(codec) {
+            Ok(()) => {
+                self.switch.switched(codec);
+                self.log.info(
+                    "vídeo",
+                    format_args!(
+                        "codec: {}->{} · espectadores={}",
+                        previous.label(),
+                        codec.label(),
+                        viewers.len()
+                    ),
+                );
+            }
+            Err(error) => {
+                self.switch.failed(codec);
+                self.name_offered_codec();
+                self.log.warn(
+                    "vídeo",
+                    format_args!("Não foi possível trocar para {} · {error:#}", codec.label()),
+                );
+            }
+        }
+    }
+
+    /// Replaces the running encoder with one for `codec`, at the current
+    /// resolution, frame rate and bitrate.
+    fn swap_to(&mut self, codec: Codec) -> Result<()> {
+        let encoders = if codec.is_gpu() {
+            hardware_encoders(codec.format(), self.preset)
+        } else {
+            vec![encoder_pipeline(codec, self.preset, self.threads)?]
+        };
+        let mut failure = None;
+        for encoder in encoders {
+            match swap_encoder(&self.pipeline, codec, self.d3d_capture, &encoder) {
+                Ok(()) => {
+                    self.codec = codec;
+                    self.adaptive.set_format(codec.format());
+                    return Ok(());
+                }
+                Err(error) => failure = Some(error),
+            }
+        }
+        Err(failure.unwrap_or_else(|| anyhow!("Codificador {} indisponível.", codec.label())))
+    }
+
+    /// Names in new invites the codec a viewer that does not say what it
+    /// decodes can be given (`CodecSwitch::offered`).
+    fn name_offered_codec(&self) {
+        if let Some(codec) = self.switch.offered() {
+            self.publisher.set_codec(codec.codec_name());
+        }
+    }
+
     pub fn status(&self) -> BroadcastStatus {
         let peers = self
             .publisher
@@ -1156,6 +1249,7 @@ impl Broadcast {
         self.nominal.kbps = requested.kbps;
         self.setup.quality = quality;
         self.adaptive = Adaptive::new(quality, requested.kbps, Instant::now());
+        self.adaptive.set_format(self.codec.format());
         self.log.info(
             "desempenho",
             format_args!(
@@ -1214,6 +1308,24 @@ impl Drop for Broadcast {
                 ),
             );
         }
+    }
+}
+
+/// Threads a software encoder of this broadcast may use.
+fn encoder_threads(options: &BroadcastOptions) -> usize {
+    (thread::available_parallelism().map_or(2, usize::from) / options.parallel).max(1)
+}
+
+/// The encoders this machine offers, as `codec::candidates` takes them. The
+/// broadcast and the startup benchmark both ask here, so the benchmark
+/// measures the codec the broadcast starts with.
+fn available_encoders(hardware: bool) -> Encoders {
+    let gpu = |format| hardware && !hardware_encoders(format, PRESETS[1]).is_empty();
+    Encoders {
+        gpu: gpu(VideoFormat::H264),
+        gpu_h265: gpu(VideoFormat::H265),
+        gpu_av1: gpu(VideoFormat::Av1),
+        openh264: gst::ElementFactory::find("openh264enc").is_some(),
     }
 }
 
@@ -1438,14 +1550,9 @@ pub(crate) fn is_video_keyframe(buffer: &gst::BufferRef) -> bool {
 
 pub fn test_performance(encoder: VideoEncoder, hardware: bool) -> Result<Performance> {
     let threads = thread::available_parallelism().map_or(2, usize::from);
-    let available = Encoders {
-        gpu: hardware,
-        openh264: gst::ElementFactory::find("openh264enc").is_some(),
-        ..Encoders::default()
-    };
     // Measure the codec Broadcast::start will stream: the first that works.
     let mut failure = None;
-    for codec in codec::candidates(encoder, available) {
+    for codec in codec::candidates(encoder, available_encoders(hardware)) {
         match benchmark(codec, threads) {
             Ok(encoder_fps) => {
                 return Ok(Performance {
@@ -2059,6 +2166,145 @@ pub(crate) mod tests {
             "the stream stopped after a failed swap"
         );
         Ok(())
+    }
+
+    /// Runs `broadcast` and `viewer` until `done` with the number of
+    /// pictures the viewer showed, for 10 s at most; returns that number.
+    fn run_room(
+        broadcast: &mut Broadcast,
+        viewer: &mut crate::viewer::Viewer,
+        done: impl Fn(u32) -> bool,
+    ) -> Result<u32> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pictures = 0;
+        while Instant::now() < deadline && !done(pictures) {
+            broadcast.monitor(1);
+            viewer.poll()?;
+            if viewer.frame()?.is_some() {
+                pictures += 1;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok(pictures)
+    }
+
+    /// A broadcast on a GPU runs the most efficient codec its viewers decode:
+    /// a newer viewer, which decodes H.265, keeps it there; an older viewer,
+    /// which decodes only the H.264 its invite named, moves it to H.264 at
+    /// once, and both keep getting pictures.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broadcast_runs_the_best_codec_its_viewers_decode() -> Result<()> {
+        gst::init()?;
+        let preset = PRESETS[0];
+        if hardware_encoders(VideoFormat::H264, preset).is_empty()
+            || hardware_encoders(VideoFormat::H265, preset).is_empty()
+        {
+            eprintln!("skipping: no H.264 and H.265 GPU encoders");
+            return Ok(());
+        }
+        moq::init_runtime(tokio::runtime::Handle::current());
+        let runtime = tokio::runtime::Handle::current();
+        let log = Diagnostics::default();
+        let display = crate::display::list(true).remove(0);
+        let source = Capture::prepare(display, None, &log).await?;
+        // Broadcast and Viewer block on the MoQ runtime (invariant 6).
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut broadcast = Broadcast::start(
+                source,
+                None,
+                BroadcastOptions {
+                    id: Uuid::new_v4(),
+                    title: "Troca de codec".into(),
+                    nick: "Transmissor".into(),
+                    quality: Quality::Preset(preset),
+                    performance: None,
+                    lan: true,
+                    hardware: true,
+                    encoder: VideoEncoder::Automatic,
+                    opus: Default::default(),
+                    revision: 0,
+                    preview: false,
+                    parallel: 1,
+                    camera_effects: Default::default(),
+                },
+                log.clone(),
+            )?;
+            let efficient = |codec| matches!(codec, Codec::H265Gpu | Codec::Av1Gpu);
+            assert!(
+                efficient(broadcast.codec),
+                "started in {}",
+                broadcast.codec.label()
+            );
+
+            let (_, invite) = broadcast.invite()?;
+            // An invite waits for its friend to answer: nobody watches yet.
+            for _ in 0..30 {
+                broadcast.monitor(0);
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                efficient(broadcast.codec),
+                "an unanswered invite moved the broadcast to {}",
+                broadcast.codec.label()
+            );
+            let (mut newer, answer) = crate::viewer::Viewer::connect(
+                Signal::decode(&invite, Kind::Offer)?,
+                "Novo".into(),
+                eframe::egui::Context::default(),
+                log.clone(),
+            )?;
+            newer.set_visible(true);
+            broadcast.answer(Signal::decode(&answer, Kind::Answer)?)?;
+            let alone = run_room(&mut broadcast, &mut newer, |pictures| pictures >= 30)?;
+            assert!(alone >= 30, "the newer viewer showed {alone} pictures");
+            assert!(
+                efficient(broadcast.codec),
+                "a newer viewer moved the broadcast to {}",
+                broadcast.codec.label()
+            );
+
+            let (_, invite) = broadcast.invite()?;
+            let offer: moq::MoqOffer =
+                serde_json::from_str(&Signal::decode(&invite, Kind::Offer)?.sdp)?;
+            let older_frames = Arc::new(Mutex::new(Vec::new()));
+            let older = runtime.spawn(moq::tests::watch_as_older_viewer(
+                offer,
+                older_frames.clone(),
+            ));
+            let together = run_room(&mut broadcast, &mut newer, |pictures| {
+                pictures >= 30 && older_frames.lock().unwrap().len() >= 60
+            })?;
+            older.abort();
+            assert_eq!(broadcast.codec, Codec::H264Gpu);
+            assert!(
+                together >= 30,
+                "the newer viewer showed {together} pictures after the switch"
+            );
+            let mut frames = std::mem::take(&mut *older_frames.lock().unwrap());
+            frames.sort_by_key(|frame| (frame.group, frame.object));
+            ensure!(
+                frames.len() >= 60,
+                "the older viewer got {} frames",
+                frames.len()
+            );
+            assert!(frames[0].keyframe, "the older viewer started on a delta");
+            let buffers: Vec<gst::Buffer> = frames
+                .iter()
+                .map(|frame| gst::Buffer::from_slice(frame.payload.clone()))
+                .collect();
+            let pictures = decoded_pictures(VideoFormat::H264, broadcast.preset, &buffers)?;
+            println!(
+                "CODEC_SWITCH alone={alone} together={together} older_frames={} older_pictures={pictures}",
+                frames.len()
+            );
+            assert!(
+                pictures as usize * 10 >= frames.len() * 9,
+                "the older viewer decoded {pictures} of {} frames",
+                frames.len()
+            );
+            Ok(())
+        })
+        .await?
     }
 
     /// Runs the mid-stream join check for every encoder of `format`.
