@@ -14,6 +14,9 @@ const CRITICAL_FPS_DURATION: Duration = Duration::from_secs(30);
 /// How long the encoder may stay below its healthy frame rate (but above the
 /// floor that triggers an immediate step-down) before the ladder steps down.
 const CHOKED_FPS_DURATION: Duration = HYSTERESIS_DURATION;
+/// After the encoder could not sustain a rung, recovery does not promote back
+/// into it for this long, so the stream does not flip 60 <-> 30 fps.
+const ENCODER_RETRY_AFTER: Duration = Duration::from_secs(120);
 pub const INTERNET_SLOW_START_KBPS: u32 = 4_500;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -173,6 +176,8 @@ pub struct Adaptive {
     clean_since: Option<Instant>,
     critical_fps_since: Option<Instant>,
     choked_since: Option<Instant>,
+    /// Rung the encoder could not sustain, and when it may be retried.
+    encoder_limit: Option<(usize, Instant)>,
     prev_rtt_ms: Option<f64>,
     rtt_ewma_ms: Option<f64>,
     rtt_spike_samples: u8,
@@ -267,6 +272,7 @@ impl Adaptive {
             clean_since: None,
             critical_fps_since: None,
             choked_since: None,
+            encoder_limit: None,
             prev_rtt_ms: None,
             rtt_ewma_ms: None,
             rtt_spike_samples: 0,
@@ -279,6 +285,14 @@ impl Adaptive {
     /// Current rung of the quality ladder (0 = full profile); see `smaller_profile`.
     pub fn step(&self) -> usize {
         self.step
+    }
+
+    /// Whether recovery may promote to the next rung up (`step - 1`).
+    fn may_promote(&self, now: Instant) -> bool {
+        match self.encoder_limit {
+            Some((failed_step, retry_at)) => self.step - 1 > failed_step || now >= retry_at,
+            None => true,
+        }
     }
 
     pub fn last_rtt_gradient(&self) -> f64 {
@@ -373,7 +387,7 @@ impl Adaptive {
                 self.clean_since = None;
                 self.recovering = false;
                 reason = "PCC · encoder saturado";
-            } else if self.step > 0 && encoder_healthy {
+            } else if self.step > 0 && encoder_healthy && self.may_promote(now) {
                 let wait = if self.recovering {
                     RECOVERY_STEP_DURATION
                 } else {
@@ -452,6 +466,7 @@ impl Adaptive {
                     (self.target_kbps + increment).min(step_ceiling)
                 } else if self.step > 0
                     && (!self.scale_for_network || self.target_kbps >= PROFILE_STEPS[self.step - 1].3)
+                    && self.may_promote(now)
                 {
                     self.pcc_dir = 1;
                     self.step -= 1;
@@ -505,6 +520,7 @@ impl Adaptive {
             self.pressure_samples = 0;
             self.clean_since = None;
             self.recovering = false;
+            self.encoder_limit = Some((previous_step, now + ENCODER_RETRY_AFTER));
             reason = "saturação crítica de CPU · resolução reduzida";
         } else if !stepped_up && sustained_choke && self.step + 1 < PROFILE_STEPS.len() {
             // Between the floor and the target (e.g. 40-55 fps of 60) the CPU
@@ -517,6 +533,7 @@ impl Adaptive {
             self.pressure_samples = 0;
             self.clean_since = None;
             self.recovering = false;
+            self.encoder_limit = Some((previous_step, now + ENCODER_RETRY_AFTER));
             reason = "encoder abaixo do alvo de FPS · perfil reduzido";
         } else if !stepped_up && (below_fps_floor || constrained) {
             self.clean_since = None;
@@ -529,6 +546,7 @@ impl Adaptive {
                     if self.step == 2 {
                         self.step = 3;
                     }
+                    self.encoder_limit = Some((previous_step, now + ENCODER_RETRY_AFTER));
                     "FPS abaixo do mínimo · resolução reduzida"
                 } else {
                     if self.step == 2 && target < PROFILE_STEPS[2].3 {

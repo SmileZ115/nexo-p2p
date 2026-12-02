@@ -47,23 +47,40 @@ impl Stream {
     /// Feeds one monitor sample; the encoder keeps up with the current rung.
     fn sample(&mut self, loss: f64, rtt_ms: f64) {
         let target_fps = self.rung().2;
-        self.feed(loss, rtt_ms, target_fps, target_fps);
+        self.feed(loss, rtt_ms, target_fps, target_fps, false);
     }
 
     /// Feeds one clean-network sample: the source delivers the rung's frame
     /// rate and the encoder produces `encoded_fps`.
     fn encoder_at(&mut self, encoded_fps: u32) {
         let target_fps = self.rung().2;
-        self.feed(0.0, 80.0, target_fps, encoded_fps);
+        self.feed(0.0, 80.0, target_fps, encoded_fps, false);
+    }
+
+    /// Feeds one clean-network sample from an encoder that cannot exceed
+    /// `max_fps`, flagging "below the floor" exactly as `Broadcast::monitor`
+    /// does (encoded under 2/3 of the target while the source delivers).
+    fn encoder_capped_at(&mut self, max_fps: u32) {
+        let target_fps = self.rung().2;
+        let encoded_fps = target_fps.min(max_fps);
+        let below_floor = encoded_fps < target_fps * 2 / 3;
+        self.feed(0.0, 80.0, target_fps, encoded_fps, below_floor);
     }
 
     /// Feeds one clean-network sample where the source itself only delivers
     /// `source_fps` and the encoder keeps up with it.
     fn source_at(&mut self, source_fps: u32) {
-        self.feed(0.0, 80.0, source_fps, source_fps);
+        self.feed(0.0, 80.0, source_fps, source_fps, false);
     }
 
-    fn feed(&mut self, loss: f64, rtt_ms: f64, capture_fps: u32, encoded_fps: u32) {
+    fn feed(
+        &mut self,
+        loss: f64,
+        rtt_ms: f64,
+        capture_fps: u32,
+        encoded_fps: u32,
+        below_fps_floor: bool,
+    ) {
         let target_fps = self.rung().2;
         self.now += SAMPLE_EVERY;
         self.pcc.adjust_pcc(
@@ -73,6 +90,7 @@ impl Stream {
                 total_viewers: 1,
                 loss_rate: Some(loss),
                 rtt_ms: Some(rtt_ms),
+                below_fps_floor,
                 capture_fps: Some(capture_fps),
                 encoded_fps: Some(encoded_fps),
                 target_fps,
@@ -140,5 +158,23 @@ fn a_source_that_only_delivers_45_fps_keeps_the_60_fps_rung() {
     for second in (2..=30).step_by(2) {
         stream.source_at(45); // the encoder keeps up with every frame
         assert_eq!(stream.rung(), (1920, 1080, 60), "after {second} s");
+    }
+}
+
+#[test]
+fn a_rung_the_encoder_could_not_sustain_is_not_retried_within_two_minutes() {
+    for max_fps in [45, 35] {
+        let mut stream = Stream::internet_1080p60();
+        let mut rung = stream.rung();
+        for second in (2..=120).step_by(2) {
+            stream.encoder_capped_at(max_fps);
+            let (_, height, fps) = stream.rung();
+            assert!(
+                (height, fps) <= (rung.1, rung.2),
+                "{max_fps} fps encoder: went back up to {height}p{fps} after {second} s"
+            );
+            rung = stream.rung();
+        }
+        assert_eq!(rung, (1920, 1080, 30), "{max_fps} fps encoder");
     }
 }
