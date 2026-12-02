@@ -11,12 +11,19 @@ use eframe::egui;
 use gst::prelude::*;
 use gst_video::prelude::*;
 
+use janjinha_core::playback::DecodeGate;
+
 use crate::{
     diagnostics::Diagnostics,
     metrics,
     moq::{self, ConnState, MoqAnswer, MoqOffer, SubscriberCallbacks, SubscriberState},
     signal::{Kind, Signal},
 };
+
+/// Compressed video allowed to wait in front of the decoder before late
+/// deltas are dropped (whole GOPs at a time; keyframes always pass). The queue
+/// itself only leaks beyond 2 s, as a backstop.
+const MAX_DECODE_BACKLOG: Duration = Duration::from_millis(350);
 
 #[derive(Default)]
 struct Playback {
@@ -207,74 +214,80 @@ async fn gstreamer_moq_in_process_pipeline() -> Result<()> {
     let display = display::list(!real_capture).remove(0);
     let source = Capture::prepare(display, None, &log).await?;
     let preset = PRESETS[0];
-    let t0 = Instant::now();
-    let mut broadcast = Broadcast::start(
-        source,
-        None,
-        BroadcastOptions {
-            id: uuid::Uuid::new_v4(),
-            title: "Teste A · GStreamer + MoQ".into(),
-            nick: "Transmissor".into(),
-            quality: Quality::Preset(preset),
-            performance: None,
-            lan: true,
-            hardware: real_capture,
-            encoder: if real_capture {
-                VideoEncoder::Automatic
-            } else {
-                VideoEncoder::Vp8
+    // Broadcast/Viewer are synchronous APIs that `block_on` the MoQ runtime
+    // (AGENTS.md invariant 6): drive them from a blocking thread, as the egui
+    // thread does in the app, never from a runtime worker.
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let t0 = Instant::now();
+        let mut broadcast = Broadcast::start(
+            source,
+            None,
+            BroadcastOptions {
+                id: uuid::Uuid::new_v4(),
+                title: "Teste A · GStreamer + MoQ".into(),
+                nick: "Transmissor".into(),
+                quality: Quality::Preset(preset),
+                performance: None,
+                lan: true,
+                hardware: real_capture,
+                encoder: if real_capture {
+                    VideoEncoder::Automatic
+                } else {
+                    VideoEncoder::Vp8
+                },
+                opus: Default::default(),
+                revision: 0,
+                preview: false,
+                parallel: 1,
+                camera_effects: Default::default(),
             },
-            opus: Default::default(),
-            revision: 0,
-            preview: false,
-            parallel: 1,
-            camera_effects: Default::default(),
-        },
-        log.clone(),
-    )?;
-    let (_, offer) = broadcast.invite()?;
-    let (mut viewer, answer) = Viewer::connect(
-        Signal::decode(&offer, Kind::Offer)?,
-        "Espectador".into(),
-        egui::Context::default(),
-        log,
-    )?;
-    viewer.set_visible(true);
-    broadcast.answer(Signal::decode(&answer, Kind::Answer)?)?;
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut first_frame_ms = None;
-    let mut frames_seen = 0u64;
-    let sample_secs = std::env::var("JANJINHA_LOOPBACK_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(1)
-        .clamp(1, 600);
-    let mut end_at = deadline;
-    loop {
-        broadcast.monitor(1);
-        viewer.poll()?;
-        if viewer.frame()?.is_some() {
-            frames_seen += 1;
-            if first_frame_ms.is_none() {
-                first_frame_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
-                assert_eq!(viewer.video_size(), (preset.width, preset.height));
-                end_at = Instant::now() + Duration::from_secs(sample_secs);
+            log.clone(),
+        )?;
+        let (_, offer) = broadcast.invite()?;
+        let (mut viewer, answer) = Viewer::connect(
+            Signal::decode(&offer, Kind::Offer)?,
+            "Espectador".into(),
+            egui::Context::default(),
+            log,
+        )?;
+        viewer.set_visible(true);
+        broadcast.answer(Signal::decode(&answer, Kind::Answer)?)?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut first_frame_ms = None;
+        let mut frames_seen = 0u64;
+        let sample_secs = std::env::var("JANJINHA_LOOPBACK_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(1)
+            .clamp(1, 600);
+        let mut end_at = deadline;
+        loop {
+            broadcast.monitor(1);
+            viewer.poll()?;
+            if viewer.frame()?.is_some() {
+                frames_seen += 1;
+                if first_frame_ms.is_none() {
+                    first_frame_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+                    assert_eq!(viewer.video_size(), (preset.width, preset.height));
+                    end_at = Instant::now() + Duration::from_secs(sample_secs);
+                }
+                if Instant::now() >= end_at {
+                    let fps = frames_seen as f64 / sample_secs as f64;
+                    println!(
+                        "TESTE_A_GSTREAMER_MOQ first_frame_ms={:.2} frames={frames_seen} fps={fps:.1}",
+                        first_frame_ms.unwrap_or(0.0)
+                    );
+                    return Ok(());
+                }
             }
-            if Instant::now() >= end_at {
-                let fps = frames_seen as f64 / sample_secs as f64;
-                println!(
-                    "TESTE_A_GSTREAMER_MOQ first_frame_ms={:.2} frames={frames_seen} fps={fps:.1}",
-                    first_frame_ms.unwrap_or(0.0)
-                );
-                return Ok(());
-            }
+            anyhow::ensure!(
+                first_frame_ms.is_some() || Instant::now() < deadline,
+                "A recepção GStreamer + MoQ não entregou imagem."
+            );
+            std::thread::sleep(Duration::from_millis(16));
         }
-        anyhow::ensure!(
-            first_frame_ms.is_some() || Instant::now() < deadline,
-            "A recepção GStreamer + MoQ não entregou imagem."
-        );
-        tokio::time::sleep(Duration::from_millis(16)).await;
-    }
+    })
+    .await?
 }
 
 impl Viewer {
@@ -300,6 +313,10 @@ impl Viewer {
         let v_src = video_src.clone();
         let v_pb = playback.clone();
         let a_src = audio_src.clone();
+        let decode_queue = pipeline
+            .by_name("playback_video_queue")
+            .context("Fila de reprodução indisponível.")?;
+        let decode_gate = Mutex::new(DecodeGate::new(MAX_DECODE_BACKLOG));
 
         let subscriber = moq::spawn_subscriber(
             offer,
@@ -312,6 +329,15 @@ impl Viewer {
                     v_pb.compressed_frames.fetch_add(1, Relaxed);
                     if keyframe {
                         v_pb.keyframes.fetch_add(1, Relaxed);
+                    }
+                    let backlog =
+                        Duration::from_nanos(decode_queue.property::<u64>("current-level-time"));
+                    if decode_gate
+                        .lock()
+                        .is_ok_and(|mut gate| !gate.admit(keyframe, backlog))
+                    {
+                        v_pb.video_overruns.fetch_add(1, Relaxed);
+                        return;
                     }
                     let mut buf = gst::Buffer::from_mut_slice(payload);
                     {
@@ -793,7 +819,7 @@ fn build_playback_branches(
 
     let video_desc = format!(
         "appsrc name=video_src is-live=true format=time do-timestamp=false ! \
-         queue name=playback_video_queue max-size-buffers=256 max-size-bytes=0 max-size-time=350000000 leaky=downstream ! \
+         queue name=playback_video_queue max-size-buffers=256 max-size-bytes=0 max-size-time=2000000000 leaky=downstream ! \
          {decode} ! \
          valve name=video_gate drop=true drop-mode=forward-sticky-events ! \
          queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \

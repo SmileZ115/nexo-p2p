@@ -1,5 +1,16 @@
 # Changelog
 
+## Janjinha 0.22.11
+
+- **Correção do 0 fps em rotas lentas (relay) — créditos de stream QUIC (`src/moq.rs`):** o espectador agora aceita `512` streams unidirecionais abertos (antes `100`, que esgotavam em ~9 s com RTT de relay de 12 s porque o áudio abre 1 stream a cada 100 ms), e `open_uni` passou a ter timeout: o vídeo descarta o GOP (contado como perdido, com pedido de keyframe) após `2,5 s` e o áudio descarta o grupo de 100 ms após `250 ms`, em vez de travar o envio para sempre.
+- **Escada de qualidade mais estável (`janjinha-core`):** um degrau só é abandonado quando o alvo cai abaixo de 3/4 do bitrate que o promove, então o primeiro corte após o slow-start não derruba mais `1080p60 → 720p60` e acabou o ping-pong `270p ↔ 360p`; encoder preso entre o piso e o alvo (ex.: 40–55 de 60 fps) por 10 s desce para `30 fps` (sem confundir fonte que entrega menos quadros com encoder lento); e um degrau que o encoder não sustentou só é retentado após 2, 4, 8 e até 16 min.
+- **Sem tempestade de keyframes (`src/media.rs`):** todos os pedidos de keyframe de uma transmissão passam por um único ritmo: no máximo 1 IDR forçado por segundo, pedidos no intervalo são adiados (não perdidos) e um keyframe natural do GOP atende quem está esperando. Quem entra na sala continua recebendo a imagem na hora.
+- **Linux: benchmark mede o codec usado (`src/media.rs`):** no modo Automático sem GPU, o teste de desempenho media VP8 enquanto a transmissão usava OpenH264, e a capacidade era chutada (`1080p60` em software, travando em ~45 fps). Agora os dois usam a mesma política de escolha de codec.
+- **Espectador: keyframes nunca são descartados antes do decodificador (`src/viewer.rs`):** a fila de 350 ms com `leaky=downstream` descartava o quadro mais antigo — muitas vezes o keyframe do GOP — deixando a imagem borrada/congelada até o próximo. Agora deltas atrasados são descartados por GOP inteiro e keyframes sempre passam.
+- **TDD e CI:** nova crate `janjinha-core` (sem GStreamer, com relógio injetado) com testes de comportamento, e workflow `tests.yml` rodando os testes a cada push/PR (núcleo no Ubuntu e suíte completa em Debian bookworm com GStreamer).
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.10
 
 - **Correção da explosão de RTT e colapso para 270p/420 kb/s:**

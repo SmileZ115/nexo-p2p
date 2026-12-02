@@ -12,6 +12,8 @@ use gst::prelude::*;
 use serde::Serialize;
 use uuid::Uuid;
 
+use janjinha_core::keyframe::{KeyframePacer, Request as KeyframeRequest};
+
 use crate::{
     audio,
     capture::{self, Capture, CaptureSource},
@@ -21,7 +23,7 @@ use crate::{
     moq,
     preferences::{OpusMode, OpusSettings, VideoEncoder},
     preview::Preview,
-    quality::{Adaptive, Performance, Quality, smaller_profile},
+    quality::{self, Adaptive, Performance, Quality, smaller_profile},
     signal::{Kind, Signal},
 };
 
@@ -34,49 +36,21 @@ pub fn set_saved_turn(value: Option<String>) {
 }
 
 pub const MAX_PEERS: usize = 8;
+/// At most one forced keyframe per broadcast per interval, however many
+/// viewers ask (every encoder already emits one per GOP of `fps` frames).
+const MIN_FORCED_KEYFRAME_INTERVAL: Duration = Duration::from_secs(1);
 const ENCODER_TIMEOUT: Duration = Duration::from_secs(8);
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Preset {
-    pub id: &'static str,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub kbps: u32,
+pub use janjinha_core::preset::{PRESETS, Preset};
+
+use janjinha_core::codec::{self, Encoders, VideoCodec as Codec};
+
+/// GStreamer side of a codec: live bitrate changes on its encoder element.
+trait EncoderBitrate {
+    fn set_bitrate(self, encoder: &gst::Element, kbps: u32);
 }
 
-pub const PRESETS: &[Preset] = &[
-    Preset {
-        id: "720p30",
-        width: 1280,
-        height: 720,
-        fps: 30,
-        kbps: 3000,
-    },
-    Preset {
-        id: "1080p30",
-        width: 1920,
-        height: 1080,
-        fps: 30,
-        kbps: 5000,
-    },
-    Preset {
-        id: "1080p60",
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        kbps: 8000,
-    },
-];
-
-#[derive(Clone, Copy)]
-enum Codec {
-    Vp8,
-    H264Gpu,
-    OpenH264,
-}
-
-impl Codec {
+impl EncoderBitrate for Codec {
     fn set_bitrate(self, encoder: &gst::Element, kbps: u32) {
         match self {
             Self::Vp8 => encoder.set_property("target-bitrate", (kbps * 1000) as i32),
@@ -96,28 +70,12 @@ impl Codec {
             }
         }
     }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Vp8 => "VP8 · CPU",
-            Self::H264Gpu => "H.264 · GPU",
-            Self::OpenH264 => "OpenH264 · CPU",
-        }
-    }
-
-    fn codec_name(self) -> &'static str {
-        match self {
-            Self::Vp8 => "VP8",
-            Self::H264Gpu | Self::OpenH264 => "H264",
-        }
-    }
 }
 
 pub struct Broadcast {
     id: Uuid,
     title: String,
     pipeline: gst::Pipeline,
-    video: gst::Element,
     audio: Option<gst::Element>,
     rate_limit: RateLimit,
     setup: BroadcastOptions,
@@ -139,6 +97,7 @@ pub struct Broadcast {
     _capture: Option<Capture>,
     started: Instant,
     last_keyframe: Instant,
+    request_keyframe: Arc<dyn Fn() + Send + Sync>,
     preview: Preview,
 }
 
@@ -362,19 +321,16 @@ impl Broadcast {
         let test = matches!(capture.display.target, Target::Test);
         let threads =
             (thread::available_parallelism().map_or(2, usize::from) / options.parallel).max(1);
-        let gpu = !test
-            && options.encoder == VideoEncoder::Automatic
-            && options.hardware
-            && !hardware_encoders(PRESETS[1]).is_empty();
-        let codec = if options.encoder == VideoEncoder::OpenH264
-            || (options.encoder == VideoEncoder::Automatic
-                && !gpu
-                && gst::ElementFactory::find("openh264enc").is_some())
-        {
-            Codec::OpenH264
-        } else {
-            Codec::Vp8
-        };
+        let candidates = codec::candidates(
+            options.encoder,
+            Encoders {
+                gpu: !test && options.hardware && !hardware_encoders(PRESETS[1]).is_empty(),
+                openh264: gst::ElementFactory::find("openh264enc").is_some(),
+            },
+        );
+        // Hardware H.264 first when offered; `codec` is the software fallback.
+        let gpu = candidates.first() == Some(&Codec::H264Gpu);
+        let codec = *candidates.last().context("Nenhum codificador de vídeo disponível.")?;
         let requested = |codec: Codec| {
             let measured = options
                 .performance
@@ -716,6 +672,19 @@ impl Broadcast {
 
         let kf_video = video.clone();
         let kf_encoder = pipeline.by_name("video_encoder");
+        let force_keyframe: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
+                .all_headers(true)
+                .build();
+            if let Some(enc) = kf_encoder.as_ref() {
+                let _ = enc.send_event(ev.clone());
+            }
+            if let Some(pad) = kf_video.static_pad("sink") {
+                let _ = pad.push_event(ev);
+            }
+        });
+        let keyframes = Arc::new(Mutex::new(KeyframePacer::new(MIN_FORCED_KEYFRAME_INTERVAL)));
+        let request_keyframe = paced_keyframes(keyframes.clone(), force_keyframe);
         let publisher = moq::Publisher::start(
             options.id,
             options.lan,
@@ -725,17 +694,7 @@ impl Broadcast {
             preset.fps,
             audio_pipeline.is_some(),
             log.clone(),
-            Arc::new(move || {
-                let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
-                    .all_headers(true)
-                    .build();
-                if let Some(enc) = kf_encoder.as_ref() {
-                    let _ = enc.send_event(ev.clone());
-                }
-                if let Some(pad) = kf_video.static_pad("sink") {
-                    let _ = pad.push_event(ev);
-                }
-            }),
+            request_keyframe.clone(),
         )?;
 
         if let Some(video_sink) = pipeline
@@ -743,6 +702,7 @@ impl Broadcast {
             .and_downcast::<gst_app::AppSink>()
         {
             let pub_v = publisher.clone();
+            let produced = keyframes.clone();
             video_sink.set_callbacks(
                 gst_app::AppSinkCallbacks::builder()
                     .new_sample(move |sink| {
@@ -752,6 +712,9 @@ impl Broadcast {
                         if let Some(buffer) = sample.buffer() {
                             let pts_ms = buffer.pts().map_or(0, |t| t.mseconds());
                             let keyframe = is_video_keyframe(buffer);
+                            if keyframe && let Ok(mut pacer) = produced.lock() {
+                                pacer.keyframe_produced(Instant::now());
+                            }
                             if let Ok(map) = buffer.map_readable() {
                                 pub_v.push_video(pts_ms, keyframe, map.as_slice().to_vec());
                             }
@@ -785,7 +748,7 @@ impl Broadcast {
             );
         }
 
-        let mut adaptive = Adaptive::new(options.quality, preset.kbps);
+        let mut adaptive = Adaptive::new(options.quality, preset.kbps, Instant::now());
         let mut active_preset = preset;
         if !options.lan {
             let start_kbps = adaptive.enable_internet_slow_start();
@@ -799,7 +762,6 @@ impl Broadcast {
         let mut broadcast = Self {
             id: options.id,
             title: options.title.clone(),
-            video,
             audio: pipeline.by_name("audio"),
             rate_limit,
             setup: options.clone(),
@@ -822,6 +784,7 @@ impl Broadcast {
             _capture: None,
             started: Instant::now(),
             last_keyframe: Instant::now(),
+            request_keyframe,
             preview,
         };
         if let Err(error) = broadcast.pipeline.set_state(gst::State::Playing) {
@@ -1019,13 +982,7 @@ impl Broadcast {
                 Duration::from_secs(4)
             };
             if viewers > 0 && self.last_keyframe.elapsed() >= keyframe_interval {
-                if let Some(pad) = self.video.static_pad("sink") {
-                    pad.push_event(
-                        gst_video::UpstreamForceKeyUnitEvent::builder()
-                            .all_headers(true)
-                            .build(),
-                    );
-                }
+                (self.request_keyframe)();
                 self.last_keyframe = Instant::now();
             }
             let loss = aggregate_peer_metric(losses);
@@ -1048,14 +1005,18 @@ impl Broadcast {
                             && sample.encoded_fps * 5 < sample.capture_fps * 4))
             });
             if let Some(change) = adaptive.adjust_pcc(
-                viewers,
-                total_viewers.max(viewers),
-                loss,
-                max_rtt,
-                congested,
-                slow,
-                encoded_fps,
-                target_fps,
+                Instant::now(),
+                quality::Signals {
+                    viewers,
+                    total_viewers: total_viewers.max(viewers),
+                    loss_rate: loss,
+                    rtt_ms: max_rtt,
+                    congested,
+                    below_fps_floor: slow,
+                    capture_fps: self.metrics.latest.map(|sample| sample.capture_fps),
+                    encoded_fps,
+                    target_fps,
+                },
             ) {
                 let prev_kbps = self.preset.kbps;
                 let (old_w, old_h, old_fps) = (self.preset.width, self.preset.height, self.preset.fps);
@@ -1197,7 +1158,7 @@ impl Broadcast {
         self.preset.kbps = requested.kbps;
         self.nominal.kbps = requested.kbps;
         self.setup.quality = quality;
-        self.adaptive = Adaptive::new(quality, requested.kbps);
+        self.adaptive = Adaptive::new(quality, requested.kbps, Instant::now());
         self.log.info(
             "desempenho",
             format_args!(
@@ -1312,6 +1273,35 @@ fn encoder_pipeline(codec: Codec, preset: Preset, threads: usize) -> Result<Stri
     }
 }
 
+/// Routes every keyframe request of a broadcast through its pacer. A request
+/// made during the cooldown arms one timer that forces the keyframe when due,
+/// unless the encoder emits one on its own first.
+fn paced_keyframes(
+    pacer: Arc<Mutex<KeyframePacer>>,
+    force: Arc<dyn Fn() + Send + Sync>,
+) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        let Ok(request) = pacer.lock().map(|mut pacer| pacer.request(Instant::now())) else {
+            return;
+        };
+        match request {
+            KeyframeRequest::Force => force(),
+            KeyframeRequest::Wait(delay) => {
+                let (pacer, force) = (pacer.clone(), force.clone());
+                let _ = thread::Builder::new()
+                    .name("keyframe-pacer".into())
+                    .spawn(move || {
+                        thread::sleep(delay);
+                        if pacer.lock().is_ok_and(|mut pacer| pacer.poll(Instant::now())) {
+                            force();
+                        }
+                    });
+            }
+            KeyframeRequest::Pending => {}
+        }
+    })
+}
+
 pub(crate) fn is_video_keyframe(buffer: &gst::BufferRef) -> bool {
     // Note: h264parse with config-interval=-1 and alignment=au sets GST_BUFFER_FLAG_HEADER
     // on IDR Access Units because SPS/PPS headers are prepended into the same buffer.
@@ -1321,20 +1311,26 @@ pub(crate) fn is_video_keyframe(buffer: &gst::BufferRef) -> bool {
 
 pub fn test_performance(encoder: VideoEncoder, hardware: bool) -> Result<Performance> {
     let threads = thread::available_parallelism().map_or(2, usize::from);
-    let (codec, encoder_fps) = match encoder {
-        VideoEncoder::OpenH264 => (Codec::OpenH264, benchmark(Codec::OpenH264, threads)?),
-        VideoEncoder::Automatic if hardware => match benchmark(Codec::H264Gpu, threads) {
-            Ok(fps) => (Codec::H264Gpu, fps),
-            Err(_) => (Codec::Vp8, benchmark(Codec::Vp8, threads)?),
-        },
-        _ => (Codec::Vp8, benchmark(Codec::Vp8, threads)?),
+    let available = Encoders {
+        gpu: hardware,
+        openh264: gst::ElementFactory::find("openh264enc").is_some(),
     };
-    Ok(Performance {
-        upload_kbps: None,
-        threads,
-        encoder: codec.label().into(),
-        encoder_fps,
-    })
+    // Measure the codec Broadcast::start will stream: the first that works.
+    let mut failure = None;
+    for codec in codec::candidates(encoder, available) {
+        match benchmark(codec, threads) {
+            Ok(encoder_fps) => {
+                return Ok(Performance {
+                    upload_kbps: None,
+                    threads,
+                    encoder: codec.label().into(),
+                    encoder_fps,
+                });
+            }
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(failure.unwrap_or_else(|| anyhow!("Nenhum codificador de vídeo disponível.")))
 }
 
 fn benchmark(codec: Codec, threads: usize) -> Result<u32> {
@@ -1485,6 +1481,28 @@ fn hardware_encoders(preset: Preset) -> Vec<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    #[test]
+    fn automatic_benchmark_without_a_gpu_measures_the_codec_the_broadcast_streams() -> Result<()>
+    {
+        gst::init()?;
+        if gst::ElementFactory::find("vp8enc").is_none() {
+            eprintln!("skipping: no software encoder (vp8enc) installed");
+            return Ok(());
+        }
+        // Broadcast::start streams OpenH264 in Automatic mode without a GPU
+        // whenever it is installed, and VP8 otherwise.
+        let streamed = if gst::ElementFactory::find("openh264enc").is_some() {
+            Codec::OpenH264
+        } else {
+            Codec::Vp8
+        };
+
+        let report = test_performance(VideoEncoder::Automatic, false)?;
+
+        assert_eq!(report.encoder, streamed.label());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn h264parse_keyframes_flow_through_moq() -> Result<()> {

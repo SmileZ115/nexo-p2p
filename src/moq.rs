@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode,
-    endpoint::{Connection, PathId, QuicTransportConfig, VarInt, presets},
+    endpoint::{Connection, PathId, PortmapperConfig, QuicTransportConfig, VarInt, presets},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -32,7 +32,19 @@ const FLAG_KEYFRAME: u8 = 1 << 0;
 const MAX_CONTROL_BYTES: usize = 64 * 1024;
 const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
 const GOP_WRITE_TIMEOUT: Duration = Duration::from_millis(2500);
+/// How long a video sender waits for stream credit before dropping the GOP.
+const GOP_OPEN_TIMEOUT: Duration = GOP_WRITE_TIMEOUT;
+/// How long an audio object may take to write, or its group to get stream
+/// credit, before the 100 ms group is dropped.
+const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const AUDIO_GROUP_FRAMES: usize = 5;
+/// Uni streams a peer may keep open towards this endpoint. Audio opens one per
+/// 100 ms group and video one per GOP, and a stream's credit only returns once
+/// it is fully delivered. On a relayed path that takes 10+ s to drain (12-14 s
+/// RTTs in user logs), QUIC's default of 100 ran out after ~9 s and every
+/// sender blocked in `open_uni` (0 fps). Bytes in flight stay bounded by the
+/// send window; this only stops the stream count from being the first limit.
+const MAX_CONCURRENT_UNI_STREAMS: u32 = 512;
 
 static RUNTIME: OnceLock<Handle> = OnceLock::new();
 
@@ -242,6 +254,7 @@ fn selected_path_label(conn: &Connection) -> &'static str {
 pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
     let transport = QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(5))
+        .max_concurrent_uni_streams(VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS))
         .send_window(if lan { 4 * 1024 * 1024 } else { 1_500_000 })
         .receive_window(VarInt::from_u32(if lan { 4 * 1024 * 1024 } else { 2 * 1024 * 1024 }))
         .stream_receive_window(VarInt::from_u32(if lan { 2 * 1024 * 1024 } else { 1024 * 1024 }))
@@ -253,7 +266,10 @@ pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
         } else {
             RelayMode::Default
         });
-    if !lan {
+    if lan {
+        // A LAN-only session has no use for a router port open to the Internet.
+        builder = builder.portmapper_config(PortmapperConfig::Disabled);
+    } else {
         builder = builder.dns_resolver(hybrid_dns_resolver()).proxy_from_env();
     }
     if accept_alpn {
@@ -789,8 +805,8 @@ impl Publisher {
                 if let Ok(mut t) = peer.telemetry.try_lock() {
                     t.sent_groups_local += 1;
                 }
-                match conn.open_uni().await {
-                    Ok(mut stream) => {
+                match timeout(GOP_OPEN_TIMEOUT, conn.open_uni()).await {
+                    Ok(Ok(mut stream)) => {
                         let _ = stream.set_priority(VIDEO_PRIORITY);
                         if write_uni_header(&mut stream, TRACK_VIDEO, frame.group_id)
                             .await
@@ -802,7 +818,18 @@ impl Publisher {
                             continue;
                         }
                     }
-                    Err(_) => break,
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        // No stream credit: the viewer's backlog is not draining.
+                        // Drop this GOP like a write timeout instead of blocking
+                        // every later frame behind it.
+                        if let Ok(mut t) = peer.telemetry.try_lock() {
+                            t.lost_groups_local += 1;
+                        }
+                        skip_until_keyframe = true;
+                        (kf_trigger)();
+                        continue;
+                    }
                 }
             }
             let Some((group_id, stream)) = current.as_mut() else {
@@ -852,6 +879,7 @@ impl Publisher {
         stop: &mut watch::Receiver<bool>,
     ) {
         let mut current: Option<(u64, iroh::endpoint::SendStream)> = None;
+        let mut dropped_group = None;
         loop {
             let frame = tokio::select! {
                 _ = stop.changed() => break,
@@ -860,25 +888,35 @@ impl Publisher {
                     None => break,
                 }
             };
+            if dropped_group == Some(frame.group_id) {
+                continue;
+            }
             if frame.object_id == 0 || current.as_ref().is_none_or(|(g, _)| *g != frame.group_id) {
                 if let Some((_, mut prev)) = current.take() {
                     let _ = prev.finish();
                 }
-                if let Ok(mut stream) = conn.open_uni().await {
-                    let _ = stream.set_priority(AUDIO_PRIORITY);
-                    if write_uni_header(&mut stream, TRACK_AUDIO, frame.group_id)
-                        .await
-                        .is_ok()
-                    {
-                        current = Some((frame.group_id, stream));
+                match timeout(AUDIO_WRITE_TIMEOUT, conn.open_uni()).await {
+                    Ok(Ok(mut stream)) => {
+                        let _ = stream.set_priority(AUDIO_PRIORITY);
+                        if write_uni_header(&mut stream, TRACK_AUDIO, frame.group_id)
+                            .await
+                            .is_ok()
+                        {
+                            current = Some((frame.group_id, stream));
+                        }
                     }
-                } else {
-                    break;
+                    Ok(Err(_)) => break,
+                    Err(_) => {
+                        // No stream credit: drop this 100 ms group rather than
+                        // queueing every later frame behind it.
+                        dropped_group = Some(frame.group_id);
+                        continue;
+                    }
                 }
             }
             if let Some((_, stream)) = current.as_mut() {
                 let res = timeout(
-                    Duration::from_millis(250),
+                    AUDIO_WRITE_TIMEOUT,
                     write_object(
                         stream,
                         frame.object_id,
@@ -1243,6 +1281,140 @@ mod tests {
     #[cfg(not(unix))]
     fn process_cpu_ms() -> f64 {
         0.0
+    }
+
+    /// A publisher-side connection to `viewer`, which dials it like the app does.
+    async fn publisher_connection_to(viewer: &Endpoint) -> Result<(Endpoint, Connection, Connection)> {
+        let publisher = bind_endpoint(true, true).await?;
+        let accepted = async {
+            let incoming = publisher.accept().await.context("no incoming connection")?;
+            anyhow::Ok(incoming.await?)
+        };
+        let (dialed, accepted) = tokio::join!(viewer.connect(publisher.addr(), ALPN), accepted);
+        let (viewer_conn, publisher_conn) = (dialed?, accepted?);
+        Ok((publisher, publisher_conn, viewer_conn))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_viewer_slow_to_drain_does_not_stall_30_s_of_audio_groups() -> Result<()> {
+        let viewer = bind_endpoint(true, false).await?;
+        // The viewer never gets to read these streams (a relayed path whose
+        // backlog takes 10+ s to drain), so none returns its stream credit.
+        let (_publisher, conn, _viewer_conn) = publisher_connection_to(&viewer).await?;
+
+        let audio_groups_in_30_s = 30 * 1000 / (AUDIO_GROUP_FRAMES as u64 * 20);
+        for group in 0..audio_groups_in_30_s {
+            let mut stream = timeout(Duration::from_secs(1), conn.open_uni())
+                .await
+                .map_err(|_| anyhow::anyhow!("open_uni stalled after {group} audio groups"))??;
+            write_uni_header(&mut stream, TRACK_AUDIO, group).await?;
+            stream.finish()?;
+        }
+        Ok(())
+    }
+
+    fn test_peer() -> Arc<PeerInvite> {
+        let (stop, _) = watch::channel(false);
+        Arc::new(PeerInvite {
+            id: Uuid::new_v4(),
+            token: Uuid::new_v4(),
+            created: Instant::now(),
+            nick: Mutex::new(None),
+            state: AtomicU8::new(ConnState::Connected as u8),
+            ended_at: Mutex::new(None),
+            telemetry: Mutex::new(PeerTelemetry::default()),
+            video_tx: Mutex::new(None),
+            audio_tx: Mutex::new(None),
+            stop,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_video_sender_without_stream_credit_drops_the_gop_instead_of_hanging() -> Result<()> {
+        // A viewer that grants a single uni stream and never reads it.
+        let transport = QuicTransportConfig::builder()
+            .max_concurrent_uni_streams(VarInt::from_u32(1))
+            .build();
+        let viewer = Endpoint::builder(presets::Minimal)
+            .transport_config(transport)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let (_publisher, conn, _viewer_conn) = publisher_connection_to(&viewer).await?;
+        let peer = test_peer();
+        let keyframe_requests = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = mpsc::channel(64);
+        let sender = tokio::spawn({
+            let (peer, requests) = (peer.clone(), keyframe_requests.clone());
+            let mut stop = peer.stop.subscribe();
+            async move {
+                let request: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                    requests.fetch_add(1, Relaxed);
+                });
+                Publisher::run_video_sender(conn, rx, peer, request, &mut stop).await;
+            }
+        });
+
+        for group_id in 0..3u64 {
+            for object_id in 0..3u32 {
+                tx.send(MediaFrame {
+                    track: TRACK_VIDEO,
+                    group_id,
+                    object_id,
+                    pts_ms: group_id * 1000 + u64::from(object_id) * 16,
+                    keyframe: object_id == 0,
+                    payload: Arc::from(vec![0u8; 1_000]),
+                })
+                .await?;
+            }
+        }
+        drop(tx);
+
+        timeout(Duration::from_secs(15), sender)
+            .await
+            .context("the video sender hung waiting for stream credit")??;
+        assert!(peer.telemetry.lock().unwrap().lost_groups_local >= 1);
+        assert!(keyframe_requests.load(Relaxed) >= 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_audio_sender_without_stream_credit_drops_groups_instead_of_hanging() -> Result<()> {
+        let transport = QuicTransportConfig::builder()
+            .max_concurrent_uni_streams(VarInt::from_u32(1))
+            .build();
+        let viewer = Endpoint::builder(presets::Minimal)
+            .transport_config(transport)
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let (_publisher, conn, _viewer_conn) = publisher_connection_to(&viewer).await?;
+        let peer = test_peer();
+        let (tx, rx) = mpsc::channel(64);
+        let sender = tokio::spawn({
+            let mut stop = peer.stop.subscribe();
+            async move { Publisher::run_audio_sender(conn, rx, &mut stop).await }
+        });
+
+        for group_id in 0..3u64 {
+            for object_id in 0..AUDIO_GROUP_FRAMES as u32 {
+                tx.send(MediaFrame {
+                    track: TRACK_AUDIO,
+                    group_id,
+                    object_id,
+                    pts_ms: (group_id * AUDIO_GROUP_FRAMES as u64 + u64::from(object_id)) * 20,
+                    keyframe: false,
+                    payload: Arc::from(vec![0u8; 160]),
+                })
+                .await?;
+            }
+        }
+        drop(tx);
+
+        timeout(Duration::from_secs(10), sender)
+            .await
+            .context("the audio sender hung waiting for stream credit")??;
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

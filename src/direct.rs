@@ -164,7 +164,8 @@ pub async fn bind(key: SecretKey, lan: bool) -> Result<Endpoint> {
                 .build(),
         );
     let endpoint = if lan {
-        endpoint
+        // A LAN-only session has no use for a router port open to the Internet.
+        endpoint.portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
     } else {
         endpoint
             .dns_resolver(crate::room::hybrid_dns_resolver())

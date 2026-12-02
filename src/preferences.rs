@@ -9,26 +9,7 @@ use uuid::Uuid;
 
 use crate::{quality::Performance, signal};
 
-#[derive(Clone, Copy, Default, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VideoEncoder {
-    #[default]
-    Automatic,
-    Vp8,
-    OpenH264,
-}
-
-impl VideoEncoder {
-    pub const ALL: [Self; 3] = [Self::Automatic, Self::Vp8, Self::OpenH264];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Automatic => "Automático",
-            Self::Vp8 => "VP8 · CPU",
-            Self::OpenH264 => "OpenH264 · CPU",
-        }
-    }
-}
+pub use janjinha_core::codec::VideoEncoder;
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

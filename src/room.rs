@@ -11,7 +11,8 @@ use iroh::{
     Endpoint, EndpointAddr, RelayMode, SecretKey, TransportAddr, Watcher,
     address_lookup::{DnsAddressLookup, PkarrPublisher, PkarrResolver},
     endpoint::{
-        BindOpts, Connection, Incoming, QuicTransportConfig, RecvStream, SendStream,
+        BindOpts, Connection, Incoming, PortmapperConfig, QuicTransportConfig, RecvStream,
+        SendStream,
         TransportAddrUsage, presets,
     },
 };
@@ -1083,7 +1084,10 @@ async fn bind(lan: bool, owner: Option<&RoomOwner>, log: &Diagnostics) -> Result
             } else {
                 RelayMode::Default
             });
-        if !lan {
+        if lan {
+            // A LAN-only room has no use for a router port open to the Internet.
+            builder = builder.portmapper_config(PortmapperConfig::Disabled);
+        } else {
             builder = builder
                 .dns_resolver(hybrid_dns_resolver())
                 .proxy_from_env()
