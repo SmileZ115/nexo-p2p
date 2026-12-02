@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use janjinha_core::{
-    codec::{OLDER_VIEWER_DECODES, VideoFormat},
+    codec::VideoFormat,
     delivery::FrameDelivery,
     route::{Route, RouteLog, RouteReport},
 };
@@ -471,18 +471,19 @@ pub struct PeerInvite {
     /// Video formats the viewer said it decodes; `None` until it subscribes,
     /// and for a viewer that does not say (0.22.12 and older).
     pub decoders: Mutex<Option<Vec<VideoFormat>>>,
+    /// The format the invite named. A viewer that does not say what it
+    /// decodes built its one decoder for this format.
+    pub offered: Option<VideoFormat>,
     pub stop: watch::Sender<bool>,
 }
 
 impl PeerInvite {
     /// Whether this viewer can decode video in `format`.
     pub fn decodes(&self, format: VideoFormat) -> bool {
-        self.decoders
-            .lock()
-            .unwrap()
-            .as_deref()
-            .unwrap_or(OLDER_VIEWER_DECODES)
-            .contains(&format)
+        match self.decoders.lock().unwrap().as_deref() {
+            Some(decoders) => decoders.contains(&format),
+            None => self.offered == Some(format),
+        }
     }
 
     /// Whether this viewer reads `TRACK_VIDEO_TAGGED`.
@@ -620,6 +621,7 @@ impl Publisher {
             "A transmissão aceita até {max_peers} conexões."
         );
         let (stop, _) = watch::channel(false);
+        let codec = self.codec.lock().unwrap().clone();
         let peer = Arc::new(PeerInvite {
             id: Uuid::new_v4(),
             token: Uuid::new_v4(),
@@ -631,6 +633,7 @@ impl Publisher {
             video_tx: Mutex::new(None),
             audio_tx: Mutex::new(None),
             decoders: Mutex::new(None),
+            offered: VideoFormat::from_name(&codec),
             stop,
         });
         let token = peer.token;
@@ -639,7 +642,7 @@ impl Publisher {
             addr: self.endpoint.addr(),
             stream_id: self.stream_id,
             token,
-            codec: self.codec.lock().unwrap().clone(),
+            codec,
             width: self.width.load(Relaxed),
             height: self.height.load(Relaxed),
             fps: self.fps.load(Relaxed),
@@ -1517,6 +1520,7 @@ mod tests {
             video_tx: Mutex::new(None),
             audio_tx: Mutex::new(None),
             decoders: Mutex::new(None),
+            offered: Some(VideoFormat::H264),
             stop,
         })
     }
@@ -1923,9 +1927,10 @@ mod tests {
         Ok(())
     }
 
-    /// A broadcast that changes codec mid-stream (H.265, then H.264) must
-    /// never hand a viewer a frame it cannot decode: an older viewer would
-    /// feed H.265 to its H.264 decoder. Every payload names its format.
+    /// A broadcast that changes codec mid-stream (H.265, VP8, then H.264)
+    /// must never hand a viewer a frame it cannot decode. An older viewer
+    /// built its decoder for the codec its invite named (H.264) and would
+    /// feed it H.265 or VP8. Every payload names its format.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn each_viewer_gets_only_the_formats_it_decodes() -> Result<()> {
         let temp_dir = std::env::temp_dir().join(format!("janjinha-formats-{}", Uuid::new_v4()));
@@ -1971,7 +1976,7 @@ mod tests {
 
         let t0 = Instant::now();
         let mut sent = 0u64;
-        for format in [VideoFormat::H265, VideoFormat::H264] {
+        for format in [VideoFormat::H265, VideoFormat::Vp8, VideoFormat::H264] {
             for frame in 0..60 {
                 publisher.push_video(
                     format,
@@ -2001,6 +2006,7 @@ mod tests {
             );
         }
         for (format, payload) in newer_frames.iter() {
+            assert_ne!(*format, VideoFormat::Vp8, "the newer viewer got VP8");
             assert_eq!(payload.as_slice(), format.name().as_bytes());
         }
         let older_frames = older_frames.lock().unwrap();
