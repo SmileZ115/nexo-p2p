@@ -195,7 +195,8 @@ pub struct Signals {
     pub viewers: usize,
     /// Viewers of every broadcast on this machine (they share the upload).
     pub total_viewers: usize,
-    /// Fraction of MoQ groups dropped (median across peers), if measured.
+    /// Fraction of video frames (or whole MoQ groups) the worst viewer lost,
+    /// if measured; see `delivery::broadcast_loss`.
     pub loss_rate: Option<f64>,
     /// Round-trip time of the viewers' paths (median), if measured.
     pub rtt_ms: Option<f64>,

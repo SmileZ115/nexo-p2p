@@ -3,7 +3,7 @@
 //! GOP: the viewer gets the keyframe and a few deltas of each group, so no
 //! group counts as lost while the picture runs at 8 fps.
 
-use janjinha_core::delivery::FrameDelivery;
+use janjinha_core::delivery::{FrameDelivery, broadcast_loss};
 
 const FPS: u64 = 60;
 
@@ -58,4 +58,13 @@ fn the_first_report_only_sets_the_baseline() {
     let reports = stream(2, |frame| frame >= 30, |_| 0);
 
     assert_eq!(reports, vec![None, Some(0.0)]);
+}
+
+#[test]
+fn the_viewer_losing_the_most_frames_sets_the_loss_of_the_broadcast() {
+    // One encoder serves everyone: if the relayed viewer loses 85% of the
+    // frames, the bitrate must come down even though the other viewer is fine.
+    assert_eq!(broadcast_loss([0.0, 0.85]), Some(0.85));
+    assert_eq!(broadcast_loss([0.02, 0.0, 0.01]), Some(0.02));
+    assert_eq!(broadcast_loss([]), None);
 }

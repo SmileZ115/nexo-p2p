@@ -63,3 +63,10 @@ impl FrameDelivery {
         Some((sent.saturating_sub(arrived) as f64 / sent as f64).clamp(0.0, 1.0))
     }
 }
+
+/// Loss that drives the bitrate of a broadcast: its worst viewer's. One
+/// encoder serves every viewer, so a bitrate that one path cannot carry
+/// leaves that viewer at a few fps however well the others do.
+pub fn broadcast_loss(viewer_losses: impl IntoIterator<Item = f64>) -> Option<f64> {
+    viewer_losses.into_iter().reduce(f64::max)
+}

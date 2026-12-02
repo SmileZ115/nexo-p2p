@@ -985,7 +985,7 @@ impl Broadcast {
                 (self.request_keyframe)();
                 self.last_keyframe = Instant::now();
             }
-            let loss = aggregate_peer_metric(losses);
+            let loss = janjinha_core::delivery::broadcast_loss(losses);
             let max_rtt = aggregate_peer_metric(rtts);
             let idle_source = self
                 .metrics
