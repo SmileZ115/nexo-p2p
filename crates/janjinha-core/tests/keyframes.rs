@@ -46,9 +46,14 @@ fn a_keyframe_the_encoder_made_on_its_own_answers_waiting_viewers() {
     pacer.keyframe_produced(t0 + ms(600)); // the encoder's own GOP boundary
 
     assert!(!pacer.poll(t0 + ms(1_000)), "already answered");
-    assert_eq!(
-        pacer.request(t0 + ms(1_100)),
-        Request::Wait(ms(500)),
-        "the interval counts from the latest keyframe"
-    );
+}
+
+#[test]
+fn a_viewer_joining_right_after_a_natural_keyframe_gets_one_immediately() {
+    let t0 = Instant::now();
+    let mut pacer = KeyframePacer::new(MIN_INTERVAL);
+    pacer.keyframe_produced(t0); // the encoder's own GOP boundary
+
+    // Only forced keyframes are paced: the joiner must not wait a whole GOP.
+    assert_eq!(pacer.request(t0 + ms(100)), Request::Force);
 }

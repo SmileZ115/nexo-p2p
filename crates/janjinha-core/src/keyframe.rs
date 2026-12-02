@@ -21,7 +21,7 @@ pub enum Request {
 
 pub struct KeyframePacer {
     min_interval: Duration,
-    last_keyframe: Option<Instant>,
+    last_forced: Option<Instant>,
     /// When the deferred request is due, if one is waiting.
     deferred_until: Option<Instant>,
 }
@@ -30,7 +30,7 @@ impl KeyframePacer {
     pub fn new(min_interval: Duration) -> Self {
         Self {
             min_interval,
-            last_keyframe: None,
+            last_forced: None,
             deferred_until: None,
         }
     }
@@ -40,24 +40,25 @@ impl KeyframePacer {
         if self.deferred_until.is_some() {
             return Request::Pending;
         }
-        match self.last_keyframe {
+        match self.last_forced {
             Some(last) if now.saturating_duration_since(last) < self.min_interval => {
                 let due = last + self.min_interval;
                 self.deferred_until = Some(due);
                 Request::Wait(due.saturating_duration_since(now))
             }
             _ => {
-                self.last_keyframe = Some(now);
+                self.last_forced = Some(now);
                 Request::Force
             }
         }
     }
 
-    /// The encoder emitted a keyframe (forced or at its own GOP boundary):
-    /// it answers any waiting request and restarts the interval.
-    pub fn keyframe_produced(&mut self, now: Instant) {
+    /// The encoder emitted a keyframe (forced or at its own GOP boundary): it
+    /// answers any waiting request. Only forced keyframes count towards the
+    /// interval, so a viewer who joins just after a natural one is not kept
+    /// waiting for a whole GOP.
+    pub fn keyframe_produced(&mut self, _now: Instant) {
         self.deferred_until = None;
-        self.last_keyframe = Some(now);
     }
 
     /// Whether the deferred request is due; if so, force a keyframe now.
@@ -65,7 +66,7 @@ impl KeyframePacer {
         match self.deferred_until {
             Some(due) if now >= due => {
                 self.deferred_until = None;
-                self.last_keyframe = Some(now);
+                self.last_forced = Some(now);
                 true
             }
             _ => false,
