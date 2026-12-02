@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode,
-    endpoint::{Connection, PathId, QuicTransportConfig, presets},
+    endpoint::{Connection, PathId, QuicTransportConfig, VarInt, presets},
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -215,9 +215,36 @@ impl ConnState {
     }
 }
 
+fn selected_path_rtt_ms(conn: &Connection) -> Option<f64> {
+    let paths = conn.paths();
+    paths
+        .iter()
+        .find(|p| p.is_selected())
+        .or_else(|| paths.iter().next())
+        .map(|p| p.rtt().as_secs_f64() * 1000.0)
+        .or_else(|| conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0))
+}
+
+fn selected_path_label(conn: &Connection) -> &'static str {
+    let paths = conn.paths();
+    let Some(path) = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next()) else {
+        return "indefinido";
+    };
+    if path.is_ip() {
+        "direto"
+    } else if path.is_relay() {
+        "relay"
+    } else {
+        "indefinido"
+    }
+}
+
 pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
     let transport = QuicTransportConfig::builder()
         .keep_alive_interval(Duration::from_secs(5))
+        .send_window(if lan { 4 * 1024 * 1024 } else { 1_500_000 })
+        .receive_window(VarInt::from_u32(if lan { 4 * 1024 * 1024 } else { 2 * 1024 * 1024 }))
+        .stream_receive_window(VarInt::from_u32(if lan { 2 * 1024 * 1024 } else { 1024 * 1024 }))
         .build();
     let mut builder = Endpoint::builder(presets::Minimal)
         .transport_config(transport)
@@ -632,7 +659,11 @@ impl Publisher {
         peer.state.store(ConnState::Connected as u8, Relaxed);
         log.info(
             "moq",
-            format_args!("amigo={} conectado via QUIC/MoQ", peer.label()),
+            format_args!(
+                "amigo={} conectado via QUIC/MoQ · rota={}",
+                peer.label(),
+                selected_path_label(&conn),
+            ),
         );
         (self.keyframe_trigger)();
 
@@ -682,7 +713,7 @@ impl Publisher {
                                 last_kf_ctrl = Instant::now();
                                 (kf_ctrl)();
                             }
-                            let rtt_ms = conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0);
+                            let rtt_ms = selected_path_rtt_ms(&conn);
                             if let Ok(mut t) = peer.telemetry.lock() {
                                 t.record_telemetry(
                                     Instant::now(),
@@ -720,6 +751,7 @@ impl Publisher {
         stop: &mut watch::Receiver<bool>,
     ) {
         let mut current: Option<(u64, iroh::endpoint::SendStream)> = None;
+        let mut prev_stream: Option<iroh::endpoint::SendStream> = None;
         let mut skip_until_keyframe = true;
         loop {
             let frame = tokio::select! {
@@ -735,6 +767,9 @@ impl Publisher {
             if !frame.keyframe && current.is_some() && rx.len() > 30 {
                 // Severe congestion backlog (>500ms at 60fps): drop delta frames so audio
                 // keeps QUIC priority and jump cleanly to the next keyframe.
+                if let Some(mut older) = prev_stream.take() {
+                    let _ = older.reset(1u32.into());
+                }
                 if let Some((_, mut old)) = current.take() {
                     let _ = old.reset(1u32.into());
                 }
@@ -744,8 +779,12 @@ impl Publisher {
             }
             if frame.keyframe {
                 skip_until_keyframe = false;
+                if let Some(mut older) = prev_stream.take() {
+                    let _ = older.reset(1u32.into());
+                }
                 if let Some((_, mut prev)) = current.take() {
                     let _ = prev.finish();
+                    prev_stream = Some(prev);
                 }
                 if let Ok(mut t) = peer.telemetry.try_lock() {
                     t.sent_groups_local += 1;
@@ -786,6 +825,9 @@ impl Publisher {
             )
             .await;
             if !matches!(res, Ok(Ok(()))) {
+                if let Some(mut older) = prev_stream.take() {
+                    let _ = older.reset(1u32.into());
+                }
                 if let Some((_, mut old)) = current.take() {
                     let _ = old.reset(1u32.into());
                 }
@@ -795,6 +837,9 @@ impl Publisher {
                 skip_until_keyframe = true;
                 (kf_trigger)();
             }
+        }
+        if let Some(mut older) = prev_stream.take() {
+            let _ = older.reset(1u32.into());
         }
         if let Some((_, mut prev)) = current.take() {
             let _ = prev.finish();
@@ -984,7 +1029,13 @@ pub fn spawn_subscriber(
         match timeout(Duration::from_secs(10), read_control(&mut ctrl_recv)).await {
             Ok(Ok(ControlMsg::SubscribeOk { .. })) => {
                 sub.state.store(ConnState::Connected as u8, Relaxed);
-                log.info("moq", format_args!("amigo={id} conectado via QUIC/MoQ"));
+                log.info(
+                    "moq",
+                    format_args!(
+                        "amigo={id} conectado via QUIC/MoQ · rota={}",
+                        selected_path_label(&conn),
+                    ),
+                );
             }
             Ok(Ok(ControlMsg::SubscribeError { message })) => {
                 *sub.error.lock().unwrap() = Some(message);
@@ -1095,7 +1146,7 @@ pub fn spawn_subscriber(
                     } else {
                         Some(0.0)
                     };
-                    let rtt_ms = conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0);
+                    let rtt_ms = selected_path_rtt_ms(&conn);
                     if let Ok(mut net) = sub.network.lock() {
                         net.sampled_at = Some(Instant::now());
                         net.kbps = Some(((delta_bytes as f64 * 8.0 / dt) / 1000.0).round() as u32);

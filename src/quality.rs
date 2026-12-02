@@ -170,6 +170,8 @@ pub struct Adaptive {
     clean_since: Option<Instant>,
     critical_fps_since: Option<Instant>,
     prev_rtt_ms: Option<f64>,
+    rtt_ewma_ms: Option<f64>,
+    rtt_spike_samples: u8,
     last_rtt_gradient: f64,
     prev_utility: Option<f64>,
     pcc_dir: i8,
@@ -230,6 +232,8 @@ impl Adaptive {
             clean_since: None,
             critical_fps_since: None,
             prev_rtt_ms: None,
+            rtt_ewma_ms: None,
+            rtt_spike_samples: 0,
             last_rtt_gradient: 0.0,
             prev_utility: None,
             pcc_dir: 1,
@@ -285,7 +289,14 @@ impl Adaptive {
         let encoder_healthy =
             !below_fps_floor && encoded_fps.is_some_and(|fps| fps >= healthy_fps_floor);
 
-        let rtt_gradient = match (rtt_ms, self.prev_rtt_ms) {
+        let prev_rtt = self.rtt_ewma_ms;
+        let smoothed_rtt = match (rtt_ms, prev_rtt) {
+            (Some(cur), Some(prev)) => Some(prev * 0.65 + cur * 0.35),
+            (Some(cur), None) => Some(cur),
+            (None, prev) => prev,
+        };
+        self.rtt_ewma_ms = smoothed_rtt;
+        let rtt_gradient = match (smoothed_rtt, prev_rtt) {
             (Some(cur), Some(prev)) => ((cur - prev) / dt / 100.0).clamp(-1.0, 1.0),
             _ => 0.0,
         };
@@ -299,6 +310,13 @@ impl Adaptive {
         let _ = self.prev_utility.replace(utility);
 
         let congested = self.network && congested;
+        let rtt_rising = rtt_gradient > 0.50 && smoothed_rtt.is_some_and(|rtt| rtt >= 200.0);
+        self.rtt_spike_samples = if rtt_rising {
+            self.rtt_spike_samples.saturating_add(1)
+        } else {
+            0
+        };
+        let sustained_rtt_spike = self.rtt_spike_samples >= 2;
         let previous_step = self.step;
         let mut stepped_up = false;
         let mut reason = "PCC · estabilidade";
@@ -349,10 +367,7 @@ impl Adaptive {
             self.pcc_dir = -1;
             reason = "PCC · encoder saturado";
             self.target_kbps
-        } else if congested
-            || loss >= 0.04
-            || (rtt_gradient > 0.40 && rtt_ms.is_some_and(|rtt| rtt >= 120.0))
-        {
+        } else if congested || loss >= 0.04 || sustained_rtt_spike {
             self.clean_since = None;
             self.recovering = false;
             self.stable_samples = 0;
@@ -366,7 +381,7 @@ impl Adaptive {
             };
             let cut = if loss >= 0.12 { 62 } else { 76 };
             self.target_kbps * cut / 100
-        } else if !zero_loss || !encoder_healthy || rtt_ms.is_some_and(|rtt| rtt >= 500.0) {
+        } else if !zero_loss || !encoder_healthy || smoothed_rtt.is_some_and(|rtt| rtt >= 500.0) {
             self.clean_since = None;
             self.recovering = false;
             self.stable_samples = 0;
@@ -1026,5 +1041,63 @@ mod pcc_tests {
             .adjust_pcc(1, 1, Some(0.0), Some(60.0), false, false, Some(60), 60)
             .unwrap();
         assert_eq!(change.kbps, 5_000);
+    }
+
+    #[test]
+    fn pcc_ignores_single_rtt_jitter_spike_without_loss() {
+        let quality = Quality::Auto {
+            upload_kbps: Some(100_000),
+        };
+        let mut controller = Adaptive::new(quality, 4_500);
+        controller.last_update -= Duration::from_secs(3);
+        assert!(
+            controller
+                .adjust_pcc(1, 1, Some(0.0), Some(140.0), false, false, Some(60), 60)
+                .is_none()
+        );
+        // Single transient RTT spike (140 -> 600 ms) with 0% loss must not cut bitrate.
+        controller.last_update -= Duration::from_secs(3);
+        assert!(
+            controller
+                .adjust_pcc(1, 1, Some(0.0), Some(600.0), false, false, Some(60), 60)
+                .is_none()
+        );
+        assert_eq!(controller.target_kbps, 4_500);
+    }
+
+    #[test]
+    fn pcc_reacts_to_sustained_rtt_inflation() {
+        let quality = Quality::Auto {
+            upload_kbps: Some(100_000),
+        };
+        let mut controller = Adaptive::new(quality, 4_500);
+        controller.last_update -= Duration::from_secs(3);
+        let _ = controller.adjust_pcc(1, 1, Some(0.0), Some(150.0), false, false, Some(60), 60);
+        controller.last_update -= Duration::from_secs(3);
+        let _ = controller.adjust_pcc(1, 1, Some(0.0), Some(700.0), false, false, Some(60), 60);
+        controller.last_update -= Duration::from_secs(3);
+        let change = controller
+            .adjust_pcc(1, 1, Some(0.0), Some(1_400.0), false, false, Some(60), 60)
+            .unwrap();
+        assert_eq!(change.reason, "PCC · gradiente de RTT elevado");
+        assert!(change.kbps < 4_500);
+    }
+
+    #[test]
+    fn pcc_does_not_trigger_critical_cpu_when_source_is_idle() {
+        let quality = Quality::Auto {
+            upload_kbps: Some(100_000),
+        };
+        let mut controller = Adaptive::new(quality, 4_500);
+        controller.critical_fps_since = Some(Instant::now() - Duration::from_secs(31));
+        controller.last_update -= Duration::from_secs(3);
+        // When source is idle (Wayland static screen), monitor passes encoded_fps = None.
+        assert!(
+            controller
+                .adjust_pcc(1, 1, Some(0.0), Some(140.0), false, false, None, 60)
+                .is_none()
+        );
+        assert_eq!(controller.step, 0);
+        assert!(controller.critical_fps_since.is_none());
     }
 }

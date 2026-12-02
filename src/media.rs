@@ -980,7 +980,8 @@ impl Broadcast {
             let adaptive = &mut self.adaptive;
             let snapshot = self.publisher.peers_snapshot();
             let mut viewers = 0;
-            let mut congested = false;
+            let mut connected_peers = 0;
+            let mut congested_peers = 0;
             let mut losses = Vec::new();
             let mut rtts = Vec::new();
             for peer in snapshot.iter().filter(|peer| {
@@ -990,19 +991,28 @@ impl Broadcast {
                 )
             }) {
                 viewers += 1;
+                if peer.conn_state() != moq::ConnState::Connected {
+                    continue;
+                }
+                connected_peers += 1;
                 if let Ok(t) = peer.telemetry.try_lock() {
-                    congested |= t.is_locally_congested();
-                    if t.sampled_at
-                        .is_some_and(|time| time.elapsed() < Duration::from_secs(9))
-                        && let Some(loss) = t.loss_frac
-                    {
-                        losses.push(loss);
+                    if t.is_locally_congested() {
+                        congested_peers += 1;
                     }
-                    if let Some(rtt) = t.rtt_ms {
-                        rtts.push(rtt);
+                    let fresh = t
+                        .sampled_at
+                        .is_some_and(|time| time.elapsed() < Duration::from_secs(9));
+                    if fresh {
+                        if let Some(loss) = t.loss_frac {
+                            losses.push(loss);
+                        }
+                        if let Some(rtt) = t.rtt_ms {
+                            rtts.push(rtt);
+                        }
                     }
                 }
             }
+            let congested = connected_peers > 0 && congested_peers >= (connected_peers / 2) + 1;
             let keyframe_interval = if losses.iter().any(|&l| l >= 0.01) {
                 Duration::from_secs(2)
             } else {
@@ -1018,9 +1028,17 @@ impl Broadcast {
                 }
                 self.last_keyframe = Instant::now();
             }
-            let loss = losses.iter().copied().reduce(f64::max);
-            let max_rtt = rtts.into_iter().reduce(f64::max);
-            let encoded_fps = self.metrics.latest.map(|sample| sample.encoded_fps);
+            let loss = aggregate_peer_metric(losses);
+            let max_rtt = aggregate_peer_metric(rtts);
+            let idle_source = self
+                .metrics
+                .latest
+                .is_some_and(|sample| sample.capture_fps < 4 && sample.encoded_fps <= sample.capture_fps);
+            let encoded_fps = if idle_source {
+                None
+            } else {
+                self.metrics.latest.map(|sample| sample.encoded_fps)
+            };
             let target_fps = self.preset.fps;
             let fps_floor = (target_fps * 2) / 3;
             let slow = self.metrics.latest.is_some_and(|sample| {
@@ -1577,6 +1595,22 @@ mod tests {
         assert!(got_frames >= 10, "Expected >=10 H.264 frames over MoQ, got {got_frames}");
         Ok(())
     }
+
+    #[test]
+    fn aggregate_peer_metric_ignores_single_outlier() {
+        assert_eq!(aggregate_peer_metric(vec![]), None);
+        assert_eq!(aggregate_peer_metric(vec![120.0]), Some(120.0));
+        assert_eq!(aggregate_peer_metric(vec![80.0, 9000.0]), Some(80.0));
+        assert_eq!(aggregate_peer_metric(vec![70.0, 90.0, 12_000.0]), Some(90.0));
+    }
+}
+
+fn aggregate_peer_metric(mut values: Vec<f64>) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    Some(values[(values.len() - 1) / 2])
 }
 
 #[derive(Debug)]

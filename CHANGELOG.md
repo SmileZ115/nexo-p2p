@@ -1,5 +1,15 @@
 # Changelog
 
+## Janjinha 0.22.10
+
+- **Correção da explosão de RTT e colapso para 270p/420 kb/s:**
+  - **RTT da rota ativa (`src/moq.rs`):** `selected_path_rtt_ms` agora lê o RTT do caminho realmente selecionado pelo Iroh (`is_selected()`) em vez de `PathId::ZERO` (que podia continuar medindo o relay após o hole-punching). Logs de conexão MoQ agora registram `rota=direto` ou `rota=relay`.
+  - **Controle de bufferbloat QUIC (`src/moq.rs`):** `bind_endpoint` limita `send_window` / `receive_window` / `stream_receive_window` na Internet, e `run_video_sender` reseta GOPs com 2+ gerações de atraso (`prev_stream.reset(1)`) para evitar acúmulo de vídeo velho na fila do relay.
+  - **Suavização do gradiente de RTT no PCC (`src/quality.rs`):** RTT passa por EWMA (`alpha = 0.35`) e exige 2 amostras consecutivas de subida (`rtt_gradient > 0.50` com `smoothed_rtt >= 200 ms`) antes de cortar o bitrate por RTT.
+  - **Agregação por mediana entre espectadores e tela parada no Wayland (`src/media.rs`):** `Broadcast::monitor` descarta telemetria velha (`> 9s`), agrega perda/RTT pela mediana para que 1 espectador em rota ruim não derrube a transmissão dos demais, e ignora `capture_fps < 4` (tela parada no Wayland) na detecção de saturação crítica de CPU.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.9
 
 - **Correção de build `--locked` e testes:** sincronizado `Cargo.lock` com a versão do `Cargo.toml` (corrigindo a falha do `cargo build --release --locked` no GitHub Actions Linux e Windows), corrigido o teste `pcc_uses_10s_after_drop_then_5s_for_consecutive_recovery_steps` e adicionado skip limpo nos testes opcionais de GStreamer quando `jpegenc`/`vp8enc` não estão instalados no host local.
