@@ -1025,6 +1025,7 @@ impl Broadcast {
                     rtt_ms: max_rtt,
                     congested,
                     below_fps_floor: slow,
+                    capture_fps: self.metrics.latest.map(|sample| sample.capture_fps),
                     encoded_fps,
                     target_fps,
                 },

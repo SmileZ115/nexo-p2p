@@ -196,6 +196,8 @@ pub struct Signals {
     pub congested: bool,
     /// The encoder is far below the frame-rate floor while the source delivers.
     pub below_fps_floor: bool,
+    /// Frames per second delivered by the capture source, if measured.
+    pub capture_fps: Option<u32>,
     /// Frames per second out of the encoder; `None` while the source is idle.
     pub encoded_fps: Option<u32>,
     /// Frame rate of the rung being encoded.
@@ -304,6 +306,7 @@ impl Adaptive {
             rtt_ms,
             congested,
             below_fps_floor,
+            capture_fps,
             encoded_fps,
             target_fps,
         } = signals;
@@ -481,7 +484,12 @@ impl Adaptive {
             self.critical_fps_since = None;
             false
         };
-        let sustained_choke = if encoder_choked {
+        // Only frames lost between the source and the encoder count: a source
+        // that simply delivers fewer frames (a 45 fps game, a mostly static
+        // Wayland window) is no reason to lower the frame rate.
+        let source_fps = capture_fps.map_or(target_fps, |fps| fps.min(target_fps));
+        let encoder_behind = encoded_fps.is_some_and(|fps| fps + fps_tolerance < source_fps);
+        let sustained_choke = if encoder_behind {
             now.saturating_duration_since(*self.choked_since.get_or_insert(now))
                 >= CHOKED_FPS_DURATION
         } else {
@@ -746,6 +754,7 @@ mod pcc_tests {
             rtt_ms,
             congested,
             below_fps_floor,
+            capture_fps: None,
             encoded_fps,
             target_fps,
         }

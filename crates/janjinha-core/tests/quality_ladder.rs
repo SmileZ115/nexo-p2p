@@ -47,15 +47,23 @@ impl Stream {
     /// Feeds one monitor sample; the encoder keeps up with the current rung.
     fn sample(&mut self, loss: f64, rtt_ms: f64) {
         let target_fps = self.rung().2;
-        self.feed(loss, rtt_ms, target_fps);
+        self.feed(loss, rtt_ms, target_fps, target_fps);
     }
 
-    /// Feeds one clean-network sample with the encoder producing `encoded_fps`.
+    /// Feeds one clean-network sample: the source delivers the rung's frame
+    /// rate and the encoder produces `encoded_fps`.
     fn encoder_at(&mut self, encoded_fps: u32) {
-        self.feed(0.0, 80.0, encoded_fps);
+        let target_fps = self.rung().2;
+        self.feed(0.0, 80.0, target_fps, encoded_fps);
     }
 
-    fn feed(&mut self, loss: f64, rtt_ms: f64, encoded_fps: u32) {
+    /// Feeds one clean-network sample where the source itself only delivers
+    /// `source_fps` and the encoder keeps up with it.
+    fn source_at(&mut self, source_fps: u32) {
+        self.feed(0.0, 80.0, source_fps, source_fps);
+    }
+
+    fn feed(&mut self, loss: f64, rtt_ms: f64, capture_fps: u32, encoded_fps: u32) {
         let target_fps = self.rung().2;
         self.now += SAMPLE_EVERY;
         self.pcc.adjust_pcc(
@@ -65,6 +73,7 @@ impl Stream {
                 total_viewers: 1,
                 loss_rate: Some(loss),
                 rtt_ms: Some(rtt_ms),
+                capture_fps: Some(capture_fps),
                 encoded_fps: Some(encoded_fps),
                 target_fps,
                 ..Signals::default()
@@ -122,4 +131,14 @@ fn an_encoder_stuck_between_40_and_55_fps_drops_1080p60_to_1080p30() {
     }
 
     assert_eq!(stream.rung(), (1920, 1080, 30));
+}
+
+#[test]
+fn a_source_that_only_delivers_45_fps_keeps_the_60_fps_rung() {
+    let mut stream = Stream::internet_1080p60();
+
+    for second in (2..=30).step_by(2) {
+        stream.source_at(45); // the encoder keeps up with every frame
+        assert_eq!(stream.rung(), (1920, 1080, 60), "after {second} s");
+    }
 }
