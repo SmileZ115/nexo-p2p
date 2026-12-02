@@ -47,6 +47,17 @@ impl VideoFormat {
         }
     }
 
+    /// Bitrate this format needs for the picture H.264 gives at the same
+    /// resolution and frame rate. Conservative figures for the hardware
+    /// encoders a broadcast uses, which gain less than software ones.
+    pub fn bitrate_factor(self) -> f64 {
+        match self {
+            Self::Vp8 | Self::H264 => 1.0,
+            Self::H265 => 0.75,
+            Self::Av1 => 0.6,
+        }
+    }
+
     /// The format called `name`; `None` for one this version does not know.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|format| format.name() == name)

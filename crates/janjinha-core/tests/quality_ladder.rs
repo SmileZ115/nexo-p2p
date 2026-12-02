@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use janjinha_core::{
+    codec::VideoFormat,
     preset::{PRESETS, Preset},
     quality::{Adaptive, Quality, Signals},
 };
@@ -46,6 +47,12 @@ impl Stream {
             now,
             viewers: 1,
         }
+    }
+
+    /// The same broadcast encoded in `format`.
+    fn in_format(mut self, format: VideoFormat) -> Self {
+        self.pcc.set_format(format);
+        self
     }
 
     /// The resolution and frame rate currently being encoded.
@@ -344,6 +351,26 @@ fn a_viewer_on_a_900_kbps_path_keeps_full_frame_rate_after_settling() {
     // 2-second sample per minute while the bitrate probes for more.
     assert!(lossy.len() <= 9, "frames lost at {lossy:?} s");
     assert_eq!(stream.rung().2, 60, "settled at {:?}", stream.rung());
+}
+
+/// Where a single viewer on a `path_kbps` path settles after ten minutes.
+fn settles_on(mut stream: Stream, path_kbps: f64) -> (u32, u32, u32) {
+    for _ in (2..=600).step_by(2) {
+        let loss = frame_loss_on(path_kbps, stream.pcc.target_kbps);
+        stream.sample(loss, 30.0);
+    }
+    stream.rung()
+}
+
+#[test]
+fn hevc_and_av1_give_a_narrow_path_a_higher_resolution_than_h264() {
+    let h264 = settles_on(Stream::internet_1080p60(), 1_200.0);
+    let hevc = settles_on(Stream::internet_1080p60().in_format(VideoFormat::H265), 1_200.0);
+    assert_eq!((h264, hevc), ((640, 360, 60), (960, 540, 60)));
+
+    let h264 = settles_on(Stream::internet_1080p60(), 900.0);
+    let av1 = settles_on(Stream::internet_1080p60().in_format(VideoFormat::Av1), 900.0);
+    assert_eq!((h264, av1), ((640, 360, 60), (960, 540, 60)));
 }
 
 #[test]
