@@ -5,5 +5,6 @@
 //! argument instead of reading the clock, so tests can replay minutes of
 //! signals deterministically in microseconds.
 
+pub mod keyframe;
 pub mod preset;
 pub mod quality;
