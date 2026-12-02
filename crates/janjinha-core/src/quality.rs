@@ -177,6 +177,27 @@ pub struct Adaptive {
     pcc_dir: i8,
 }
 
+/// What the broadcast observed since the previous `Adaptive::adjust_pcc` call.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Signals {
+    /// Viewers connected or connecting to this broadcast.
+    pub viewers: usize,
+    /// Viewers of every broadcast on this machine (they share the upload).
+    pub total_viewers: usize,
+    /// Fraction of MoQ groups dropped (median across peers), if measured.
+    pub loss_rate: Option<f64>,
+    /// Round-trip time of the viewers' paths (median), if measured.
+    pub rtt_ms: Option<f64>,
+    /// Most peers' send queues are saturated.
+    pub congested: bool,
+    /// The encoder is far below the frame-rate floor while the source delivers.
+    pub below_fps_floor: bool,
+    /// Frames per second out of the encoder; `None` while the source is idle.
+    pub encoded_fps: Option<u32>,
+    /// Frame rate of the rung being encoded.
+    pub target_fps: u32,
+}
+
 pub struct Adaptation {
     pub kbps: u32,
     pub step: usize,
@@ -270,18 +291,17 @@ impl Adaptive {
     /// Evaluates delivery rate vs RTT gradient and MoQ group loss/reset rate,
     /// enforcing 10s hysteresis, stepped recovery (Bitrate -> FPS -> Resolution),
     /// and a CPU safety lock when `encoded_fps < target_fps`.
-    pub fn adjust_pcc(
-        &mut self,
-        now: Instant,
-        viewers: usize,
-        total_viewers: usize,
-        loss_rate: Option<f64>,
-        rtt_ms: Option<f64>,
-        congested: bool,
-        below_fps_floor: bool,
-        encoded_fps: Option<u32>,
-        target_fps: u32,
-    ) -> Option<Adaptation> {
+    pub fn adjust_pcc(&mut self, now: Instant, signals: Signals) -> Option<Adaptation> {
+        let Signals {
+            viewers,
+            total_viewers,
+            loss_rate,
+            rtt_ms,
+            congested,
+            below_fps_floor,
+            encoded_fps,
+            target_fps,
+        } = signals;
         let elapsed = now.saturating_duration_since(self.last_update);
         if elapsed < Duration::from_secs(2) {
             return None;
@@ -683,6 +703,30 @@ mod tests {
 mod pcc_tests {
     use super::*;
 
+    /// Positional shorthand used by the original PCC tests.
+    #[allow(clippy::too_many_arguments)]
+    fn signals(
+        viewers: usize,
+        total_viewers: usize,
+        loss_rate: Option<f64>,
+        rtt_ms: Option<f64>,
+        congested: bool,
+        below_fps_floor: bool,
+        encoded_fps: Option<u32>,
+        target_fps: u32,
+    ) -> Signals {
+        Signals {
+            viewers,
+            total_viewers,
+            loss_rate,
+            rtt_ms,
+            congested,
+            below_fps_floor,
+            encoded_fps,
+            target_fps,
+        }
+    }
+
     #[test]
     fn pcc_waits_10s_hysteresis_with_zero_loss_before_stepping_up() {
         let quality = Quality::Auto {
@@ -692,7 +736,7 @@ mod pcc_tests {
         let mut controller = Adaptive::new(quality, original.kbps, Instant::now());
         for _ in 0..6 {
             controller.last_update -= Duration::from_secs(3);
-            controller.adjust_pcc(Instant::now(), 1, 1, Some(0.15), Some(140.0), false, false, Some(60), 60);
+            controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.15), Some(140.0), false, false, Some(60), 60));
         }
         let low = controller.target_kbps;
         assert!(low < 4_000);
@@ -703,7 +747,7 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
                 .is_none()
         );
         assert!(controller.clean_since.is_some());
@@ -713,7 +757,7 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.005), Some(40.0), false, false, Some(30), 30)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.005), Some(40.0), false, false, Some(30), 30))
                 .is_none()
         );
         assert!(controller.clean_since.is_none());
@@ -722,7 +766,7 @@ mod pcc_tests {
         controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
         controller.last_update -= Duration::from_secs(3);
         let recovery = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
             .expect("expected single-step bitrate recovery");
         let expected_inc = (low / 4).clamp(200, 500);
         assert_eq!(recovery.kbps, (low + expected_inc).min(600));
@@ -732,7 +776,7 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
                 .is_none()
         );
     }
@@ -751,7 +795,7 @@ mod pcc_tests {
         controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
         controller.last_update -= Duration::from_secs(3);
         let r1 = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
             .unwrap();
         assert_eq!((r1.kbps, r1.step), (1000, 4));
         assert_eq!(r1.reason, "PCC · recuperação em degrau (bitrate)");
@@ -760,7 +804,7 @@ mod pcc_tests {
         controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
         controller.last_update -= Duration::from_secs(3);
         let r2 = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
             .unwrap();
         assert_eq!((r2.kbps, r2.step), (1200, 4));
 
@@ -768,7 +812,7 @@ mod pcc_tests {
         controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
         controller.last_update -= Duration::from_secs(3);
         let r3 = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
             .unwrap();
         assert_eq!((r3.kbps, r3.step), (1200, 3));
         assert_eq!(r3.reason, "PCC · recuperação em degrau (resolução)");
@@ -778,7 +822,7 @@ mod pcc_tests {
         controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
         controller.last_update -= Duration::from_secs(3);
         let r4 = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
             .unwrap();
         assert_eq!((r4.kbps, r4.step), (2500, 2));
         assert_eq!(r4.reason, "PCC · recuperação em degrau (FPS)");
@@ -812,7 +856,7 @@ mod pcc_tests {
         let mut controller = Adaptive::new(quality, original.kbps, Instant::now());
         for _ in 0..4 {
             controller.last_update -= Duration::from_secs(3);
-            controller.adjust_pcc(Instant::now(), 1, 1, Some(0.15), Some(140.0), false, false, Some(60), 60);
+            controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.15), Some(140.0), false, false, Some(60), 60));
         }
         let low = controller.target_kbps;
         assert!(low < original.kbps);
@@ -822,7 +866,7 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(55), 60)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(55), 60))
                 .is_none()
         );
         assert_eq!(controller.target_kbps, low);
@@ -830,14 +874,14 @@ mod pcc_tests {
 
         // Even under network congestion, choked encoder freezes bitrate (neither up nor down).
         controller.last_update -= Duration::from_secs(3);
-        let _ = controller.adjust_pcc(Instant::now(), 1, 1, Some(0.20), Some(140.0), true, false, Some(25), 30);
+        let _ = controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.20), Some(140.0), true, false, Some(25), 30));
         assert_eq!(controller.target_kbps, low);
 
         // Once encoder recovers, recovery must still wait 10s.
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(60), 60)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(60), 60))
                 .is_none()
         );
         assert_eq!(controller.target_kbps, low);
@@ -853,7 +897,7 @@ mod pcc_tests {
         // Drop all the way to 270p30 (step 6, 420 kb/s) under severe congestion.
         for _ in 0..16 {
             controller.last_update -= Duration::from_secs(3);
-            controller.adjust_pcc(Instant::now(), 1, 1, Some(0.5), Some(500.0), true, false, Some(30), 30);
+            controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.5), Some(500.0), true, false, Some(30), 30));
         }
         assert_eq!(controller.step, 6);
         assert_eq!(controller.target_kbps, 420);
@@ -862,7 +906,7 @@ mod pcc_tests {
         for _ in 0..12 {
             controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
             controller.last_update -= Duration::from_secs(3);
-            controller.adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(80.0), false, false, Some(29), 30);
+            controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(80.0), false, false, Some(29), 30));
         }
         assert!(
             controller.step <= 3,
@@ -888,7 +932,7 @@ mod pcc_tests {
         controller.pressure_samples = 1;
         controller.last_update -= Duration::from_secs(3);
         let change = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(80.0), false, false, Some(30), 30)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(80.0), false, false, Some(30), 30))
             .unwrap();
         assert_eq!(change.step, 3, "should jump 1080p30 -> 720p30, not 720p60");
     }
@@ -904,12 +948,12 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, true, Some(38), 60)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, true, Some(38), 60))
                 .is_none()
         );
         controller.last_update -= Duration::from_secs(3);
         let c1 = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, true, Some(38), 60)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, true, Some(38), 60))
             .unwrap();
         assert_eq!(c1.step, 1);
 
@@ -917,12 +961,12 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, true, Some(18), 30)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, true, Some(18), 30))
                 .is_none()
         );
         controller.last_update -= Duration::from_secs(3);
         let c2 = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, true, Some(18), 30)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, true, Some(18), 30))
             .unwrap();
         assert_eq!(c2.step, 3);
     }
@@ -937,7 +981,7 @@ mod pcc_tests {
         controller.critical_fps_since = Some(Instant::now() - Duration::from_secs(31));
         controller.last_update -= Duration::from_secs(3);
         let change = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(20), 60)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(20), 60))
             .unwrap();
         assert_eq!(change.step, 1);
         assert_eq!(change.kbps, original.kbps);
@@ -953,7 +997,7 @@ mod pcc_tests {
         let mut controller = Adaptive::new(quality, original.kbps, Instant::now());
         for _ in 0..4 {
             controller.last_update -= Duration::from_secs(3);
-            controller.adjust_pcc(Instant::now(), 1, 1, Some(0.15), Some(140.0), false, false, Some(60), 60);
+            controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.15), Some(140.0), false, false, Some(60), 60));
         }
         controller.step = 6;
         controller.pressure_samples = 0;
@@ -963,7 +1007,7 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
                 .is_none()
         );
 
@@ -971,7 +1015,7 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
                 .is_some()
         );
 
@@ -980,18 +1024,18 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
                 .is_some()
         );
 
         // Any loss resets back to 10s hysteresis.
         controller.last_update -= Duration::from_secs(3);
-        let _ = controller.adjust_pcc(Instant::now(), 1, 1, Some(0.01), Some(40.0), false, false, Some(30), 30);
+        let _ = controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.01), Some(40.0), false, false, Some(30), 30));
         controller.clean_since = Some(Instant::now() - Duration::from_secs(6));
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
                 .is_none()
         );
     }
@@ -1009,7 +1053,7 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 0, 0, None, None, false, false, Some(60), 60)
+                .adjust_pcc(Instant::now(), signals(0, 0, None, None, false, false, Some(60), 60))
                 .is_none()
         );
         assert_eq!(controller.target_kbps, INTERNET_SLOW_START_KBPS);
@@ -1018,7 +1062,7 @@ mod pcc_tests {
         controller.clean_since = Some(Instant::now() - Duration::from_secs(6));
         controller.last_update -= Duration::from_secs(3);
         let change = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(60.0), false, false, Some(60), 60)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(60.0), false, false, Some(60), 60))
             .unwrap();
         assert_eq!(change.kbps, 5_000);
     }
@@ -1032,14 +1076,14 @@ mod pcc_tests {
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(140.0), false, false, Some(60), 60)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(140.0), false, false, Some(60), 60))
                 .is_none()
         );
         // Single transient RTT spike (140 -> 600 ms) with 0% loss must not cut bitrate.
         controller.last_update -= Duration::from_secs(3);
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(600.0), false, false, Some(60), 60)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(600.0), false, false, Some(60), 60))
                 .is_none()
         );
         assert_eq!(controller.target_kbps, 4_500);
@@ -1052,12 +1096,12 @@ mod pcc_tests {
         };
         let mut controller = Adaptive::new(quality, 4_500, Instant::now());
         controller.last_update -= Duration::from_secs(3);
-        let _ = controller.adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(150.0), false, false, Some(60), 60);
+        let _ = controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(150.0), false, false, Some(60), 60));
         controller.last_update -= Duration::from_secs(3);
-        let _ = controller.adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(700.0), false, false, Some(60), 60);
+        let _ = controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(700.0), false, false, Some(60), 60));
         controller.last_update -= Duration::from_secs(3);
         let change = controller
-            .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(1_400.0), false, false, Some(60), 60)
+            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(1_400.0), false, false, Some(60), 60))
             .unwrap();
         assert_eq!(change.reason, "PCC · gradiente de RTT elevado");
         assert!(change.kbps < 4_500);
@@ -1074,7 +1118,7 @@ mod pcc_tests {
         // When source is idle (Wayland static screen), monitor passes encoded_fps = None.
         assert!(
             controller
-                .adjust_pcc(Instant::now(), 1, 1, Some(0.0), Some(140.0), false, false, None, 60)
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(140.0), false, false, None, 60))
                 .is_none()
         );
         assert_eq!(controller.step, 0);

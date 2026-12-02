@@ -21,7 +21,7 @@ use crate::{
     moq,
     preferences::{OpusMode, OpusSettings, VideoEncoder},
     preview::Preview,
-    quality::{Adaptive, Performance, Quality, smaller_profile},
+    quality::{self, Adaptive, Performance, Quality, smaller_profile},
     signal::{Kind, Signal},
 };
 
@@ -1018,14 +1018,16 @@ impl Broadcast {
             });
             if let Some(change) = adaptive.adjust_pcc(
                 Instant::now(),
-                viewers,
-                total_viewers.max(viewers),
-                loss,
-                max_rtt,
-                congested,
-                slow,
-                encoded_fps,
-                target_fps,
+                quality::Signals {
+                    viewers,
+                    total_viewers: total_viewers.max(viewers),
+                    loss_rate: loss,
+                    rtt_ms: max_rtt,
+                    congested,
+                    below_fps_floor: slow,
+                    encoded_fps,
+                    target_fps,
+                },
             ) {
                 let prev_kbps = self.preset.kbps;
                 let (old_w, old_h, old_fps) = (self.preset.width, self.preset.height, self.preset.fps);

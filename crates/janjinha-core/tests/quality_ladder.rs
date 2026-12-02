@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use janjinha_core::{
     preset::{PRESETS, Preset},
-    quality::{Adaptive, Quality, smaller_profile},
+    quality::{Adaptive, Quality, Signals, smaller_profile},
 };
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(2);
@@ -50,14 +50,15 @@ impl Stream {
         self.now += SAMPLE_EVERY;
         self.pcc.adjust_pcc(
             self.now,
-            1,
-            1,
-            Some(loss),
-            Some(rtt_ms),
-            false,
-            false,
-            Some(target_fps),
-            target_fps,
+            Signals {
+                viewers: 1,
+                total_viewers: 1,
+                loss_rate: Some(loss),
+                rtt_ms: Some(rtt_ms),
+                encoded_fps: Some(target_fps),
+                target_fps,
+                ..Signals::default()
+            },
         );
     }
 
