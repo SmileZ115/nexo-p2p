@@ -19,6 +19,15 @@ const CHOKED_FPS_DURATION: Duration = HYSTERESIS_DURATION;
 /// doubles with each further failure at the same rung, up to 8x (16 min).
 const ENCODER_RETRY_AFTER: Duration = Duration::from_secs(120);
 const ENCODER_RETRY_MAX_DOUBLINGS: u32 = 3;
+/// When raising the bitrate makes viewers lose frames again, the bitrate
+/// stays at the last loss-free rate this long before the next probe, so a
+/// viewer on a path that carries less than the stream does not stutter every
+/// 20 s. A first loss only waits for the usual hysteresis; each further
+/// failed probe doubles the wait, up to 8x (8 min).
+const PROBE_RETRY_AFTER: Duration = Duration::from_secs(60);
+const PROBE_RETRY_MAX_DOUBLINGS: u32 = 3;
+/// Failed probes are forgotten after this long without frame loss.
+const PROBE_FAILURES_FORGOTTEN_AFTER: Duration = Duration::from_secs(600);
 pub const INTERNET_SLOW_START_KBPS: u32 = 4_500;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -139,17 +148,18 @@ impl Quality {
         };
         let budget = video_budget(upload, parallel);
         let encoder_fps = encoder_fps / parallel.max(1) as u32;
-        // Keep full HD when the encoder can sustain 30 fps with headroom.
+        // Frame rate first, as in the ladder: this profile is also the highest
+        // the ladder may reach, so a 30 fps start would cap the whole
+        // broadcast at 30 fps. Resolution for the upload is the ladder's job.
         let (id, width, height, fps, kbps) = match (encoder_fps, budget) {
             (165.., 15_000..) => ("1440p60", 2560, 1440, 60, 15_000),
             // The benchmark already measures a full 1080p pipeline. About 20% of
             // headroom above the target is sufficient; requiring 85 fps made a
             // measured 73 fps machine fall back to 720p despite ample upload.
-            (72.., 7_800..) => ("1080p60", 1920, 1080, 60, 8_000),
-            (37.., 3_800..) => ("1080p30", 1920, 1080, 30, 6_500),
-            (42.., 3_700..) => ("720p60", 1280, 720, 60, 5_200),
-            (27.., 2_100..) => ("720p30", 1280, 720, 30, 3_200),
-            (18.., 1_000..) => ("480p30", 854, 480, 30, 1_600),
+            (72.., 4_500..) => ("1080p60", 1920, 1080, 60, 8_000),
+            // 720p60 is 45% of 1080p60's pixels, and the ladder steps down
+            // to 540p60 (25%) if even that is too much.
+            (18.., 1_000..) => ("720p60", 1280, 720, 60, 5_200),
             _ => ("360p30", 640, 360, 30, 900),
         };
         Preset {
@@ -180,6 +190,16 @@ pub struct Adaptive {
     choked_since: Option<Instant>,
     /// Rung the encoder could not sustain, and when it may be retried.
     encoder_limit: Option<EncoderLimit>,
+    /// Every rung is encoded at `CAPPED_FPS`: the encoder made too few
+    /// frames whatever their size.
+    fps_capped: bool,
+    /// Rung where 60 fps failed for want of frames, and when to retry it.
+    fps_limit: Option<EncoderLimit>,
+    /// Rung and encoded frame rate of the last time the encoder could not
+    /// sustain 60 fps and resolution was lowered.
+    last_encoder_failure: Option<(usize, u32)>,
+    /// A higher bitrate made viewers lose frames: when to probe again.
+    probe_backoff: Option<ProbeBackoff>,
     prev_rtt_ms: Option<f64>,
     rtt_ewma_ms: Option<f64>,
     rtt_spike_samples: u8,
@@ -195,7 +215,8 @@ pub struct Signals {
     pub viewers: usize,
     /// Viewers of every broadcast on this machine (they share the upload).
     pub total_viewers: usize,
-    /// Fraction of MoQ groups dropped (median across peers), if measured.
+    /// Fraction of video frames (or whole MoQ groups) the worst viewer lost,
+    /// if measured; see `delivery::broadcast_loss`.
     pub loss_rate: Option<f64>,
     /// Round-trip time of the viewers' paths (median), if measured.
     pub rtt_ms: Option<f64>,
@@ -212,6 +233,16 @@ pub struct Signals {
 }
 
 #[derive(Clone, Copy)]
+struct ProbeBackoff {
+    failures: u32,
+    last_loss: Instant,
+    retry_at: Instant,
+    /// Viewers when the probe failed: if one leaves, its path may have been
+    /// the narrow one.
+    viewers: usize,
+}
+
+#[derive(Clone, Copy)]
 struct EncoderLimit {
     failed_step: usize,
     failures: u32,
@@ -224,17 +255,21 @@ pub struct Adaptation {
     pub reason: &'static str,
 }
 
-// Standard 16:9 quality ladder: keep 1080p60 as target, never drop FPS below 30,
-// and keep >= 720p while target >= 1200 kb/s.
-const PROFILE_STEPS: [(u32, u32, u32, u32); 7] = [
+// Standard 16:9 quality ladder, frame rate first: a narrow path costs
+// resolution, never 60 fps. Each rung's bitrate is what promotes into it
+// (about 0.045-0.065 bits per pixel); the minimum video bitrate keeps 270p60.
+// Only an encoder that cannot make 60 frames a second halves the frame rate
+// (`Adaptive::encoder_gave_up`).
+const PROFILE_STEPS: [(u32, u32, u32, u32); 5] = [
     (1920, 1080, 60, 4_500),
-    (1920, 1080, 30, 3_500),
     (1280, 720, 60, 2_500),
-    (1280, 720, 30, 1_200),
-    (960, 540, 30, 800),
-    (640, 360, 30, 600),
-    (480, 270, 30, 0),
+    (960, 540, 60, 1_400),
+    (640, 360, 60, 700),
+    (480, 270, 60, 0),
 ];
+
+/// Frame rate of every rung while the encoder cannot sustain 60 fps.
+const CAPPED_FPS: u32 = 30;
 
 /// A rung is kept until the bitrate falls below 3/4 of the bitrate that
 /// promotes into it. One 24% congestion cut (PCC's mildest) therefore never
@@ -282,6 +317,10 @@ impl Adaptive {
             critical_fps_since: None,
             choked_since: None,
             encoder_limit: None,
+            fps_capped: false,
+            fps_limit: None,
+            last_encoder_failure: None,
+            probe_backoff: None,
             prev_rtt_ms: None,
             rtt_ewma_ms: None,
             rtt_spike_samples: 0,
@@ -294,6 +333,70 @@ impl Adaptive {
     /// Current rung of the quality ladder (0 = full profile); see `smaller_profile`.
     pub fn step(&self) -> usize {
         self.step
+    }
+
+    /// Resolution and frame rate to encode, `original` scaled down to the
+    /// current rung.
+    pub fn profile(&self, original: Preset) -> Preset {
+        let mut profile = smaller_profile(original, self.step);
+        if self.fps_capped {
+            profile.fps = profile.fps.min(CAPPED_FPS);
+        }
+        profile
+    }
+
+    /// Whether the encoder falling behind still leaves something to lower.
+    fn encoder_can_step_down(&self) -> bool {
+        !self.fps_capped || self.step + 1 < PROFILE_STEPS.len()
+    }
+
+    /// The encoder could not sustain the current rung, making `encoded_fps`.
+    /// At 60 fps a smaller resolution is tried first, since it keeps the
+    /// frame rate. If the encoder then makes about as many frames as one
+    /// rung up, its limit is per frame (a game holding the GPU), not per
+    /// pixel: it gets the larger resolution back at 30 fps instead. At
+    /// 30 fps, only resolution is left to lower.
+    fn encoder_gave_up(&mut self, encoded_fps: Option<u32>, now: Instant) {
+        let step = self.step;
+        if self.fps_capped {
+            self.step += 1;
+            self.encoder_failed_at(step, now);
+            return;
+        }
+        let encoded = encoded_fps.unwrap_or(0);
+        let smaller_did_not_help = self
+            .last_encoder_failure
+            .is_some_and(|(failed_step, failed_fps)| {
+                failed_step + 1 == step && encoded * 2 < failed_fps * 3
+            });
+        let failed_here_before = self.fps_limit.is_some_and(|limit| limit.failed_step == step);
+        if smaller_did_not_help || failed_here_before || step + 1 == PROFILE_STEPS.len() {
+            if smaller_did_not_help {
+                self.step = step - 1;
+                self.encoder_limit = None;
+            }
+            self.fps_capped = true;
+            self.last_encoder_failure = None;
+            let failures = match self.fps_limit {
+                Some(limit) if limit.failed_step == self.step => limit.failures + 1,
+                _ => 1,
+            };
+            let doublings = (failures - 1).min(ENCODER_RETRY_MAX_DOUBLINGS);
+            self.fps_limit = Some(EncoderLimit {
+                failed_step: self.step,
+                failures,
+                retry_at: now + ENCODER_RETRY_AFTER * (1 << doublings),
+            });
+        } else {
+            self.last_encoder_failure = Some((step, encoded));
+            self.step += 1;
+            self.encoder_failed_at(step, now);
+        }
+    }
+
+    /// Whether recovery may try 60 fps again.
+    fn may_lift_fps_cap(&self, now: Instant) -> bool {
+        self.fps_capped && self.fps_limit.is_none_or(|limit| now >= limit.retry_at)
     }
 
     /// Whether recovery may promote to the next rung up (`step - 1`).
@@ -314,6 +417,45 @@ impl Adaptive {
             failures,
             retry_at: now + ENCODER_RETRY_AFTER * (1 << doublings),
         });
+    }
+
+    /// Records that viewers lost frames. A loss right after the bitrate was
+    /// raised is a failed probe and doubles the wait; further losses while
+    /// cutting only restart it.
+    fn frames_lost(&mut self, probing: bool, viewers: usize, now: Instant) {
+        let failures = match self.probe_backoff {
+            Some(backoff)
+                if now.saturating_duration_since(backoff.last_loss)
+                    >= PROBE_FAILURES_FORGOTTEN_AFTER =>
+            {
+                1
+            }
+            Some(backoff) if probing => backoff.failures + 1,
+            Some(backoff) => backoff.failures,
+            None => 1,
+        };
+        let wait = match failures {
+            1 => Duration::ZERO,
+            _ => PROBE_RETRY_AFTER * (1 << (failures - 2).min(PROBE_RETRY_MAX_DOUBLINGS)),
+        };
+        self.probe_backoff = Some(ProbeBackoff {
+            failures,
+            last_loss: now,
+            retry_at: now + wait,
+            viewers,
+        });
+    }
+
+    /// Whether a recent loss still keeps the bitrate from being raised.
+    fn probe_held(&mut self, viewers: usize, now: Instant) -> bool {
+        if self
+            .probe_backoff
+            .is_some_and(|backoff| viewers < backoff.viewers)
+        {
+            self.probe_backoff = None;
+        }
+        self.probe_backoff
+            .is_some_and(|backoff| now < backoff.retry_at)
     }
 
     pub fn last_rtt_gradient(&self) -> f64 {
@@ -395,6 +537,7 @@ impl Adaptive {
         };
         let sustained_rtt_spike = self.rtt_spike_samples >= 2;
         let previous_step = self.step;
+        let previous_capped = self.fps_capped;
         let mut stepped_up = false;
         let mut reason = "PCC · estabilidade";
 
@@ -408,6 +551,14 @@ impl Adaptive {
                 self.clean_since = None;
                 self.recovering = false;
                 reason = "PCC · encoder saturado";
+            } else if encoder_healthy && self.may_lift_fps_cap(now) {
+                let clean_elapsed = now.saturating_duration_since(*self.clean_since.get_or_insert(now));
+                if clean_elapsed >= HYSTERESIS_DURATION {
+                    self.fps_capped = false;
+                    stepped_up = true;
+                    self.clean_since = Some(now);
+                    reason = "PCC · recuperação em degrau (FPS)";
+                }
             } else if self.step > 0 && encoder_healthy && self.may_promote(now) {
                 let wait = if self.recovering {
                     RECOVERY_STEP_DURATION
@@ -436,15 +587,13 @@ impl Adaptive {
             self.clean_since = None;
             self.recovering = self.start_kbps < self.initial_kbps;
             self.start_kbps
-        } else if encoder_choked {
-            // CPU safety lock: freeze bitrate (neither increase nor decrease) while encoder is choked.
-            self.clean_since = None;
-            self.recovering = false;
-            self.stable_samples = 0;
-            self.pcc_dir = -1;
-            reason = "PCC · encoder saturado";
-            self.target_kbps
         } else if congested || loss >= 0.04 || sustained_rtt_spike {
+            // Checked before the CPU lock: viewers losing frames need a lower
+            // bitrate whatever the encoder is doing, or a relayed viewer stays
+            // at 5-8 fps for as long as a game keeps the encoder busy.
+            if loss >= 0.04 {
+                self.frames_lost(self.recovering, viewers, now);
+            }
             self.clean_since = None;
             self.recovering = false;
             self.stable_samples = 0;
@@ -458,6 +607,14 @@ impl Adaptive {
             };
             let cut = if loss >= 0.12 { 62 } else { 76 };
             self.target_kbps * cut / 100
+        } else if encoder_choked {
+            // CPU safety lock: freeze bitrate (neither increase nor decrease) while encoder is choked.
+            self.clean_since = None;
+            self.recovering = false;
+            self.stable_samples = 0;
+            self.pcc_dir = -1;
+            reason = "PCC · encoder saturado";
+            self.target_kbps
         } else if !zero_loss || !encoder_healthy || smoothed_rtt.is_some_and(|rtt| rtt >= 500.0) {
             self.clean_since = None;
             self.recovering = false;
@@ -478,7 +635,16 @@ impl Adaptive {
                 } else {
                     limit
                 };
-                if self.target_kbps < step_ceiling {
+                if self.may_lift_fps_cap(now) {
+                    self.fps_capped = false;
+                    stepped_up = true;
+                    self.recovering = true;
+                    self.clean_since = Some(now);
+                    reason = "PCC · recuperação em degrau (FPS)";
+                    self.target_kbps
+                } else if self.target_kbps < step_ceiling && self.probe_held(viewers, now) {
+                    self.target_kbps
+                } else if self.target_kbps < step_ceiling {
                     self.pcc_dir = 1;
                     self.recovering = true;
                     let increment = (self.target_kbps / 4).clamp(200, 500);
@@ -532,54 +698,52 @@ impl Adaptive {
             self.choked_since = None;
             false
         };
-        if !stepped_up && critical_cpu_step_down && self.step + 1 < PROFILE_STEPS.len() {
-            self.step += 1;
-            if self.step == 2 {
-                self.step = 3;
-            }
+        if !stepped_up && critical_cpu_step_down && self.encoder_can_step_down() {
+            self.encoder_gave_up(encoded_fps, now);
             self.critical_fps_since = Some(now);
             self.pressure_samples = 0;
             self.clean_since = None;
             self.recovering = false;
-            self.encoder_failed_at(previous_step, now);
             reason = "saturação crítica de CPU · resolução reduzida";
-        } else if !stepped_up && sustained_choke && self.step + 1 < PROFILE_STEPS.len() {
+        } else if !stepped_up && sustained_choke && self.encoder_can_step_down() {
             // Between the floor and the target (e.g. 40-55 fps of 60) the CPU
             // lock only froze the bitrate, so the stream stayed stuck forever.
-            self.step += 1;
-            if self.step == 2 {
-                self.step = 3;
-            }
+            self.encoder_gave_up(encoded_fps, now);
             self.choked_since = Some(now);
             self.pressure_samples = 0;
             self.clean_since = None;
             self.recovering = false;
-            self.encoder_failed_at(previous_step, now);
             reason = "encoder abaixo do alvo de FPS · perfil reduzido";
         } else if !stepped_up && (below_fps_floor || constrained) {
             self.clean_since = None;
             self.recovering = false;
             self.pressure_samples = self.pressure_samples.saturating_add(1);
-            if self.pressure_samples >= 2 && self.step + 1 < PROFILE_STEPS.len() {
-                self.step += 1;
-                self.pressure_samples = 0;
-                reason = if below_fps_floor {
-                    if self.step == 2 {
-                        self.step = 3;
-                    }
-                    self.encoder_failed_at(previous_step, now);
-                    "FPS abaixo do mínimo · resolução reduzida"
-                } else {
-                    if self.step == 2 && target < PROFILE_STEPS[2].3 {
-                        self.step = 3;
-                    }
-                    "orçamento de vídeo reduzido"
-                };
+            if self.pressure_samples >= 2 {
+                if below_fps_floor && self.encoder_can_step_down() {
+                    self.encoder_gave_up(encoded_fps, now);
+                    self.pressure_samples = 0;
+                    reason = "FPS abaixo do mínimo · resolução reduzida";
+                } else if !below_fps_floor && self.step + 1 < PROFILE_STEPS.len() {
+                    self.step += 1;
+                    self.pressure_samples = 0;
+                    reason = "orçamento de vídeo reduzido";
+                }
             }
         } else if !stepped_up {
             self.pressure_samples = 0;
         }
-        if target == self.target_kbps && self.step == previous_step {
+        // A smaller rung gets no more bitrate than recovery would give it:
+        // 270p at 6 Mb/s made every frame as large as at 1080p and kept a
+        // relayed viewer at 8 fps after the encoder forced the step down.
+        let target = if self.scale_for_network && self.step > previous_step {
+            target.min(PROFILE_STEPS[self.step - 1].3).max(MIN_VIDEO_KBPS)
+        } else {
+            target
+        };
+        if target == self.target_kbps
+            && self.step == previous_step
+            && self.fps_capped == previous_capped
+        {
             return None;
         }
         self.target_kbps = target;
@@ -650,12 +814,8 @@ impl Adaptive {
                 self.step += 1;
                 self.pressure_samples = 0;
                 reason = if below_fps_floor {
-                    self.step = self.step.max(2);
                     "FPS abaixo de 30 · resolução reduzida"
                 } else {
-                    if self.step == 2 && target < PROFILE_STEPS[2].3 {
-                        self.step = 3;
-                    }
                     "orçamento de vídeo reduzido"
                 };
             }
@@ -698,7 +858,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_quality_preserves_resolution_first_during_loss_and_recovers() {
+    fn automatic_quality_preserves_frame_rate_first_during_loss_and_recovers() {
         let quality = Quality::Auto {
             upload_kbps: Some(100_000),
         };
@@ -706,7 +866,7 @@ mod tests {
         assert_eq!((original.width, original.fps), (1920, 60));
         assert_eq!(
             (quality.initial(48, 1).width, quality.initial(48, 1).fps),
-            (1920, 30)
+            (1280, 60)
         );
         let mut controller = Adaptive::new(quality, original.kbps, Instant::now());
         for _ in 0..4 {
@@ -714,7 +874,7 @@ mod tests {
             controller.adjust(Instant::now(), 1, 1, Some(0.15), false, false);
         }
         let reduced = smaller_profile(original, controller.step);
-        assert_eq!((reduced.width, reduced.fps), (original.width, 30));
+        assert_eq!((reduced.width, reduced.fps), (1280, 60));
         assert!(controller.target_kbps < original.kbps);
         for _ in 0..12 {
             controller.last_update -= Duration::from_secs(5);
@@ -814,7 +974,7 @@ mod pcc_tests {
         assert!(low < 4_000);
 
         // Let step settle if constrained, then verify clean network for < 10s holds bitrate.
-        controller.step = 6; // 270p30 (floor 0 kb/s)
+        controller.step = PROFILE_STEPS.len() - 1; // 270p60 (floor 0 kb/s)
         controller.pressure_samples = 0;
         controller.last_update -= Duration::from_secs(3);
         assert!(
@@ -841,7 +1001,7 @@ mod pcc_tests {
             .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
             .expect("expected single-step bitrate recovery");
         let expected_inc = (low / 4).clamp(200, 500);
-        assert_eq!(recovery.kbps, (low + expected_inc).min(600));
+        assert_eq!(recovery.kbps, (low + expected_inc).min(PROFILE_STEPS[3].3));
         assert_eq!(recovery.reason, "PCC · recuperação em degrau (bitrate)");
 
         // Next sample 2s later must wait another 10s.
@@ -854,50 +1014,35 @@ mod pcc_tests {
     }
 
     #[test]
-    fn pcc_recovers_in_steps_bitrate_then_fps_then_resolution() {
+    fn pcc_recovers_in_steps_bitrate_then_resolution() {
         let quality = Quality::Auto {
             upload_kbps: Some(50_000),
         };
         let original = PRESETS[0]; // 1080p60 @ 8000 kb/s
         let mut controller = Adaptive::new(quality, original.kbps, Instant::now());
-        controller.step = 4; // 960x540@30 (ceiling for step 3 = 1200 kb/s)
+        controller.step = 3; // 640x360@60 (ceiling for step 2 = 1400 kb/s)
         controller.target_kbps = 800;
+        let mut clean_sample = || {
+            controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
+            controller.last_update -= Duration::from_secs(3);
+            controller
+                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(60), 60))
+                .unwrap()
+        };
 
-        // 1st 10s: bitrate 800 -> 1000, resolution/fps unchanged.
-        controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
-        controller.last_update -= Duration::from_secs(3);
-        let r1 = controller
-            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
-            .unwrap();
-        assert_eq!((r1.kbps, r1.step), (1000, 4));
+        // Bitrate first, one increment per clean window, up to 540p60's threshold.
+        let r1 = clean_sample();
+        assert_eq!((r1.kbps, r1.step), (1000, 3));
         assert_eq!(r1.reason, "PCC · recuperação em degrau (bitrate)");
+        let r2 = clean_sample();
+        assert_eq!((r2.kbps, r2.step), (1250, 3));
+        let r3 = clean_sample();
+        assert_eq!((r3.kbps, r3.step), (1400, 3));
 
-        // 2nd 10s: bitrate 1000 -> 1200 (reaches ceiling of step 3), step still 4.
-        controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
-        controller.last_update -= Duration::from_secs(3);
-        let r2 = controller
-            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
-            .unwrap();
-        assert_eq!((r2.kbps, r2.step), (1200, 4));
-
-        // 3rd 10s: bitrate is at ceiling (1200), promote resolution 540p30 -> 720p30 (step 4 -> 3).
-        controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
-        controller.last_update -= Duration::from_secs(3);
-        let r3 = controller
-            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
-            .unwrap();
-        assert_eq!((r3.kbps, r3.step), (1200, 3));
-        assert_eq!(r3.reason, "PCC · recuperação em degrau (resolução)");
-
-        // Climb bitrate to 720p60 ceiling (2500 kb/s) then promote FPS 720p30 -> 720p60 (step 3 -> 2).
-        controller.target_kbps = 2500;
-        controller.clean_since = Some(Instant::now() - Duration::from_secs(11));
-        controller.last_update -= Duration::from_secs(3);
-        let r4 = controller
-            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(30), 30))
-            .unwrap();
-        assert_eq!((r4.kbps, r4.step), (2500, 2));
-        assert_eq!(r4.reason, "PCC · recuperação em degrau (FPS)");
+        // At the ceiling, resolution is promoted: 360p60 -> 540p60 (step 3 -> 2).
+        let r4 = clean_sample();
+        assert_eq!((r4.kbps, r4.step), (1400, 2));
+        assert_eq!(r4.reason, "PCC · recuperação em degrau (resolução)");
 
         // Verify all ladder steps are standard 16:9 resolutions and >= 30 fps.
         let allowed = [
@@ -944,10 +1089,12 @@ mod pcc_tests {
         assert_eq!(controller.target_kbps, low);
         assert!(controller.clean_since.is_none());
 
-        // Even under network congestion, choked encoder freezes bitrate (neither up nor down).
+        // Network loss still cuts the bitrate while the encoder is choked:
+        // viewers losing frames would otherwise stay at a few fps.
         controller.last_update -= Duration::from_secs(3);
         let _ = controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.20), Some(140.0), true, false, Some(25), 30));
-        assert_eq!(controller.target_kbps, low);
+        let cut = controller.target_kbps;
+        assert!(cut < low);
 
         // Once encoder recovers, recovery must still wait 10s.
         controller.last_update -= Duration::from_secs(3);
@@ -956,22 +1103,22 @@ mod pcc_tests {
                 .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, false, Some(60), 60))
                 .is_none()
         );
-        assert_eq!(controller.target_kbps, low);
+        assert_eq!(controller.target_kbps, cut);
     }
 
     #[test]
-    fn pcc_recovers_to_at_least_720p30_with_minor_fps_jitter() {
+    fn pcc_recovers_to_at_least_540p60_with_minor_fps_jitter() {
         let quality = Quality::Auto {
             upload_kbps: Some(100_000),
         };
         let original = PRESETS[0]; // 1080p60 @ 8000 kb/s
         let mut controller = Adaptive::new(quality, original.kbps, Instant::now());
-        // Drop all the way to 270p30 (step 6, 420 kb/s) under severe congestion.
+        // Drop all the way to 270p60 (last rung, 420 kb/s) under severe congestion.
         for _ in 0..16 {
             controller.last_update -= Duration::from_secs(3);
             controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.5), Some(500.0), true, false, Some(30), 30));
         }
-        assert_eq!(controller.step, 6);
+        assert_eq!(controller.step, PROFILE_STEPS.len() - 1);
         assert_eq!(controller.target_kbps, 420);
 
         // Network clears; encoder reports 29/30 fps (normal 1-frame rounding jitter).
@@ -981,67 +1128,18 @@ mod pcc_tests {
             controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(80.0), false, false, Some(29), 30));
         }
         assert!(
-            controller.step <= 3,
-            "expected recovery to at least 720p30 (step <= 3), got step {}",
+            controller.step <= 2,
+            "expected recovery to at least 540p60 (step <= 2), got step {}",
             controller.step
         );
         assert!(
-            controller.target_kbps >= 1_200,
-            "expected bitrate >= 1200 kb/s, got {}",
+            controller.target_kbps >= 1_400,
+            "expected bitrate >= 1400 kb/s, got {}",
             controller.target_kbps
         );
     }
 
-    #[test]
-    fn pcc_skips_720p60_when_stepping_down_below_2500_kbps() {
-        let quality = Quality::Auto {
-            upload_kbps: Some(100_000),
-        };
-        let original = PRESETS[0];
-        let mut controller = Adaptive::new(quality, original.kbps, Instant::now());
-        controller.step = 1; // 1080p30
-        controller.target_kbps = 2_000;
-        controller.pressure_samples = 1;
-        controller.last_update -= Duration::from_secs(3);
-        let change = controller
-            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(80.0), false, false, Some(30), 30))
-            .unwrap();
-        assert_eq!(change.step, 3, "should jump 1080p30 -> 720p30, not 720p60");
-    }
 
-    #[test]
-    fn pcc_steps_down_proportionally_without_jumping_to_60fps() {
-        let quality = Quality::Auto {
-            upload_kbps: Some(100_000),
-        };
-        let original = PRESETS[0]; // 1080p60
-        let mut controller = Adaptive::new(quality, original.kbps, Instant::now());
-        // 1080p60 -> 1080p30 (step 0 -> 1)
-        controller.last_update -= Duration::from_secs(3);
-        assert!(
-            controller
-                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, true, Some(38), 60))
-                .is_none()
-        );
-        controller.last_update -= Duration::from_secs(3);
-        let c1 = controller
-            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, true, Some(38), 60))
-            .unwrap();
-        assert_eq!(c1.step, 1);
-
-        // 1080p30 -> 720p30 (step 1 -> 3, skipping 720p60)
-        controller.last_update -= Duration::from_secs(3);
-        assert!(
-            controller
-                .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, true, Some(18), 30))
-                .is_none()
-        );
-        controller.last_update -= Duration::from_secs(3);
-        let c2 = controller
-            .adjust_pcc(Instant::now(), signals(1, 1, Some(0.0), Some(40.0), false, true, Some(18), 30))
-            .unwrap();
-        assert_eq!(c2.step, 3);
-    }
 
     #[test]
     fn pcc_forces_step_down_after_30s_critical_fps_even_with_frozen_bitrate() {
@@ -1071,7 +1169,7 @@ mod pcc_tests {
             controller.last_update -= Duration::from_secs(3);
             controller.adjust_pcc(Instant::now(), signals(1, 1, Some(0.15), Some(140.0), false, false, Some(60), 60));
         }
-        controller.step = 6;
+        controller.step = PROFILE_STEPS.len() - 1;
         controller.pressure_samples = 0;
 
         // First recovery step requires full 10s hysteresis (6s is not enough).

@@ -7,6 +7,10 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use janjinha_core::{
+    delivery::FrameDelivery,
+    route::{Route, RouteLog, RouteReport},
+};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode,
     endpoint::{Connection, PathId, PortmapperConfig, QuicTransportConfig, VarInt, presets},
@@ -111,6 +115,12 @@ pub enum ControlMsg {
         acked_frames: u64,
         dropped_groups: u64,
         request_keyframe: bool,
+        /// Presentation time of the newest video frame received. Lets the
+        /// publisher count frames that never arrived (the tail of GOPs cut
+        /// by a slow path). Absent from 0.22.11 and older viewers; older
+        /// publishers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        newest_pts_ms: Option<u64>,
     },
     RequestKeyframe,
 }
@@ -139,6 +149,11 @@ pub struct PeerTelemetry {
     pub lost_groups_local: u64,
     pub sent_groups_local: u64,
     pub last_local_drop_at: Option<Instant>,
+    /// Share of video frames sent since the previous report that never
+    /// reached the viewer; `None` until a viewer that reports it does.
+    pub frame_loss: Option<f64>,
+    /// Video frames handed to this viewer against the frames it received.
+    delivery: FrameDelivery,
     prev_acked_bytes: u64,
     prev_dropped_groups: u64,
     prev_lost_groups_local: u64,
@@ -156,6 +171,11 @@ impl PeerTelemetry {
             .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
     }
 
+    /// A video frame was handed to this viewer's sender.
+    pub fn offered_video(&mut self, pts_ms: u64) {
+        self.delivery.offered(pts_ms);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_telemetry(
         &mut self,
@@ -166,7 +186,14 @@ impl PeerTelemetry {
         acked_frames: u64,
         dropped_groups: u64,
         rtt_ms: Option<f64>,
+        newest_pts_ms: Option<u64>,
     ) {
+        // Viewers report the newest frame only once they have one.
+        let frame_loss =
+            newest_pts_ms.and_then(|pts_ms| self.delivery.report(pts_ms, acked_frames));
+        if frame_loss.is_some() {
+            self.frame_loss = frame_loss;
+        }
         if let Some(prev) = self.sampled_at {
             let dt = now.duration_since(prev).as_secs_f64().max(0.1);
             let delta_bytes = acked_bytes.saturating_sub(self.prev_acked_bytes);
@@ -178,11 +205,12 @@ impl PeerTelemetry {
             let delta_drop = delta_remote_drop.max(delta_local_drop);
             let delta_sent = self.sent_groups_local.saturating_sub(self.prev_sent_groups);
             let total = delta_sent + delta_drop;
-            self.loss_frac = Some(if total > 0 {
+            let group_loss = if total > 0 {
                 (delta_drop as f64 / total as f64).clamp(0.0, 1.0)
             } else {
                 0.0
-            });
+            };
+            self.loss_frac = Some(group_loss.max(frame_loss.unwrap_or(0.0)));
         }
         self.prev_acked_bytes = acked_bytes;
         self.prev_dropped_groups = dropped_groups;
@@ -237,18 +265,44 @@ fn selected_path_rtt_ms(conn: &Connection) -> Option<f64> {
         .or_else(|| conn.rtt(PathId::ZERO).map(|d| d.as_secs_f64() * 1000.0))
 }
 
-fn selected_path_label(conn: &Connection) -> &'static str {
+fn selected_route(conn: &Connection) -> Route {
     let paths = conn.paths();
     let Some(path) = paths.iter().find(|p| p.is_selected()).or_else(|| paths.iter().next()) else {
-        return "indefinido";
+        return Route::Unknown;
     };
     if path.is_ip() {
-        "direto"
+        Route::Direct
     } else if path.is_relay() {
-        "relay"
+        Route::Relay
     } else {
-        "indefinido"
+        Route::Unknown
     }
+}
+
+fn route_label(route: Route) -> &'static str {
+    match route {
+        Route::Direct => "direto",
+        Route::Relay => "relay",
+        Route::Unknown => "indefinido",
+    }
+}
+
+/// Log text for a route report, followed by the connection's current RTT.
+fn describe_route(report: RouteReport, rtt_ms: Option<f64>) -> String {
+    let route = match report {
+        RouteReport::Switched { from, to } => {
+            format!("rota mudou: {} → {}", route_label(from), route_label(to))
+        }
+        RouteReport::Still(route) => format!("rota={}", route_label(route)),
+    };
+    match rtt_ms {
+        Some(rtt) => format!("{route} · rtt={rtt:.0} ms"),
+        None => route,
+    }
+}
+
+fn percent(fraction: Option<f64>) -> String {
+    fraction.map_or_else(|| "—".to_owned(), |f| format!("{:.0}%", f * 100.0))
 }
 
 pub async fn bind_endpoint(lan: bool, accept_alpn: bool) -> Result<Endpoint> {
@@ -568,8 +622,10 @@ impl Publisher {
                 continue;
             }
             if let Some(tx) = peer.video_tx.lock().unwrap().as_ref() {
-                if tx.try_send(frame.clone()).is_err() {
-                    if let Ok(mut t) = peer.telemetry.try_lock() {
+                let queued = tx.try_send(frame.clone()).is_ok();
+                if let Ok(mut t) = peer.telemetry.lock() {
+                    t.offered_video(pts_ms);
+                    if !queued {
                         t.record_local_drop();
                     }
                 }
@@ -673,14 +729,16 @@ impl Publisher {
         *peer.video_tx.lock().unwrap() = Some(vtx);
         *peer.audio_tx.lock().unwrap() = Some(atx);
         peer.state.store(ConnState::Connected as u8, Relaxed);
+        let connected_route = selected_route(&conn);
         log.info(
             "moq",
             format_args!(
                 "amigo={} conectado via QUIC/MoQ · rota={}",
                 peer.label(),
-                selected_path_label(&conn),
+                route_label(connected_route),
             ),
         );
+        let mut route_log = RouteLog::new(Instant::now(), connected_route);
         (self.keyframe_trigger)();
 
         let mut stop_rx = peer.stop.subscribe();
@@ -722,6 +780,7 @@ impl Publisher {
                             acked_frames,
                             dropped_groups,
                             request_keyframe,
+                            newest_pts_ms,
                         }) => {
                             if (request_keyframe || buffer_ms > BUFFER_KEYFRAME_THRESHOLD_MS)
                                 && last_kf_ctrl.elapsed() >= Duration::from_millis(300)
@@ -730,6 +789,7 @@ impl Publisher {
                                 (kf_ctrl)();
                             }
                             let rtt_ms = selected_path_rtt_ms(&conn);
+                            let mut frame_loss = None;
                             if let Ok(mut t) = peer.telemetry.lock() {
                                 t.record_telemetry(
                                     Instant::now(),
@@ -739,6 +799,19 @@ impl Publisher {
                                     acked_frames,
                                     dropped_groups,
                                     rtt_ms,
+                                    newest_pts_ms,
+                                );
+                                frame_loss = t.frame_loss;
+                            }
+                            if let Some(report) = route_log.observe(Instant::now(), selected_route(&conn)) {
+                                log.info(
+                                    "moq",
+                                    format_args!(
+                                        "amigo={} · {} · perda de quadros={} · fps decodificado={decoded_fps}",
+                                        peer.label(),
+                                        describe_route(report, rtt_ms),
+                                        percent(frame_loss),
+                                    ),
                                 );
                             }
                         }
@@ -957,6 +1030,9 @@ pub struct SubscriberState {
     pub dropped_groups: AtomicU64,
     pub keyframes_rx: AtomicU64,
     pub last_kf_rx: Mutex<Option<Instant>>,
+    /// Presentation time of the newest video frame received, plus one
+    /// (0 = none yet), reported to the publisher with the telemetry.
+    pub newest_video_pts: AtomicU64,
     pub network: metrics::SharedNetwork,
     stop: watch::Sender<bool>,
 }
@@ -1009,6 +1085,7 @@ pub fn spawn_subscriber(
         dropped_groups: AtomicU64::new(0),
         keyframes_rx: AtomicU64::new(0),
         last_kf_rx: Mutex::new(None),
+        newest_video_pts: AtomicU64::new(0),
         network,
         stop,
     });
@@ -1064,6 +1141,7 @@ pub fn spawn_subscriber(
             return;
         }
 
+        let connected_route = selected_route(&conn);
         match timeout(Duration::from_secs(10), read_control(&mut ctrl_recv)).await {
             Ok(Ok(ControlMsg::SubscribeOk { .. })) => {
                 sub.state.store(ConnState::Connected as u8, Relaxed);
@@ -1071,7 +1149,7 @@ pub fn spawn_subscriber(
                     "moq",
                     format_args!(
                         "amigo={id} conectado via QUIC/MoQ · rota={}",
-                        selected_path_label(&conn),
+                        route_label(connected_route),
                     ),
                 );
             }
@@ -1098,6 +1176,7 @@ pub fn spawn_subscriber(
         let mut last_kf_sent = Instant::now() - Duration::from_secs(10);
         let mut kf_backoff_ms = 300u64;
         let session_start = Instant::now();
+        let mut route_log = RouteLog::new(session_start, connected_route);
 
         loop {
             let kf_recently_received = sub
@@ -1157,6 +1236,8 @@ pub fn spawn_subscriber(
                         );
                         kf_backoff_ms = (kf_backoff_ms * 2).min(2400);
                     }
+                    // Newest frame first: every frame up to it is already counted.
+                    let newest_pts_ms = sub.newest_video_pts.load(Relaxed).checked_sub(1);
                     let acked_bytes = sub.acked_bytes.load(Relaxed);
                     let acked_frames = sub.acked_frames.load(Relaxed);
                     let msg = ControlMsg::Telemetry {
@@ -1166,6 +1247,7 @@ pub fn spawn_subscriber(
                         acked_frames,
                         dropped_groups: dropped,
                         request_keyframe: req_kf,
+                        newest_pts_ms,
                     };
                     if write_control(&mut ctrl_send, &msg).await.is_err() {
                         break;
@@ -1194,6 +1276,17 @@ pub fn spawn_subscriber(
                         net.video.fraction_lost = loss_frac;
                         net.video.rtt_ms = rtt_ms;
                         net.video.jitter_ms = rtt_ms.map(|r| (r * 0.1).min(50.0));
+                    }
+                    if let Some(report) = route_log.observe(Instant::now(), selected_route(&conn)) {
+                        log.info(
+                            "moq",
+                            format_args!(
+                                "amigo={id} · {} · fps decodificado={} · recebendo {} kb/s",
+                                describe_route(report, rtt_ms),
+                                sub.decoded_fps.load(Relaxed),
+                                (delta_bytes as f64 * 8.0 / dt / 1000.0).round() as u32,
+                            ),
+                        );
                     }
                 }
                 uni = conn.accept_uni() => {
@@ -1227,7 +1320,10 @@ pub fn spawn_subscriber(
                                 }
                                 received_any = true;
                                 sub_c.acked_bytes.fetch_add(payload.len() as u64, Relaxed);
+                                // Counted before it becomes the newest frame, so a
+                                // report never claims a frame it has not counted.
                                 sub_c.acked_frames.fetch_add(1, Relaxed);
+                                sub_c.newest_video_pts.fetch_max(pts_ms + 1, Relaxed);
                                 if keyframe {
                                     sub_c.keyframes_rx.fetch_add(1, Relaxed);
                                     if let Ok(mut t) = sub_c.last_kf_rx.lock() {
@@ -1549,6 +1645,58 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_viewer_on_a_clean_path_reports_no_frame_loss() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-delivery-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        init_runtime(Handle::current());
+        let pub_log = log.clone();
+        let publisher = tokio::task::spawn_blocking(move || {
+            Publisher::start(Uuid::new_v4(), true, "H264".into(), 1280, 720, 60, false, pub_log, Arc::new(|| {}))
+        })
+        .await??;
+        let offer = publisher.create_invite(4)?;
+        let sub = spawn_subscriber(
+            offer,
+            true,
+            "Limpo".into(),
+            log.clone(),
+            Default::default(),
+            SubscriberCallbacks {
+                on_video: Arc::new(|_, _, _| {}),
+                on_audio: Arc::new(|_, _| {}),
+            },
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sub.conn_state() != ConnState::Connected {
+            ensure!(Instant::now() < deadline, "MoQ loopback did not connect");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // The viewer joins mid-GOP: the 30 frames before the first keyframe
+        // are never sent to it and must not count as lost.
+        let t0 = Instant::now();
+        let payload = vec![0xABu8; 6 * 1024];
+        for i in 0..4 * 60 + 30 {
+            let keyframe = i >= 30 && (i - 30) % 60 == 0;
+            publisher.push_video(t0.elapsed().as_millis() as u64, keyframe, payload.clone());
+            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                t0 + Duration::from_micros((i + 1) * 16_666),
+            ))
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+
+        let peers = publisher.peers_snapshot();
+        let telemetry = peers[0].telemetry.lock().unwrap().clone();
+        sub.stop();
+        drop(publisher);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert_eq!(telemetry.frame_loss, Some(0.0));
+        assert_eq!(telemetry.loss_frac, Some(0.0));
+        Ok(())
+    }
+
     fn percentile(sorted: &[u64], pct: f64) -> u64 {
         if sorted.is_empty() {
             return 0;
@@ -1562,7 +1710,7 @@ mod tests {
         let mut t = PeerTelemetry::default();
         let t0 = Instant::now();
         t.sent_groups_local = 5;
-        t.record_telemetry(t0, 30, 80, 100_000, 30, 0, Some(40.0));
+        t.record_telemetry(t0, 30, 80, 100_000, 30, 0, Some(40.0), None);
         assert!(!t.is_locally_congested());
 
         t.record_local_drop();
@@ -1576,6 +1724,7 @@ mod tests {
             60,
             2,
             Some(80.0),
+            None,
         );
         assert!(t.loss_frac.is_some_and(|l| l > 0.0));
 
@@ -1590,8 +1739,74 @@ mod tests {
             90,
             2,
             Some(40.0),
+            None,
         );
         assert!(!t.is_locally_congested());
         assert_eq!(t.loss_frac, Some(0.0));
+    }
+
+    #[test]
+    fn a_viewer_that_gets_only_the_start_of_each_gop_reports_frame_loss() {
+        // Every GOP is opened and none is dropped whole, yet only its first
+        // 8 of 60 frames make it through (a relayed path, 0.22.11 logs).
+        let mut t = PeerTelemetry::default();
+        let t0 = Instant::now();
+        let (mut received, mut newest) = (0, 0);
+        for second in 0..3u64 {
+            for frame in second * 60..(second + 1) * 60 {
+                let pts_ms = frame * 1000 / 60;
+                t.offered_video(pts_ms);
+                if frame % 60 < 8 {
+                    received += 1;
+                    newest = pts_ms;
+                }
+            }
+            t.sent_groups_local += 1;
+            t.record_telemetry(
+                t0 + Duration::from_secs(second),
+                8,
+                85,
+                received * 1_000,
+                received,
+                0,
+                Some(20.0),
+                Some(newest),
+            );
+        }
+        assert!(t.loss_frac.is_some_and(|loss| loss > 0.8), "{:?}", t.loss_frac);
+    }
+
+    /// `ControlMsg` as 0.22.11 and older know it.
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum OlderControlMsg {
+        Telemetry {
+            #[allow(dead_code)]
+            acked_frames: u64,
+        },
+    }
+
+    #[test]
+    fn telemetry_stays_compatible_with_older_peers() -> Result<()> {
+        let older_viewer = r#"{"type":"telemetry","decoded_fps":60,"buffer_ms":85,"acked_bytes":1,"acked_frames":1,"dropped_groups":0,"request_keyframe":false}"#;
+        assert!(matches!(
+            serde_json::from_str::<ControlMsg>(older_viewer)?,
+            ControlMsg::Telemetry { newest_pts_ms: None, .. }
+        ));
+
+        let newer_viewer = serde_json::to_string(&ControlMsg::Telemetry {
+            decoded_fps: 60,
+            buffer_ms: 85,
+            acked_bytes: 1,
+            acked_frames: 1,
+            dropped_groups: 0,
+            request_keyframe: false,
+            newest_pts_ms: Some(1_000),
+        })?;
+        assert!(matches!(
+            serde_json::from_str::<OlderControlMsg>(&newer_viewer)?,
+            OlderControlMsg::Telemetry { .. }
+        ));
+        Ok(())
     }
 }
