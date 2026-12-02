@@ -536,18 +536,10 @@ impl Broadcast {
         let d3d_capture = false;
         #[cfg(windows)]
         let d3d_capture = matches!(capture.display.target, Target::Windows { .. });
-        let (scaler, encoder_input, preview_input) = if d3d_capture {
-            (
-                "d3d11convert",
-                if matches!(codec, Codec::H264Gpu) {
-                    "d3d11download ! "
-                } else {
-                    "d3d11download ! videoconvert ! video/x-raw,format=I420 ! "
-                },
-                "d3d11convert ! video/x-raw(memory:D3D11Memory),format=BGRA,width=(int)[1,960] ! d3d11download ! ",
-            )
+        let preview_input = if d3d_capture {
+            "d3d11convert ! video/x-raw(memory:D3D11Memory),format=BGRA,width=(int)[1,960] ! d3d11download ! "
         } else {
-            ("videoconvertscale", "", "")
+            ""
         };
         let audio_branch = audio_pipeline.map_or_else(String::new, |source| {
             let opus = options.opus;
@@ -566,14 +558,11 @@ impl Broadcast {
                 opus.kbps * 1000,
             )
         });
-        let main_profile = format!(
-            "{scaler} ! capsfilter name=main_size caps={} ! {encoder_input}",
-            main_caps(preset, d3d_capture),
-        );
+        let encode = encode_branch(codec, preset, d3d_capture, encoder);
         let description = format!(
             "{video} ! tee name=raw_video ! \
              queue name=encoder_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
-             {main_profile}{encoder} ! tee name=video allow-not-linked=true ! \
+             {encode} ! tee name=video allow-not-linked=true ! \
              queue max-size-buffers=4 leaky=downstream ! \
              appsink name=video_moq max-buffers=4 drop=true sync=false async=false enable-last-sample=false wait-on-eos=false \
              raw_video. ! queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
@@ -1231,6 +1220,25 @@ fn fit(mut preset: Preset, width: u32, height: u32) -> Preset {
     preset
 }
 
+/// Scaling and encoding of the captured frames, up to the encoded stream:
+/// the `main_size` capsfilter the ladder resizes, then `encoder`.
+fn encode_branch(codec: Codec, preset: Preset, d3d_capture: bool, encoder: &str) -> String {
+    let (scaler, encoder_input) = if !d3d_capture {
+        ("videoconvertscale", "")
+    } else if matches!(codec, Codec::H264Gpu) {
+        ("d3d11convert", "d3d11download ! ")
+    } else {
+        (
+            "d3d11convert",
+            "d3d11download ! videoconvert ! video/x-raw,format=I420 ! ",
+        )
+    };
+    format!(
+        "{scaler} ! capsfilter name=main_size caps={} ! {encoder_input}{encoder}",
+        main_caps(preset, d3d_capture),
+    )
+}
+
 fn main_caps(preset: Preset, d3d_capture: bool) -> String {
     let memory = if d3d_capture {
         "(memory:D3D11Memory),format=NV12"
@@ -1481,6 +1489,82 @@ fn hardware_encoders(preset: Preset) -> Vec<String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// Whether the element that starts `encoder` (a pipeline fragment such as
+    /// `amfh264enc name=video_encoder ...`) accepts frames in D3D11 GPU memory.
+    /// Media Foundation encoders register per device, and only D3D11-aware
+    /// ones do.
+    #[cfg(windows)]
+    fn encoder_takes_d3d11_memory(encoder: &str) -> bool {
+        let Some(factory) = encoder
+            .split_whitespace()
+            .next()
+            .and_then(gst::ElementFactory::find)
+        else {
+            return false;
+        };
+        factory.static_pad_templates().iter().any(|template| {
+            template.direction() == gst::PadDirection::Sink
+                && template
+                    .caps()
+                    .iter_with_features()
+                    .any(|(_, features)| features.contains("memory:D3D11Memory"))
+        })
+    }
+
+    /// The D3D11 capture must reach a D3D11-aware hardware encoder without a
+    /// CPU round trip: `d3d11download` passes GPU memory through when the
+    /// encoder takes it, and a `videoconvert` or a fixed system-memory caps
+    /// in this branch would silently add a GPU -> CPU -> GPU copy per frame.
+    #[cfg(windows)]
+    #[test]
+    fn a_d3d11_capture_reaches_the_gpu_encoder_without_a_cpu_copy() -> Result<()> {
+        gst::init()?;
+        let preset = PRESETS[0];
+        let Some(encoder) = hardware_encoders(preset)
+            .into_iter()
+            .find(|encoder| encoder_takes_d3d11_memory(encoder))
+        else {
+            eprintln!("skipping: no hardware H.264 encoder takes D3D11 memory");
+            return Ok(());
+        };
+        if gst::ElementFactory::find("d3d11testsrc").is_none() {
+            eprintln!("skipping: d3d11testsrc unavailable");
+            return Ok(());
+        }
+        let pipeline = gst::parse::launch(&format!(
+            "d3d11testsrc num-buffers=30 ! \
+             video/x-raw(memory:D3D11Memory),format=BGRA,width=1920,height=1080,framerate=30/1 ! \
+             {} ! fakesink",
+            encode_branch(Codec::H264Gpu, preset, true, &encoder),
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+        pipeline.set_state(gst::State::Playing)?;
+        let bus = pipeline.bus().context("bus")?;
+        let msg = bus
+            .timed_pop_filtered(
+                gst::ClockTime::from_seconds(20),
+                &[gst::MessageType::Eos, gst::MessageType::Error],
+            )
+            .context("encoding did not finish")?;
+        let input = pipeline
+            .by_name("video_encoder")
+            .and_then(|encoder| encoder.static_pad("sink"))
+            .and_then(|pad| pad.current_caps());
+        pipeline.set_state(gst::State::Null)?;
+        if let gst::MessageView::Error(err) = msg.view() {
+            bail!("pipeline failed: {}", err.error());
+        }
+        let input = input.context("encoder input caps")?;
+        assert!(
+            input
+                .features(0)
+                .is_some_and(|features| features.contains("memory:D3D11Memory")),
+            "encoder input left the GPU: {input}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn automatic_benchmark_without_a_gpu_measures_the_codec_the_broadcast_streams() -> Result<()>
