@@ -48,6 +48,7 @@ impl Scene {
         for &id in members {
             let mut member = Member {
                 forwards: true,
+                leaving: false,
                 spare_upload_kbps: Some(20_000),
                 ..Member::default()
             };
@@ -343,4 +344,164 @@ fn the_viewer_with_the_fewest_possible_forwarders_is_served_first() {
 
     assert_eq!(plan.via(&"A", &"Y"), Via::Friend("C"));
     assert_eq!(plan.via(&"A", &"X"), Via::Friend("E"));
+}
+
+/// B broadcasts, V is stranded from it, and G (40 ms detour) forwards
+/// rather than H (60 ms); V gets B's stream through G at full rate.
+fn forwarded_by_g() -> Scene {
+    let mut scene = Scene::broadcasting(&["B", "G", "H", "V"], &["B"]);
+    scene.relay("B", "V", secs(0));
+    scene.rtt("B", "G", 20);
+    scene.rtt("G", "V", 20);
+    assert_eq!(scene.plan(secs(11)).via(&"B", &"V"), Via::Friend("G"));
+    scene.receives("V", "B", KBPS, Some("G"));
+    scene
+}
+
+#[test]
+fn a_healthy_forwarder_is_kept_when_a_similar_friend_looks_better() {
+    let mut scene = forwarded_by_g();
+
+    for s in 12..60 {
+        // Every other sample H has the shorter detour, and from 30 s G
+        // delivers under 90% of the stream for 9 s.
+        let (g, h) = if s % 2 == 0 { (35, 15) } else { (15, 35) };
+        scene.rtt("B", "G", g);
+        scene.rtt("G", "V", g);
+        scene.rtt("B", "H", h);
+        scene.rtt("H", "V", h);
+        let delivered = if (30..39).contains(&s) { 5_000 } else { KBPS };
+        scene.receives("V", "B", delivered, Some("G"));
+
+        assert_eq!(
+            scene.plan(secs(s)).via(&"B", &"V"),
+            Via::Friend("G"),
+            "at {s} s"
+        );
+    }
+}
+
+#[test]
+fn a_forwarder_under_90_percent_for_10_s_hands_over_to_a_friend_that_carries_more() {
+    let mut scene = forwarded_by_g();
+    scene.receives("V", "B", 4_000, Some("G"));
+
+    for s in 20..30 {
+        assert_eq!(
+            scene.plan(secs(s)).via(&"B", &"V"),
+            Via::Friend("G"),
+            "at {s} s"
+        );
+    }
+    let plan = scene.plan(secs(30));
+
+    assert_eq!(plan.via(&"B", &"V"), Via::Friend("H"));
+    assert_eq!(
+        plan.draining(&"B", &"V"),
+        Some(&("G", scene.t0 + secs(35))),
+        "G keeps forwarding while V switches"
+    );
+}
+
+#[test]
+fn a_slow_forwarder_is_kept_when_no_friend_carries_more() {
+    let mut scene = forwarded_by_g();
+    scene.receives("V", "B", 4_000, Some("G"));
+    scene.receives("H", "B", 3_500, None);
+
+    for s in 20..60 {
+        assert_eq!(
+            scene.plan(secs(s)).via(&"B", &"V"),
+            Via::Friend("G"),
+            "at {s} s"
+        );
+    }
+}
+
+#[test]
+fn a_departing_forwarder_keeps_forwarding_for_5_s_while_the_next_takes_over() {
+    let mut scene = forwarded_by_g();
+    scene.member("G").leaving = true;
+
+    let plan = scene.plan(secs(20));
+    assert_eq!(plan.via(&"B", &"V"), Via::Friend("H"));
+    assert_eq!(plan.draining(&"B", &"V"), Some(&("G", scene.t0 + secs(25))));
+    assert_eq!(plan.forwarded_by(&"G"), vec![pair("B", "V")]);
+
+    let plan = scene.plan(secs(24));
+    assert_eq!(plan.via(&"B", &"V"), Via::Friend("H"));
+    assert!(plan.draining(&"B", &"V").is_some());
+
+    let plan = scene.plan(secs(25));
+    assert_eq!(plan.via(&"B", &"V"), Via::Friend("H"));
+    assert_eq!(plan.draining(&"B", &"V"), None);
+    assert_eq!(plan.forwarded_by(&"G"), vec![]);
+}
+
+#[test]
+fn a_departing_forwarder_with_no_successor_hands_the_viewer_back_to_the_relay() {
+    let mut scene = forwarded_by_g();
+    scene.member("H").forwards = false;
+    scene.member("G").leaving = true;
+
+    let plan = scene.plan(secs(20));
+    assert_eq!(plan.via(&"B", &"V"), Via::Relay);
+    assert_eq!(plan.draining(&"B", &"V"), Some(&("G", scene.t0 + secs(25))));
+
+    let plan = scene.plan(secs(25));
+    assert_eq!(plan.via(&"B", &"V"), Via::Relay);
+    assert_eq!(plan.draining(&"B", &"V"), None);
+}
+
+#[test]
+fn a_forwarder_that_vanishes_is_replaced_at_once() {
+    let mut scene = forwarded_by_g();
+    scene.room.members.remove("G");
+
+    let plan = scene.plan(secs(20));
+
+    assert_eq!(plan.via(&"B", &"V"), Via::Friend("H"));
+    assert_eq!(plan.draining(&"B", &"V"), None, "nothing left to drain");
+}
+
+#[test]
+fn a_forwarder_whose_leg_turns_relay_is_replaced_at_once() {
+    let mut scene = forwarded_by_g();
+    scene.relay("G", "V", secs(20));
+
+    let plan = scene.plan(secs(20));
+
+    assert_eq!(plan.via(&"B", &"V"), Via::Friend("H"));
+    assert_eq!(plan.draining(&"B", &"V"), None, "a relayed leg is no help");
+}
+
+#[test]
+fn forwarding_ends_once_the_pair_has_been_direct_for_10_s() {
+    let mut scene = Scene::new(&["A", "C", "X"]);
+    scene.relay("A", "X", secs(0));
+    assert_eq!(scene.plan(secs(11)).via(&"A", &"X"), Via::Friend("C"));
+    scene.direct("A", "X", secs(20));
+
+    let plan = scene.plan(secs(21));
+    assert_eq!(plan.via(&"A", &"X"), Via::Friend("C"));
+    assert_eq!(
+        plan.via(&"X", &"A"),
+        Via::Straight,
+        "nothing to wait for on the relay"
+    );
+    assert_eq!(scene.plan(secs(29)).via(&"A", &"X"), Via::Friend("C"));
+    assert_eq!(scene.plan(secs(30)).via(&"A", &"X"), Via::Straight);
+}
+
+#[test]
+fn a_path_that_turns_direct_only_briefly_keeps_its_forwarder() {
+    let mut scene = Scene::new(&["A", "C", "X"]);
+    scene.relay("A", "X", secs(0));
+    assert_eq!(scene.plan(secs(11)).via(&"A", &"X"), Via::Friend("C"));
+    scene.direct("A", "X", secs(20));
+    assert_eq!(scene.plan(secs(25)).via(&"A", &"X"), Via::Friend("C"));
+    scene.relay("A", "X", secs(26));
+
+    assert_eq!(scene.plan(secs(26)).via(&"A", &"X"), Via::Friend("C"));
+    assert_eq!(scene.plan(secs(40)).via(&"A", &"X"), Via::Friend("C"));
 }

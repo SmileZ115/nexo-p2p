@@ -11,6 +11,12 @@
 //! viewers are stranded and which friend forwards to each: only a friend
 //! with direct paths to both ends that gets the stream straight from the
 //! broadcaster, has opted in, and has a copy and the upload for it left.
+//!
+//! Forwarders change rarely, as in End System Multicast: a forwarder is
+//! kept unless it leaves, loses a direct leg, or delivers under 90% of the
+//! source rate for 10 s while a friend that carries more is free. One that
+//! leaves cleanly, or is replaced while its path still works, keeps
+//! forwarding for 5 s while the viewer switches.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +28,17 @@ use crate::route::Route;
 /// before it counts as stranded. iroh usually moves a new connection to a
 /// direct path within a few seconds of connecting.
 const STRANDED_AFTER: Duration = Duration::from_secs(10);
+/// A forwarded pair whose own path turns direct goes straight once the
+/// direct path has held this long.
+const DIRECT_FOR: Duration = Duration::from_secs(10);
+/// A forwarder delivering under 90% of the source rate for this long is
+/// replaced, if a friend that carries more is free.
+const DEGRADED_FOR: Duration = Duration::from_secs(10);
+/// How long a forwarder keeps forwarding after the viewer is told to move
+/// away from it (it is leaving, or a better friend takes over), so the
+/// viewer switches without a gap. A member leaving the room should announce
+/// it this long before it goes.
+pub const DRAIN_FOR: Duration = Duration::from_secs(5);
 /// Copies a member forwards at once unless it allows more.
 pub const DEFAULT_COPIES: u32 = 1;
 
@@ -58,6 +75,9 @@ pub struct Member<M> {
     pub watching: BTreeMap<M, Watching<M>>,
     /// The user lets it forward friends' broadcasts.
     pub forwards: bool,
+    /// It is about to leave the room (announced [`DRAIN_FOR`] ahead): it
+    /// forwards no new copies and its viewers move away.
+    pub leaving: bool,
     /// Most copies it forwards at once.
     pub max_copies: u32,
     /// Upload left after its own broadcast, not counting the copies it
@@ -72,6 +92,7 @@ impl<M> Default for Member<M> {
             broadcast_kbps: None,
             watching: BTreeMap::new(),
             forwards: false,
+            leaving: false,
             max_copies: DEFAULT_COPIES,
             spare_upload_kbps: None,
         }
@@ -129,6 +150,9 @@ pub enum Via<M> {
 pub struct Detour<M> {
     /// The friend forwarding the broadcast; `None` when no friend can.
     pub forwarder: Option<M>,
+    /// The previous forwarder, which keeps forwarding until this instant
+    /// while the viewer moves to `forwarder` (or back to the relay).
+    pub draining: Option<(M, Instant)>,
 }
 
 /// Who forwards what, for every pair that is stranded or forwarded. Pairs
@@ -140,25 +164,37 @@ pub struct Plan<M> {
 
 impl<M: Ord + Clone> Plan<M> {
     pub fn via(&self, broadcaster: &M, viewer: &M) -> Via<M> {
-        match self
-            .detours
-            .get(&Pair::new(broadcaster.clone(), viewer.clone()))
-        {
+        match self.detour(broadcaster, viewer) {
             None => Via::Straight,
             Some(Detour {
                 forwarder: Some(forwarder),
+                ..
             }) => Via::Friend(forwarder.clone()),
             Some(_) => Via::Relay,
         }
     }
 
-    /// The pairs `member` forwards.
+    /// The forwarder the viewer is moving away from, and until when it
+    /// still forwards.
+    pub fn draining(&self, broadcaster: &M, viewer: &M) -> Option<&(M, Instant)> {
+        self.detour(broadcaster, viewer)?.draining.as_ref()
+    }
+
+    /// The pairs `member` forwards, those it is draining included.
     pub fn forwarded_by(&self, member: &M) -> Vec<Pair<M>> {
         self.detours
             .iter()
-            .filter(|(_, detour)| detour.forwarder.as_ref() == Some(member))
+            .filter(|(_, detour)| {
+                detour.forwarder.as_ref() == Some(member)
+                    || detour.draining.as_ref().is_some_and(|(f, _)| f == member)
+            })
             .map(|(pair, _)| pair.clone())
             .collect()
+    }
+
+    fn detour(&self, broadcaster: &M, viewer: &M) -> Option<&Detour<M>> {
+        self.detours
+            .get(&Pair::new(broadcaster.clone(), viewer.clone()))
     }
 }
 
@@ -173,6 +209,11 @@ impl Load {
     fn add(&mut self, kbps: u32) {
         self.copies += 1;
         self.kbps += u64::from(kbps);
+    }
+
+    fn remove(&mut self, kbps: u32) {
+        self.copies = self.copies.saturating_sub(1);
+        self.kbps = self.kbps.saturating_sub(u64::from(kbps));
     }
 }
 
@@ -231,13 +272,30 @@ impl<M: Ord + Clone> Room<M> {
         };
         let bitrate = u64::from(self.bitrate(&pair.broadcaster));
         member.forwards
-            && self.direct(&pair.broadcaster, forwarder)
-            && self.direct(forwarder, &pair.viewer)
-            && self.straight(forwarder, &pair.broadcaster)
+            && !member.leaving
+            && self.delivers(forwarder, pair)
             && load.copies < member.max_copies
             && member
                 .spare_upload_kbps
                 .is_none_or(|spare| u64::from(spare) * 5 >= (load.kbps + bitrate) * 6)
+    }
+
+    /// Whether `forwarder` could pass `pair` on at all: it is in the room,
+    /// both legs are direct and it gets the stream straight from the
+    /// broadcaster (no chains).
+    fn delivers(&self, forwarder: &M, pair: &Pair<M>) -> bool {
+        self.members.contains_key(forwarder)
+            && self.direct(&pair.broadcaster, forwarder)
+            && self.direct(forwarder, &pair.viewer)
+            && self.straight(forwarder, &pair.broadcaster)
+    }
+
+    /// How the viewer of `pair` gets it now.
+    fn reception(&self, pair: &Pair<M>) -> Option<&Watching<M>> {
+        self.members
+            .get(&pair.viewer)?
+            .watching
+            .get(&pair.broadcaster)
     }
 
     /// What `forwarder` can pass on to the viewer: the lower of the rate it
@@ -305,16 +363,53 @@ fn whole_stream(kbps: u32) -> u32 {
     (u64::from(kbps) * 9 / 10) as u32
 }
 
+/// What the planner remembers about a stranded or forwarded pair.
+#[derive(Clone, Debug)]
+struct Memory<M> {
+    forwarder: Option<M>,
+    /// Since when the viewer has got under 90% of the source rate through
+    /// `forwarder`.
+    degraded_since: Option<Instant>,
+    draining: Option<(M, Instant)>,
+}
+
+impl<M> Default for Memory<M> {
+    fn default() -> Self {
+        Self {
+            forwarder: None,
+            degraded_since: None,
+            draining: None,
+        }
+    }
+}
+
+impl<M: Ord + Clone> Memory<M> {
+    /// The viewer moves away from `forwarder`, which keeps forwarding until
+    /// `drain_until` if given.
+    fn leave(&mut self, forwarder: M, drain_until: Option<Instant>) {
+        self.forwarder = None;
+        self.degraded_since = None;
+        self.draining = drain_until.map(|until| (forwarder, until));
+    }
+
+    fn take(&mut self, forwarder: M) {
+        if self.draining.as_ref().is_some_and(|(f, _)| *f == forwarder) {
+            self.draining = None;
+        }
+        self.forwarder = Some(forwarder);
+    }
+}
+
 /// Decides who forwards what in a room, update after update.
 #[derive(Clone, Debug)]
 pub struct Planner<M> {
-    _members: std::marker::PhantomData<M>,
+    pairs: BTreeMap<Pair<M>, Memory<M>>,
 }
 
 impl<M> Default for Planner<M> {
     fn default() -> Self {
         Self {
-            _members: std::marker::PhantomData,
+            pairs: BTreeMap::new(),
         }
     }
 }
@@ -322,35 +417,125 @@ impl<M> Default for Planner<M> {
 impl<M: Ord + Clone> Planner<M> {
     /// The plan for `room` at `now`.
     pub fn update(&mut self, now: Instant, room: &Room<M>) -> Plan<M> {
+        let watched = room.watched_pairs();
+        self.pairs.retain(|pair, _| watched.contains(pair));
+        // Copies every forwarder carries, kept forwarders first.
         let mut loads: BTreeMap<M, Load> = BTreeMap::new();
-        let stranded = room.watched_pairs().into_iter().filter(|pair| {
-            room.leg(&pair.broadcaster, &pair.viewer)
-                .is_some_and(|link| {
-                    link.route != Route::Direct
-                        && now.saturating_duration_since(link.since) >= STRANDED_AFTER
-                })
-        });
+        let mut needy = Vec::new();
+        let mut degraded = Vec::new();
+        for pair in watched {
+            let bitrate = room.bitrate(&pair.broadcaster);
+            let path = room.leg(&pair.broadcaster, &pair.viewer);
+            let age = |link: &Link| now.saturating_duration_since(link.since);
+            let direct_for = path.filter(|l| l.route == Route::Direct).map(age);
+            let relayed_for = path.filter(|l| l.route != Route::Direct).map(age);
+            let known = self.pairs.contains_key(&pair);
+            let memory = self.pairs.entry(pair.clone()).or_default();
+            if let Some((forwarder, until)) = &memory.draining
+                && (now >= *until || !room.members.contains_key(forwarder))
+            {
+                memory.draining = None;
+            }
+            match memory.forwarder.clone() {
+                Some(_) if direct_for.is_some_and(|age| age >= DIRECT_FOR) => {
+                    self.pairs.remove(&pair);
+                }
+                Some(forwarder) => {
+                    let load = loads.entry(forwarder.clone()).or_default();
+                    if room.eligible(&forwarder, &pair, *load) {
+                        load.add(bitrate);
+                        let delivered = room
+                            .reception(&pair)
+                            .filter(|w| w.forwarder.as_ref() == Some(&forwarder))
+                            .map(|w| w.rate_kbps);
+                        match delivered {
+                            Some(rate) if rate < whole_stream(bitrate) => {
+                                let since = *memory.degraded_since.get_or_insert(now);
+                                if now.saturating_duration_since(since) >= DEGRADED_FOR {
+                                    degraded.push((pair, forwarder, rate));
+                                }
+                            }
+                            _ => memory.degraded_since = None,
+                        }
+                    } else {
+                        // Leaving, opted out or out of copies: it can keep
+                        // forwarding while the viewer moves, if its path
+                        // still works.
+                        let drain = room.delivers(&forwarder, &pair);
+                        memory.leave(forwarder, drain.then(|| now + DRAIN_FOR));
+                        if direct_for.is_some() {
+                            self.pairs.remove(&pair);
+                        } else {
+                            needy.push(pair);
+                        }
+                    }
+                }
+                None => {
+                    let stranded = relayed_for.is_some_and(|age| known || age >= STRANDED_AFTER);
+                    if stranded {
+                        needy.push(pair);
+                    } else {
+                        self.pairs.remove(&pair);
+                    }
+                }
+            }
+        }
+
         // The viewer with the fewest possible forwarders chooses first, so
         // the better forwarder of a viewer with several is not the only one
         // another viewer had.
-        let mut order: Vec<(usize, Pair<M>)> = stranded
+        let mut order: Vec<(usize, Pair<M>)> = needy
+            .into_iter()
             .map(|pair| (room.candidates(&pair, &loads).count(), pair))
             .collect();
         order.sort();
-        let mut detours = BTreeMap::new();
         for (_, pair) in order {
-            let forwarder = room
+            let best = room
                 .candidates(&pair, &loads)
                 .min_by_key(|&forwarder| room.rank(forwarder, &pair))
                 .cloned();
-            if let Some(forwarder) = &forwarder {
-                loads
-                    .entry(forwarder.clone())
-                    .or_default()
-                    .add(room.bitrate(&pair.broadcaster));
+            if let Some(forwarder) = best {
+                let bitrate = room.bitrate(&pair.broadcaster);
+                loads.entry(forwarder.clone()).or_default().add(bitrate);
+                self.memory(&pair).take(forwarder);
             }
-            detours.insert(pair, Detour { forwarder });
         }
+
+        // Forwarders under 90% for long enough hand over to a friend that
+        // carries more, if one is still free.
+        for (pair, current, delivered) in degraded {
+            let better = room
+                .candidates(&pair, &loads)
+                .filter(|&forwarder| {
+                    *forwarder != current && room.capacity(forwarder, &pair) > delivered
+                })
+                .min_by_key(|&forwarder| room.rank(forwarder, &pair))
+                .cloned();
+            if let Some(forwarder) = better {
+                let bitrate = room.bitrate(&pair.broadcaster);
+                loads.entry(current.clone()).or_default().remove(bitrate);
+                loads.entry(forwarder.clone()).or_default().add(bitrate);
+                let memory = self.memory(&pair);
+                memory.leave(current, Some(now + DRAIN_FOR));
+                memory.take(forwarder);
+            }
+        }
+
+        let detours = self
+            .pairs
+            .iter()
+            .map(|(pair, memory)| {
+                let detour = Detour {
+                    forwarder: memory.forwarder.clone(),
+                    draining: memory.draining.clone(),
+                };
+                (pair.clone(), detour)
+            })
+            .collect();
         Plan { detours }
+    }
+
+    fn memory(&mut self, pair: &Pair<M>) -> &mut Memory<M> {
+        self.pairs.entry(pair.clone()).or_default()
     }
 }
