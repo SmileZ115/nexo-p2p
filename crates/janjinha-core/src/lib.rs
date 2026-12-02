@@ -8,6 +8,7 @@
 pub mod codec;
 pub mod delivery;
 pub mod keyframe;
+pub mod network;
 pub mod playback;
 pub mod preset;
 pub mod quality;
