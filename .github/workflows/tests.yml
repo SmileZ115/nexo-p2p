@@ -1,0 +1,80 @@
+name: Testes
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    name: Núcleo (janjinha-core, sem GStreamer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Instalar Rust estável
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Testar janjinha-core
+        run: cargo test --locked -p janjinha-core
+
+  full:
+    name: Aplicativo completo (Debian bookworm + GStreamer)
+    runs-on: ubuntu-latest
+    # Same base image and GStreamer packages as the Linux release build, so the
+    # tests run against the GStreamer the AppImage ships with.
+    container:
+      image: debian:bookworm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Instalar dependências de build e runtime GStreamer
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            curl \
+            git \
+            glib-networking \
+            gstreamer1.0-pipewire \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            libegl-dev \
+            libgl-dev \
+            libgstreamer-plugins-bad1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libgstreamer1.0-dev \
+            libpulse-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      - uses: actions/checkout@v5
+
+      - name: Instalar Rust estável
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Testar workspace
+        run: cargo test --locked --workspace
