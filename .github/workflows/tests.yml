@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch or pull request replaces the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -24,7 +29,11 @@ jobs:
           rustup toolchain install stable --profile minimal
           rustup default stable
 
+      # Only main saves caches: every branch, pull request and tag can restore
+      # them, and per-branch copies would evict main's from the 10 GB budget.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Testar janjinha-core
         run: cargo test --locked -p janjinha-core
@@ -40,14 +49,20 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Instalar dependências de build e runtime GStreamer
+      - name: Instalar dependências de build e runtime GStreamer e Rust estável
         run: |
           set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          # Disposable container: without fsync dpkg unpacks much faster.
+          echo force-unsafe-io > /etc/dpkg/dpkg.cfg.d/ci-unsafe-io
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          apt-get install -y --no-install-recommends ca-certificates curl
+          # Rust downloads and installs while apt installs everything else.
+          (curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain stable --profile minimal) > /tmp/rustup.log 2>&1 &
+          rustup_pid=$!
+          apt-get install -y --no-install-recommends \
             build-essential \
-            ca-certificates \
-            curl \
             git \
             glib-networking \
             gstreamer1.0-pipewire \
@@ -65,16 +80,19 @@ jobs:
             libxcb1-dev \
             libxkbcommon-dev \
             pkg-config
+          if ! wait "$rustup_pid"; then
+            cat /tmp/rustup.log
+            exit 1
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
       - uses: actions/checkout@v5
 
-      - name: Instalar Rust estável
-        run: |
-          set -euo pipefail
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
+      # Only main saves caches: every branch, pull request and tag can restore
+      # them, and per-branch copies would evict main's from the 10 GB budget.
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Testar workspace
         run: cargo test --locked --workspace

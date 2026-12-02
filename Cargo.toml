@@ -62,6 +62,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [profile.release]
-lto = "thin"
+# No cross-crate LTO: with every dependency cached, thin LTO still re-optimizes
+# all ~660 crates on each build (5m25s instead of 2m06s at 4 jobs), and the
+# hot paths run in GStreamer, not in Rust code that LTO could inline.
 debug = "line-tables-only"
 strip = "none"
