@@ -10,7 +10,7 @@
 use std::time::{Duration, Instant};
 
 use janjinha_core::{
-    forwarding::{Link, Member, Pair, Plan, Planner, Room, Via, Watching},
+    forwarding::{Link, Member, Pair, Plan, Planner, Refusal, Room, Via, Watching},
     route::Route,
 };
 
@@ -504,4 +504,149 @@ fn a_path_that_turns_direct_only_briefly_keeps_its_forwarder() {
 
     assert_eq!(scene.plan(secs(26)).via(&"A", &"X"), Via::Friend("C"));
     assert_eq!(scene.plan(secs(40)).via(&"A", &"X"), Via::Friend("C"));
+}
+
+// Who decides: the stranded viewer acts on its plan by asking the friend it
+// names, and that friend admits the copy with `Room::can_forward`. Plans
+// are deterministic, so the friend can expect who will ask.
+
+#[test]
+fn members_holding_the_same_room_compute_the_same_plan() {
+    let mut scene = Scene::new(&["A", "B", "C", "D", "E", "F"]);
+    scene.relay("A", "B", secs(0));
+    scene.relay("A", "C", secs(0));
+    scene.relay("D", "E", secs(0));
+    scene.member("F").max_copies = 3;
+    scene.member("F").spare_upload_kbps = Some(40_000);
+    let at = scene.t0 + secs(11);
+
+    let plans: Vec<_> = (0..6)
+        .map(|_| Planner::default().update(at, &scene.room))
+        .collect();
+
+    assert!(plans.windows(2).all(|two| two[0] == two[1]));
+    assert_eq!(plans[0].detours.len(), 6);
+    assert!(
+        plans[0].detours.values().all(|d| d.forwarder.is_some()),
+        "{plans:?}"
+    );
+}
+
+#[test]
+fn a_member_that_joins_late_keeps_the_forwarders_the_room_already_uses() {
+    let mut scene = forwarded_by_g();
+    // H now has the shorter detour, but G is doing fine.
+    scene.rtt("B", "H", 5);
+    scene.rtt("H", "V", 5);
+
+    let mut newcomer = Planner::default();
+    let plan = newcomer.update(scene.t0 + secs(20), &scene.room);
+
+    assert_eq!(plan.via(&"B", &"V"), Via::Friend("G"));
+}
+
+#[test]
+fn the_plan_follows_the_forwarder_the_viewer_actually_uses() {
+    // The viewer decides: whatever moved it to H, H is its forwarder now.
+    let mut scene = forwarded_by_g();
+    scene.receives("V", "B", KBPS, Some("H"));
+
+    assert_eq!(scene.plan(secs(20)).via(&"B", &"V"), Via::Friend("H"));
+}
+
+#[test]
+fn a_viewer_still_reported_on_its_old_forwarder_is_not_sent_back() {
+    let mut scene = forwarded_by_g();
+    scene.receives("V", "B", 4_000, Some("G"));
+    for s in 20..30 {
+        scene.plan(secs(s));
+    }
+    assert_eq!(scene.plan(secs(30)).via(&"B", &"V"), Via::Friend("H"));
+
+    // V's report still names G while it switches and the report travels.
+    for s in 31..40 {
+        let plan = scene.plan(secs(s));
+        assert_eq!(plan.via(&"B", &"V"), Via::Friend("H"), "at {s} s");
+        let draining = plan.draining(&"B", &"V").is_some();
+        assert_eq!(draining, s < 35, "G drains until 35 s, at {s} s");
+    }
+}
+
+#[test]
+fn a_friend_asked_to_forward_checks_it_still_can() {
+    let mut scene = Scene::new(&["A", "C", "X"]);
+    scene.relay("A", "X", secs(0));
+    let (a_to_x, x_to_a) = (pair("A", "X"), pair("X", "A"));
+    let serving_a_to_x = [pair("A", "X")];
+
+    assert_eq!(scene.room.can_forward(&"C", &a_to_x, &[]), Ok(()));
+    assert_eq!(
+        scene.room.can_forward(&"C", &a_to_x, &serving_a_to_x),
+        Ok(()),
+        "the same viewer asking again"
+    );
+    assert_eq!(
+        scene.room.can_forward(&"C", &x_to_a, &serving_a_to_x),
+        Err(Refusal::NoCopyLeft)
+    );
+    assert_eq!(
+        scene.room.can_forward(&"X", &a_to_x, &[]),
+        Err(Refusal::NotAThirdFriend)
+    );
+
+    scene.member("C").max_copies = 2;
+    scene.member("C").spare_upload_kbps = Some(10_000);
+    assert_eq!(
+        scene.room.can_forward(&"C", &x_to_a, &serving_a_to_x),
+        Err(Refusal::NotEnoughUpload)
+    );
+
+    scene.member("C").leaving = true;
+    assert_eq!(
+        scene.room.can_forward(&"C", &a_to_x, &[]),
+        Err(Refusal::NotForwarding)
+    );
+}
+
+#[test]
+fn a_friend_refuses_over_a_relayed_leg_or_a_forwarded_stream() {
+    let mut scene = Scene::broadcasting(&["B", "F", "G", "V"], &["B"]);
+    scene.relay("B", "V", secs(0));
+    scene.relay("G", "V", secs(0));
+    scene.receives("F", "B", KBPS, Some("G"));
+    let b_to_v = pair("B", "V");
+
+    assert_eq!(
+        scene.room.can_forward(&"G", &b_to_v, &[]),
+        Err(Refusal::RelayedLeg)
+    );
+    assert_eq!(
+        scene.room.can_forward(&"F", &b_to_v, &[]),
+        Err(Refusal::NotStraight)
+    );
+}
+
+#[test]
+fn a_viewer_refused_by_its_forwarder_asks_the_next_friend() {
+    let mut scene = forwarded_by_g();
+    // G gave its copy to another viewer this member has not heard about.
+    scene
+        .planner
+        .refused(scene.t0 + secs(12), &pair("B", "V"), &"G");
+
+    assert_eq!(scene.plan(secs(12)).via(&"B", &"V"), Via::Friend("H"));
+}
+
+#[test]
+fn a_viewer_refused_by_its_only_friend_asks_again_after_10_s() {
+    let mut scene = Scene::broadcasting(&["B", "G", "V"], &["B"]);
+    scene.relay("B", "V", secs(0));
+    assert_eq!(scene.plan(secs(11)).via(&"B", &"V"), Via::Friend("G"));
+    scene
+        .planner
+        .refused(scene.t0 + secs(11), &pair("B", "V"), &"G");
+
+    assert_eq!(scene.plan(secs(12)).via(&"B", &"V"), Via::Relay);
+    assert_eq!(scene.plan(secs(20)).via(&"B", &"V"), Via::Relay);
+    assert_eq!(scene.plan(secs(21)).via(&"B", &"V"), Via::Friend("G"));
 }

@@ -17,6 +17,19 @@
 //! source rate for 10 s while a friend that carries more is free. One that
 //! leaves cleanly, or is replaced while its path still works, keeps
 //! forwarding for 5 s while the viewer switches.
+//!
+//! Who decides: the stranded viewer, and the friend admits. The plan is
+//! deterministic (same room, same plan, ties broken by id), so every member
+//! can compute it and a friend can expect who will ask; but only the viewer
+//! acts on its own pairs, by subscribing through the friend its plan names,
+//! and that friend accepts with [`Room::can_forward`] against the copies it
+//! actually serves. MoQ forwarding is pulled by the viewer's subscription
+//! anyway, the viewer is the first to know its own reception, and the
+//! friend's own check settles two viewers asking for its last copy at once,
+//! which a purely computed assignment cannot while gossip is in flight. A
+//! refusal goes back through [`Planner::refused`]. The planner follows the
+//! forwarder each viewer reports using, so a member that joins late keeps
+//! the room's forwarders instead of reshuffling them.
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,6 +52,9 @@ const DEGRADED_FOR: Duration = Duration::from_secs(10);
 /// viewer switches without a gap. A member leaving the room should announce
 /// it this long before it goes.
 pub const DRAIN_FOR: Duration = Duration::from_secs(5);
+/// A friend that refused a viewer is not asked again for that viewer for
+/// this long: enough for the room's reports to show the copy it gave away.
+const REFUSED_FOR: Duration = Duration::from_secs(10);
 /// Copies a member forwards at once unless it allows more.
 pub const DEFAULT_COPIES: u32 = 1;
 
@@ -198,6 +214,23 @@ impl<M: Ord + Clone> Plan<M> {
     }
 }
 
+/// Why a friend does not forward a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// It is the broadcaster or the viewer.
+    NotAThirdFriend,
+    /// It has not opted in, is leaving, or is not in the room.
+    NotForwarding,
+    /// Its path from the broadcaster or to the viewer is not direct.
+    RelayedLeg,
+    /// It gets the broadcast through a forwarder itself: no chains.
+    NotStraight,
+    /// It already forwards as many copies as it allows.
+    NoCopyLeft,
+    /// Its measured spare upload is under 1.2x what it would forward.
+    NotEnoughUpload,
+}
+
 /// Copies a forwarder already carries in a plan.
 #[derive(Clone, Copy, Debug, Default)]
 struct Load {
@@ -262,22 +295,50 @@ impl<M: Ord + Clone> Room<M> {
             .collect()
     }
 
-    /// Whether `forwarder` may carry `pair` on top of `load`.
-    fn eligible(&self, forwarder: &M, pair: &Pair<M>, load: Load) -> bool {
-        if *forwarder == pair.broadcaster || *forwarder == pair.viewer {
-            return false;
+    /// Whether `forwarder` takes `pair` on top of the pairs it forwards now
+    /// (`serving`, draining ones left out): what a friend checks when a
+    /// viewer asks it to forward. The viewer's plan already expects a yes;
+    /// a no settles two viewers asking for the last copy at once.
+    pub fn can_forward(
+        &self,
+        forwarder: &M,
+        pair: &Pair<M>,
+        serving: &[Pair<M>],
+    ) -> Result<(), Refusal> {
+        let mut load = Load::default();
+        for other in serving.iter().filter(|&other| other != pair) {
+            load.add(self.bitrate(&other.broadcaster));
         }
-        let Some(member) = self.members.get(forwarder) else {
-            return false;
-        };
-        let bitrate = u64::from(self.bitrate(&pair.broadcaster));
-        member.forwards
-            && !member.leaving
-            && self.delivers(forwarder, pair)
-            && load.copies < member.max_copies
-            && member
-                .spare_upload_kbps
-                .is_none_or(|spare| u64::from(spare) * 5 >= (load.kbps + bitrate) * 6)
+        self.check(forwarder, pair, load)
+    }
+
+    /// Whether `forwarder` may carry `pair` on top of `load`.
+    fn check(&self, forwarder: &M, pair: &Pair<M>, load: Load) -> Result<(), Refusal> {
+        if *forwarder == pair.broadcaster || *forwarder == pair.viewer {
+            return Err(Refusal::NotAThirdFriend);
+        }
+        let member = self.members.get(forwarder).ok_or(Refusal::NotForwarding)?;
+        if !member.forwards || member.leaving {
+            return Err(Refusal::NotForwarding);
+        }
+        if !self.direct(&pair.broadcaster, forwarder) || !self.direct(forwarder, &pair.viewer) {
+            return Err(Refusal::RelayedLeg);
+        }
+        if !self.straight(forwarder, &pair.broadcaster) {
+            return Err(Refusal::NotStraight);
+        }
+        if load.copies >= member.max_copies {
+            return Err(Refusal::NoCopyLeft);
+        }
+        let needed = load.kbps + u64::from(self.bitrate(&pair.broadcaster));
+        match member.spare_upload_kbps {
+            Some(spare) if u64::from(spare) * 5 < needed * 6 => Err(Refusal::NotEnoughUpload),
+            _ => Ok(()),
+        }
+    }
+
+    fn eligible(&self, forwarder: &M, pair: &Pair<M>, load: Load) -> bool {
+        self.check(forwarder, pair, load).is_ok()
     }
 
     /// Whether `forwarder` could pass `pair` on at all: it is in the room,
@@ -371,6 +432,11 @@ struct Memory<M> {
     /// `forwarder`.
     degraded_since: Option<Instant>,
     draining: Option<(M, Instant)>,
+    /// The forwarder the viewer was last moved away from: until the viewer
+    /// reports something else, a report naming it is stale.
+    left: Option<M>,
+    /// Friends that refused this pair, and until when they are not asked.
+    refused: BTreeMap<M, Instant>,
 }
 
 impl<M> Default for Memory<M> {
@@ -379,22 +445,51 @@ impl<M> Default for Memory<M> {
             forwarder: None,
             degraded_since: None,
             draining: None,
+            left: None,
+            refused: BTreeMap::new(),
         }
     }
 }
 
 impl<M: Ord + Clone> Memory<M> {
+    fn refused(&self, forwarder: &M, now: Instant) -> bool {
+        self.refused
+            .get(forwarder)
+            .is_some_and(|&until| now < until)
+    }
+
+    /// Follows the forwarder the viewer reports using: the viewer decides,
+    /// and a member that joined late learns the room's forwarders this way.
+    /// A report still naming the forwarder the viewer was moved away from
+    /// only says the move has not happened (or not been heard of) yet.
+    fn follow(&mut self, reported: Option<M>) {
+        if reported == self.left {
+            return;
+        }
+        self.left = None;
+        if let Some(reported) = reported
+            && self.forwarder.as_ref() != Some(&reported)
+        {
+            self.take(reported);
+            self.degraded_since = None;
+        }
+    }
+
     /// The viewer moves away from `forwarder`, which keeps forwarding until
     /// `drain_until` if given.
     fn leave(&mut self, forwarder: M, drain_until: Option<Instant>) {
         self.forwarder = None;
         self.degraded_since = None;
-        self.draining = drain_until.map(|until| (forwarder, until));
+        self.draining = drain_until.map(|until| (forwarder.clone(), until));
+        self.left = Some(forwarder);
     }
 
     fn take(&mut self, forwarder: M) {
         if self.draining.as_ref().is_some_and(|(f, _)| *f == forwarder) {
             self.draining = None;
+        }
+        if self.left.as_ref() == Some(&forwarder) {
+            self.left = None;
         }
         self.forwarder = Some(forwarder);
     }
@@ -436,6 +531,7 @@ impl<M: Ord + Clone> Planner<M> {
             {
                 memory.draining = None;
             }
+            memory.follow(room.reception(&pair).and_then(|w| w.forwarder.clone()));
             match memory.forwarder.clone() {
                 Some(_) if direct_for.is_some_and(|age| age >= DIRECT_FOR) => {
                     self.pairs.remove(&pair);
@@ -486,12 +582,12 @@ impl<M: Ord + Clone> Planner<M> {
         // another viewer had.
         let mut order: Vec<(usize, Pair<M>)> = needy
             .into_iter()
-            .map(|pair| (room.candidates(&pair, &loads).count(), pair))
+            .map(|pair| (self.candidates(now, room, &pair, &loads).count(), pair))
             .collect();
         order.sort();
         for (_, pair) in order {
-            let best = room
-                .candidates(&pair, &loads)
+            let best = self
+                .candidates(now, room, &pair, &loads)
                 .min_by_key(|&forwarder| room.rank(forwarder, &pair))
                 .cloned();
             if let Some(forwarder) = best {
@@ -504,8 +600,8 @@ impl<M: Ord + Clone> Planner<M> {
         // Forwarders under 90% for long enough hand over to a friend that
         // carries more, if one is still free.
         for (pair, current, delivered) in degraded {
-            let better = room
-                .candidates(&pair, &loads)
+            let better = self
+                .candidates(now, room, &pair, &loads)
                 .filter(|&forwarder| {
                     *forwarder != current && room.capacity(forwarder, &pair) > delivered
                 })
@@ -535,7 +631,33 @@ impl<M: Ord + Clone> Planner<M> {
         Plan { detours }
     }
 
+    /// `forwarder` refused to forward `pair` when the viewer asked (see
+    /// [`Room::can_forward`]), usually because it gave its copy to a viewer
+    /// this member has not heard about yet. The next update looks for
+    /// another friend, and this one is not asked again for 10 s.
+    pub fn refused(&mut self, now: Instant, pair: &Pair<M>, forwarder: &M) {
+        let memory = self.memory(pair);
+        if memory.forwarder.as_ref() == Some(forwarder) {
+            memory.leave(forwarder.clone(), None);
+        }
+        memory.refused.insert(forwarder.clone(), now + REFUSED_FOR);
+    }
+
     fn memory(&mut self, pair: &Pair<M>) -> &mut Memory<M> {
         self.pairs.entry(pair.clone()).or_default()
+    }
+
+    /// Friends that may carry `pair` on top of `loads` and have not just
+    /// refused it.
+    fn candidates<'a>(
+        &'a self,
+        now: Instant,
+        room: &'a Room<M>,
+        pair: &'a Pair<M>,
+        loads: &'a BTreeMap<M, Load>,
+    ) -> impl Iterator<Item = &'a M> + 'a {
+        let memory = self.pairs.get(pair);
+        room.candidates(pair, loads)
+            .filter(move |&forwarder| memory.is_none_or(|m| !m.refused(forwarder, now)))
     }
 }
