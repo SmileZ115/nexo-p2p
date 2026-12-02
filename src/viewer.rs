@@ -6,12 +6,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use eframe::egui;
 use gst::prelude::*;
 use gst_video::prelude::*;
 
-use janjinha_core::playback::DecodeGate;
+use janjinha_core::{codec::VideoFormat, playback::DecodeGate};
 
 use crate::{
     diagnostics::Diagnostics,
@@ -747,6 +747,72 @@ fn playback_audio_negotiates_the_output_device_format() -> Result<()> {
     result
 }
 
+/// The decoder for `format` on this machine, hardware first: its pipeline
+/// fragment (from the compressed stream to raw frames), its element name
+/// for the log, and the caps of the compressed stream fed to it.
+pub(crate) fn video_decoder(
+    format: VideoFormat,
+    width: i32,
+    height: i32,
+    fps: i32,
+) -> Result<(&'static str, &'static str, gst::Caps)> {
+    let have = |name: &str| gst::ElementFactory::find(name).is_some();
+    let windows_gpu = |decoder: &str| cfg!(windows) && have(decoder) && have("d3d11download");
+    let caps = |media_type: &str, stream_format: &str, alignment: &str| {
+        gst::Caps::builder(media_type)
+            .field("stream-format", stream_format)
+            .field("alignment", alignment)
+            .field("width", width)
+            .field("height", height)
+            .field("framerate", gst::Fraction::new(fps, 1))
+            .build()
+    };
+    let (decode, decoder) = match format {
+        VideoFormat::Vp8 if have("vp8dec") => {
+            let caps = gst::Caps::builder("video/x-vp8")
+                .field("width", width)
+                .field("height", height)
+                .field("framerate", gst::Fraction::new(fps, 1))
+                .build();
+            return Ok(("vp8dec", "vp8dec", caps));
+        }
+        VideoFormat::Vp8 => bail!("Decodificador VP8 indisponível."),
+        VideoFormat::H264 if windows_gpu("d3d11h264dec") => {
+            ("h264parse ! d3d11h264dec ! d3d11download", "d3d11h264dec")
+        }
+        VideoFormat::H264 if have("avdec_h264") => ("h264parse ! avdec_h264", "avdec_h264"),
+        VideoFormat::H264 if have("openh264dec") => ("h264parse ! openh264dec", "openh264dec"),
+        VideoFormat::H264 => bail!(
+            "Decodificador H.264 indisponível. Use o pacote do Janjinha ou instale o plugin H.264 do GStreamer."
+        ),
+        VideoFormat::H265 if windows_gpu("d3d11h265dec") => {
+            ("h265parse ! d3d11h265dec ! d3d11download", "d3d11h265dec")
+        }
+        VideoFormat::H265 if cfg!(target_os = "linux") && have("vah265dec") => {
+            ("h265parse ! vah265dec", "vah265dec")
+        }
+        VideoFormat::H265 if have("avdec_h265") => ("h265parse ! avdec_h265", "avdec_h265"),
+        VideoFormat::H265 => bail!("Decodificador H.265 indisponível."),
+        VideoFormat::Av1 if windows_gpu("d3d11av1dec") => {
+            ("av1parse ! d3d11av1dec ! d3d11download", "d3d11av1dec")
+        }
+        VideoFormat::Av1 if cfg!(target_os = "linux") && have("vaav1dec") => {
+            ("av1parse ! vaav1dec", "vaav1dec")
+        }
+        VideoFormat::Av1 if have("dav1ddec") => ("av1parse ! dav1ddec", "dav1ddec"),
+        VideoFormat::Av1 => bail!("Decodificador AV1 indisponível."),
+    };
+    let parser = decode.split_whitespace().next().unwrap_or_default();
+    ensure!(have(parser), "{parser} indisponível.");
+    let caps = match format {
+        VideoFormat::H264 => caps("video/x-h264", "byte-stream", "au"),
+        VideoFormat::H265 => caps("video/x-h265", "byte-stream", "au"),
+        VideoFormat::Av1 => caps("video/x-av1", "obu-stream", "tu"),
+        VideoFormat::Vp8 => unreachable!("VP8 returned above"),
+    };
+    Ok((decode, decoder, caps))
+}
+
 fn build_playback_branches(
     pipeline: &gst::Pipeline,
     offer: &MoqOffer,
@@ -755,63 +821,14 @@ fn build_playback_branches(
     log: &Diagnostics,
     peer: &str,
 ) -> Result<(gst_app::AppSrc, Option<gst_app::AppSrc>)> {
-    let width = offer.width.max(1) as i32;
-    let height = offer.height.max(1) as i32;
-    let fps = offer.fps.max(1) as i32;
-    let (decode, decoder_name, video_caps) = match offer.codec.as_str() {
-        "VP8" => (
-            "vp8dec",
-            "vp8dec",
-            gst::Caps::builder("video/x-vp8")
-                .field("width", width)
-                .field("height", height)
-                .field("framerate", gst::Fraction::new(fps, 1))
-                .build(),
-        ),
-        "H264"
-            if cfg!(windows)
-                && gst::ElementFactory::find("d3d11h264dec").is_some()
-                && gst::ElementFactory::find("d3d11download").is_some() =>
-        {
-            (
-                "h264parse ! d3d11h264dec ! d3d11download",
-                "d3d11h264dec",
-                gst::Caps::builder("video/x-h264")
-                    .field("stream-format", "byte-stream")
-                    .field("alignment", "au")
-                    .field("width", width)
-                    .field("height", height)
-                    .field("framerate", gst::Fraction::new(fps, 1))
-                    .build(),
-            )
-        }
-        "H264" if gst::ElementFactory::find("avdec_h264").is_some() => (
-            "h264parse ! avdec_h264",
-            "avdec_h264",
-            gst::Caps::builder("video/x-h264")
-                .field("stream-format", "byte-stream")
-                .field("alignment", "au")
-                .field("width", width)
-                .field("height", height)
-                .field("framerate", gst::Fraction::new(fps, 1))
-                .build(),
-        ),
-        "H264" if gst::ElementFactory::find("openh264dec").is_some() => (
-            "h264parse ! openh264dec",
-            "openh264dec",
-            gst::Caps::builder("video/x-h264")
-                .field("stream-format", "byte-stream")
-                .field("alignment", "au")
-                .field("width", width)
-                .field("height", height)
-                .field("framerate", gst::Fraction::new(fps, 1))
-                .build(),
-        ),
-        "H264" => bail!(
-            "Decodificador H.264 indisponível. Use o pacote do Janjinha ou instale o plugin H.264 do GStreamer."
-        ),
-        _ => bail!("O convite trouxe um codec de mídia incompatível."),
-    };
+    let format = VideoFormat::from_name(&offer.codec)
+        .context("O convite trouxe um codec de mídia incompatível.")?;
+    let (decode, decoder_name, video_caps) = video_decoder(
+        format,
+        offer.width.max(1) as i32,
+        offer.height.max(1) as i32,
+        offer.fps.max(1) as i32,
+    )?;
     log.info(
         "recepção",
         format_args!("amigo={peer} · decodificador={decoder_name}"),

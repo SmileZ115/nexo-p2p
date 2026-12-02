@@ -43,7 +43,7 @@ const ENCODER_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub use janjinha_core::preset::{PRESETS, Preset};
 
-use janjinha_core::codec::{self, Encoders, VideoCodec as Codec};
+use janjinha_core::codec::{self, Encoders, VideoCodec as Codec, VideoFormat};
 
 /// GStreamer side of a codec: live bitrate changes on its encoder element.
 trait EncoderBitrate {
@@ -324,7 +324,9 @@ impl Broadcast {
         let candidates = codec::candidates(
             options.encoder,
             Encoders {
-                gpu: !test && options.hardware && !hardware_encoders(PRESETS[1]).is_empty(),
+                gpu: !test
+                    && options.hardware
+                    && !hardware_encoders(VideoFormat::H264, PRESETS[1]).is_empty(),
                 openh264: gst::ElementFactory::find("openh264enc").is_some(),
                 ..Encoders::default()
             },
@@ -459,7 +461,7 @@ impl Broadcast {
         let mut accelerated = None;
         if gpu {
             let profile = preset(&capture, Codec::H264Gpu);
-            for encoder in hardware_encoders(profile) {
+            for encoder in hardware_encoders(VideoFormat::H264, profile) {
                 let factory = encoder
                     .split_ascii_whitespace()
                     .next()
@@ -1226,7 +1228,7 @@ fn fit(mut preset: Preset, width: u32, height: u32) -> Preset {
 fn encode_branch(codec: Codec, preset: Preset, d3d_capture: bool, encoder: &str) -> String {
     let (scaler, encoder_input) = if !d3d_capture {
         ("videoconvertscale", "")
-    } else if matches!(codec, Codec::H264Gpu) {
+    } else if codec.is_gpu() {
         ("d3d11convert", "d3d11download ! ")
     } else {
         (
@@ -1265,12 +1267,11 @@ fn vp8_encoder(preset: Preset, threads: usize) -> String {
 fn encoder_pipeline(codec: Codec, preset: Preset, threads: usize) -> Result<String> {
     match codec {
         Codec::Vp8 => Ok(vp8_encoder(preset, threads)),
-        Codec::H264Gpu => hardware_encoders(preset)
-            .into_iter()
-            .next()
-            .context("Codificador H.264 por hardware indisponível."),
-        Codec::H265Gpu | Codec::Av1Gpu => {
-            bail!("Codificador {} ainda não suportado.", codec.label())
+        Codec::H264Gpu | Codec::H265Gpu | Codec::Av1Gpu => {
+            hardware_encoders(codec.format(), preset)
+                .into_iter()
+                .next()
+                .with_context(|| format!("Codificador {} indisponível.", codec.label()))
         }
         Codec::OpenH264 => {
             capture::require("openh264enc")?;
@@ -1282,6 +1283,22 @@ fn encoder_pipeline(codec: Codec, preset: Preset, threads: usize) -> Result<Stri
                 threads.clamp(1, 8),
             ))
         }
+    }
+}
+
+/// What turns an encoder's output into the stream viewers receive: one
+/// whole picture per buffer, with the stream headers repeated on every
+/// keyframe so that a viewer can start at any group.
+fn wire_tail(format: VideoFormat) -> &'static str {
+    match format {
+        VideoFormat::H264 => {
+            "h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
+        }
+        VideoFormat::H265 => {
+            "h265parse config-interval=-1 ! video/x-h265,stream-format=byte-stream,alignment=au"
+        }
+        VideoFormat::Av1 => "av1parse ! video/x-av1,stream-format=obu-stream,alignment=tu",
+        VideoFormat::Vp8 => "video/x-vp8",
     }
 }
 
@@ -1348,8 +1365,8 @@ pub fn test_performance(encoder: VideoEncoder, hardware: bool) -> Result<Perform
 
 fn benchmark(codec: Codec, threads: usize) -> Result<u32> {
     let preset = PRESETS[1];
-    if matches!(codec, Codec::H264Gpu) {
-        return hardware_encoders(preset)
+    if codec.is_gpu() {
+        return hardware_encoders(codec.format(), preset)
             .into_iter()
             .find_map(|encoder| benchmark_encoder(codec, &encoder).ok())
             .context("Nenhum codificador de hardware completou o teste.");
@@ -1358,11 +1375,7 @@ fn benchmark(codec: Codec, threads: usize) -> Result<u32> {
 }
 
 fn benchmark_encoder(codec: Codec, encoder: &str) -> Result<u32> {
-    let format = if matches!(codec, Codec::H264Gpu) {
-        "NV12"
-    } else {
-        "I420"
-    };
+    let format = if codec.is_gpu() { "NV12" } else { "I420" };
     let description = format!(
         "videotestsrc num-buffers=90 pattern=ball ! \
         video/x-raw,format={format},width=1920,height=1080,framerate=60/1 ! {encoder} ! fakesink name=measurement sync=false"
@@ -1417,11 +1430,7 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
             "videotestsrc name=capture_video is-live=true pattern=ball ! video/x-raw,format=I420,width={width},height={height},framerate={fps}/1"
         ),
         Target::Camera { .. } => {
-            let format = if matches!(codec, Codec::H264Gpu) {
-                "NV12"
-            } else {
-                "I420"
-            };
+            let format = if codec.is_gpu() { "NV12" } else { "I420" };
             format!(
                 "appsrc name=capture_video is-live=true format=time do-timestamp=true max-buffers=1 leaky-type=downstream ! \
                  {queue} ! videorate max-rate={fps} drop-only=true ! videoconvertscale add-borders=true ! \
@@ -1448,11 +1457,7 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
             } else {
                 format!("video/x-raw,framerate={fps}/1")
             };
-            let format = if matches!(codec, Codec::H264Gpu) {
-                "NV12"
-            } else {
-                "I420"
-            };
+            let format = if codec.is_gpu() { "NV12" } else { "I420" };
             format!(
                 "{source} name=capture_video ! {raw_caps} ! {queue} ! \
                 videoconvertscale add-borders=true ! video/x-raw,format={format},width={width},height={height},pixel-aspect-ratio=1/1"
@@ -1461,14 +1466,23 @@ fn video_source(capture: &Capture, preset: Preset, codec: Codec) -> Result<Strin
     })
 }
 
+/// The VA-API encoder for `format`, if this machine has one.
 #[cfg(target_os = "linux")]
-fn va_encoder(preset: Preset) -> Option<String> {
-    let (factory, encoder) = ["vah264enc", "vah264lpenc"].into_iter().find_map(|name| {
+fn hardware_encoders(format: VideoFormat, preset: Preset) -> Vec<String> {
+    let factories: &[&str] = match format {
+        VideoFormat::H264 => &["vah264enc", "vah264lpenc"],
+        VideoFormat::H265 => &["vah265enc", "vah265lpenc"],
+        VideoFormat::Av1 => &["vaav1enc"],
+        VideoFormat::Vp8 => &[],
+    };
+    let Some((factory, encoder)) = factories.iter().find_map(|&name| {
         Some((
             name,
             gst::ElementFactory::find(name)?.create().build().ok()?,
         ))
-    })?;
+    }) else {
+        return Vec::new();
+    };
     let mut settings = format!("bitrate={}", preset.kbps);
     for (property, value) in [
         ("max-bitrate", preset.kbps.to_string()),
@@ -1480,14 +1494,13 @@ fn va_encoder(preset: Preset) -> Option<String> {
             settings.push_str(&format!(" {property}={value}"));
         }
     }
-    Some(format!(
-        "{factory} name=video_encoder {settings} ! h264parse config-interval=-1 ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
-    ))
-}
-
-#[cfg(target_os = "linux")]
-fn hardware_encoders(preset: Preset) -> Vec<String> {
-    va_encoder(preset).into_iter().collect()
+    let tail = match format {
+        VideoFormat::H264 => {
+            "h264parse config-interval=-1 ! video/x-h264,profile=constrained-baseline,stream-format=byte-stream,alignment=au"
+        }
+        _ => wire_tail(format),
+    };
+    vec![format!("{factory} name=video_encoder {settings} ! {tail}")]
 }
 
 #[cfg(test)]
@@ -1525,23 +1538,43 @@ mod tests {
     #[test]
     fn a_d3d11_capture_reaches_the_gpu_encoder_without_a_cpu_copy() -> Result<()> {
         gst::init()?;
-        let preset = PRESETS[0];
-        let Some(encoder) = hardware_encoders(preset)
-            .into_iter()
-            .find(|encoder| encoder_takes_d3d11_memory(encoder))
-        else {
-            eprintln!("skipping: no hardware H.264 encoder takes D3D11 memory");
-            return Ok(());
-        };
         if gst::ElementFactory::find("d3d11testsrc").is_none() {
             eprintln!("skipping: d3d11testsrc unavailable");
             return Ok(());
         }
+        for codec in [Codec::H264Gpu, Codec::H265Gpu, Codec::Av1Gpu] {
+            let encoders: Vec<String> = hardware_encoders(codec.format(), PRESETS[0])
+                .into_iter()
+                .filter(|encoder| encoder_takes_d3d11_memory(encoder))
+                .collect();
+            if encoders.is_empty() {
+                eprintln!(
+                    "skipping {}: no hardware encoder takes D3D11 memory",
+                    codec.label()
+                );
+            }
+            for encoder in encoders {
+                let input = encoder_input(codec, &encoder).with_context(|| encoder.clone())?;
+                assert!(
+                    input
+                        .features(0)
+                        .is_some_and(|features| features.contains("memory:D3D11Memory")),
+                    "{encoder}: encoder input left the GPU: {input}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The caps an encoder gets from a D3D11 capture through the
+    /// broadcast's encoder branch.
+    #[cfg(windows)]
+    fn encoder_input(codec: Codec, encoder: &str) -> Result<gst::Caps> {
         let pipeline = gst::parse::launch(&format!(
             "d3d11testsrc num-buffers=30 ! \
              video/x-raw(memory:D3D11Memory),format=BGRA,width=1920,height=1080,framerate=30/1 ! \
              {} ! fakesink",
-            encode_branch(Codec::H264Gpu, preset, true, &encoder),
+            encode_branch(codec, PRESETS[0], true, encoder),
         ))?
         .downcast::<gst::Pipeline>()
         .map_err(|_| anyhow!("not a pipeline"))?;
@@ -1561,14 +1594,219 @@ mod tests {
         if let gst::MessageView::Error(err) = msg.view() {
             bail!("pipeline failed: {}", err.error());
         }
-        let input = input.context("encoder input caps")?;
+        input.context("encoder input caps")
+    }
+
+    /// Whether a test can feed an encoder branch from GPU memory, as the
+    /// Windows screen capture does.
+    fn d3d11_test_source() -> bool {
+        cfg!(windows) && gst::ElementFactory::find("d3d11testsrc").is_some()
+    }
+
+    /// Four seconds of test pattern through the broadcast's encoder branch,
+    /// as the frames a viewer receives: one encoded picture per buffer.
+    fn encoded_frames(
+        codec: Codec,
+        encoder: &str,
+        preset: Preset,
+        d3d: bool,
+    ) -> Result<Vec<gst::Buffer>> {
+        let Preset {
+            width, height, fps, ..
+        } = preset;
+        let frames = fps * 4;
+        let source = if d3d {
+            format!(
+                "d3d11testsrc num-buffers={frames} pattern=snow ! \
+                 video/x-raw(memory:D3D11Memory),format=BGRA,width={width},height={height},framerate={fps}/1"
+            )
+        } else {
+            format!(
+                "videotestsrc num-buffers={frames} pattern=ball ! \
+                 video/x-raw,width={width},height={height},framerate={fps}/1"
+            )
+        };
+        let pipeline = gst::parse::launch(&format!(
+            "{source} ! {} ! fakesink name=wire sync=false",
+            encode_branch(codec, preset, d3d, encoder),
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+        let collected = Arc::new(Mutex::new(Vec::new()));
+        let sink = collected.clone();
+        pipeline
+            .by_name("wire")
+            .and_then(|wire| wire.static_pad("sink"))
+            .context("wire sink")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                if let Some(buffer) = info.buffer() {
+                    sink.lock().unwrap().push(buffer.clone());
+                }
+                gst::PadProbeReturn::Ok
+            });
+        run_to_end(&pipeline)?;
+        Ok(std::mem::take(&mut *collected.lock().unwrap()))
+    }
+
+    /// Pictures the viewer's decoder for `format` makes of `frames`.
+    fn decoded_pictures(
+        format: VideoFormat,
+        preset: Preset,
+        frames: &[gst::Buffer],
+    ) -> Result<u32> {
+        let (decode, _, caps) = crate::viewer::video_decoder(
+            format,
+            preset.width as i32,
+            preset.height as i32,
+            preset.fps as i32,
+        )?;
+        let pipeline = gst::parse::launch(&format!(
+            "appsrc name=wire format=time ! {decode} ! fakesink name=pictures sync=false"
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+        let wire = pipeline
+            .by_name("wire")
+            .and_downcast::<gst_app::AppSrc>()
+            .context("appsrc")?;
+        wire.set_caps(Some(&caps));
+        let pictures = Arc::new(AtomicU32::new(0));
+        let counter = pictures.clone();
+        pipeline
+            .by_name("pictures")
+            .and_then(|sink| sink.static_pad("sink"))
+            .context("pictures sink")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                gst::PadProbeReturn::Ok
+            });
+        pipeline.set_state(gst::State::Playing)?;
+        for frame in frames {
+            wire.push_buffer(frame.clone())?;
+        }
+        wire.end_of_stream()?;
+        run_to_end(&pipeline)?;
+        Ok(pictures.load(Ordering::Relaxed))
+    }
+
+    /// Plays `pipeline` until it ends; fails on an error or after 60 s.
+    fn run_to_end(pipeline: &gst::Pipeline) -> Result<()> {
+        pipeline.set_state(gst::State::Playing)?;
+        let message = pipeline.bus().context("bus")?.timed_pop_filtered(
+            gst::ClockTime::from_seconds(60),
+            &[gst::MessageType::Eos, gst::MessageType::Error],
+        );
+        pipeline.set_state(gst::State::Null)?;
+        match message.as_ref().map(|message| message.view()) {
+            Some(gst::MessageView::Eos(_)) => Ok(()),
+            Some(gst::MessageView::Error(error)) => {
+                bail!("{}: {:?}", error.error(), error.debug())
+            }
+            _ => bail!("the pipeline did not finish"),
+        }
+    }
+
+    /// A viewer that joins after the broadcast started gets the next group,
+    /// which starts with a keyframe, and must decode from there: the stream
+    /// headers have to come with every keyframe, and keyframes have to be
+    /// told apart from the other frames (each starts a group).
+    fn a_viewer_joining_mid_stream_decodes(
+        format: VideoFormat,
+        codec: Codec,
+        encoder: &str,
+        d3d: bool,
+    ) -> Result<()> {
+        let preset = PRESETS[0];
+        let frames = encoded_frames(codec, encoder, preset, d3d)?;
+        let keyframes: Vec<usize> = frames
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| is_video_keyframe(frame))
+            .map(|(index, _)| index)
+            .collect();
         assert!(
-            input
-                .features(0)
-                .is_some_and(|features| features.contains("memory:D3D11Memory")),
-            "encoder input left the GPU: {input}"
+            keyframes.len() >= 2 && keyframes.len() * 10 <= frames.len(),
+            "{} keyframes in {} frames",
+            keyframes.len(),
+            frames.len()
+        );
+        let joined = &frames[keyframes[1]..];
+        let pictures = decoded_pictures(format, preset, joined)?;
+        assert!(
+            pictures as usize * 10 >= joined.len() * 9,
+            "the viewer decoded {pictures} of the {} frames after it joined",
+            joined.len()
         );
         Ok(())
+    }
+
+    #[test]
+    fn a_viewer_joining_mid_stream_decodes_hevc_from_every_gpu_encoder() -> Result<()> {
+        gst::init()?;
+        let preset = PRESETS[0];
+        if crate::viewer::video_decoder(VideoFormat::H265, 1280, 720, 30).is_err() {
+            eprintln!("skipping: no H.265 decoder");
+            return Ok(());
+        }
+        // A broadcast falls back to the next encoder when one fails to start.
+        let mut encoders: Vec<(String, bool)> = hardware_encoders(VideoFormat::H265, preset)
+            .into_iter()
+            .map(|encoder| (encoder, d3d11_test_source()))
+            .collect();
+        // x265 sends the stream headers only once, as some hardware encoders
+        // may: the wire tail has to repeat them. Fed the 8-bit 4:2:0 a
+        // broadcast sends.
+        if gst::ElementFactory::find("x265enc").is_some() {
+            encoders.push((
+                format!(
+                    "video/x-raw,format=I420 ! x265enc name=video_encoder speed-preset=ultrafast tune=zerolatency bitrate={} key-int-max={} ! {}",
+                    preset.kbps,
+                    preset.fps,
+                    wire_tail(VideoFormat::H265),
+                ),
+                false,
+            ));
+        }
+        if encoders.is_empty() {
+            eprintln!("skipping: no H.265 encoder");
+        }
+        for (encoder, d3d) in encoders {
+            a_viewer_joining_mid_stream_decodes(VideoFormat::H265, Codec::H265Gpu, &encoder, d3d)
+                .with_context(|| encoder.clone())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_viewer_joining_mid_stream_decodes_av1() -> Result<()> {
+        gst::init()?;
+        let preset = PRESETS[0];
+        // Few GPUs encode AV1: without one, SVT-AV1 stands in for it behind
+        // the same wire tail, fed the 8-bit 4:2:0 a broadcast sends.
+        let (encoder, d3d) = match hardware_encoders(VideoFormat::Av1, preset)
+            .into_iter()
+            .next()
+        {
+            Some(encoder) => (encoder, d3d11_test_source()),
+            None if gst::ElementFactory::find("svtav1enc").is_some() => (
+                format!(
+                    "video/x-raw,format=I420 ! svtav1enc name=video_encoder preset=12 target-bitrate={} intra-period-length={} ! {}",
+                    preset.kbps,
+                    preset.fps - 1,
+                    wire_tail(VideoFormat::Av1),
+                ),
+                false,
+            ),
+            None => {
+                eprintln!("skipping: no AV1 encoder");
+                return Ok(());
+            }
+        };
+        if crate::viewer::video_decoder(VideoFormat::Av1, 1280, 720, 30).is_err() {
+            eprintln!("skipping: no AV1 decoder");
+            return Ok(());
+        }
+        a_viewer_joining_mid_stream_decodes(VideoFormat::Av1, Codec::Av1Gpu, &encoder, d3d)
     }
 
     #[test]
@@ -1731,10 +1969,21 @@ impl std::fmt::Display for AudioStartupError {
 
 impl std::error::Error for AudioStartupError {}
 
+/// Hardware encoders for `format` on this machine, AMD AMF first, then
+/// Media Foundation (NVIDIA and Intel).
 #[cfg(windows)]
-fn hardware_encoders(preset: Preset) -> Vec<String> {
-    ["amfh264enc", "mfh264enc"].into_iter().filter_map(|factory| {
-        let encoder = gst::ElementFactory::make(factory).build().ok()?;
+fn hardware_encoders(format: VideoFormat, preset: Preset) -> Vec<String> {
+    let factories: &[&str] = match format {
+        VideoFormat::H264 => &["amfh264enc", "mfh264enc"],
+        VideoFormat::H265 => &["amfh265enc", "mfh265enc"],
+        VideoFormat::Av1 => &["amfav1enc"],
+        VideoFormat::Vp8 => &[],
+    };
+    let mut encoders = Vec::new();
+    for &factory in factories {
+        let Ok(encoder) = gst::ElementFactory::make(factory).build() else {
+            continue;
+        };
         let mut settings = format!("bitrate={}", preset.kbps);
         for (property, value) in [
             ("max-bitrate", preset.kbps.to_string()),
@@ -1751,8 +2000,10 @@ fn hardware_encoders(preset: Preset) -> Vec<String> {
                 settings.push_str(&format!(" {property}={value}"));
             }
         }
-        Some(format!(
-            "{factory} name=video_encoder {settings} ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au"
-        ))
-    }).collect()
+        encoders.push(format!(
+            "{factory} name=video_encoder {settings} ! {}",
+            wire_tail(format)
+        ));
+    }
+    encoders
 }
