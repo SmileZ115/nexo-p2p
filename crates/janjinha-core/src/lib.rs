@@ -7,5 +7,6 @@
 
 pub mod codec;
 pub mod keyframe;
+pub mod playback;
 pub mod preset;
 pub mod quality;
