@@ -65,7 +65,8 @@ pub const DEFAULT_COPIES: u32 = 1;
 pub struct Link {
     pub route: Route,
     /// Since when the connection has been on `route` (for `Unknown`: since
-    /// when `from` has been trying to connect).
+    /// when `from` has been trying to connect). Gossip carries it as an age,
+    /// turned into an instant of the receiving clock on arrival.
     pub since: Instant,
     pub rtt_ms: Option<u32>,
     /// What `from` recently delivered to `to`; `None` when it sent nothing.
@@ -85,7 +86,9 @@ pub struct Watching<M> {
 /// One member of the room, as it describes itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member<M> {
-    /// What its own broadcast produces now; `None` when not broadcasting.
+    /// What its own broadcast's encoder produces now (measured, not the
+    /// target, so a still screen does not look like a slow forwarder);
+    /// `None` when not broadcasting.
     pub broadcast_kbps: Option<u32>,
     /// The broadcasts it is subscribed to, by broadcaster.
     pub watching: BTreeMap<M, Watching<M>>,
@@ -97,8 +100,9 @@ pub struct Member<M> {
     /// Most copies it forwards at once.
     pub max_copies: u32,
     /// Upload left after its own broadcast, not counting the copies it
-    /// forwards (so it does not change when forwarding starts); `None`
-    /// until measured.
+    /// forwards (so it does not change when forwarding starts); it must be
+    /// at least 1.2x what it forwards. `None` until measured: such a friend
+    /// still forwards, but only when no friend with measured upload can.
     pub spare_upload_kbps: Option<u32>,
 }
 
