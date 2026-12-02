@@ -53,6 +53,13 @@ impl KeyframePacer {
         }
     }
 
+    /// The encoder emitted a keyframe (forced or at its own GOP boundary):
+    /// it answers any waiting request and restarts the interval.
+    pub fn keyframe_produced(&mut self, now: Instant) {
+        self.deferred_until = None;
+        self.last_keyframe = Some(now);
+    }
+
     /// Whether the deferred request is due; if so, force a keyframe now.
     pub fn poll(&mut self, now: Instant) -> bool {
         match self.deferred_until {
