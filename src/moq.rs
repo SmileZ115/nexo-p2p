@@ -3416,6 +3416,40 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// A probe dialed with nothing but the friend's id and relay, as room
+    /// members announce themselves, through iroh's real relays:
+    /// `cargo test --locked live_path_probe -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs the Internet"]
+    async fn live_path_probe_by_relay_alone() -> Result<()> {
+        let log = Diagnostics::default();
+        let me = MediaEndpoint::bind(false, MediaPorts::default(), log.clone()).await?;
+        let friend = MediaEndpoint::bind(false, MediaPorts::default(), log.clone()).await?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let relay = loop {
+            if let Some(relay) = friend.relay_url() {
+                break relay;
+            }
+            ensure!(Instant::now() < deadline, "no home relay in 15 s");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let started = Instant::now();
+        let probe = me
+            .probe(EndpointAddr::new(friend.id()).with_relay_url(relay))
+            .await?;
+        println!("probe open after {:?}", started.elapsed());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while me.paths().first().is_none_or(|path| path.route != Route::Direct) {
+            ensure!(Instant::now() < deadline, "no direct path: {:?}", me.paths());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("direct after {:?}: {:?}", started.elapsed(), me.paths());
+        drop(probe);
+        me.close().await;
+        friend.close().await;
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn broadcasts_share_one_media_endpoint_and_viewers_dial_from_theirs() -> Result<()> {
         let temp_dir = std::env::temp_dir().join(format!("janjinha-shared-{}", Uuid::new_v4()));
