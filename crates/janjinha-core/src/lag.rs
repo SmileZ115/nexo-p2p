@@ -23,11 +23,12 @@
 //! the viewer gets an allowance, a rate its video may not exceed. It starts
 //! at 3/4 of the rate the viewer was receiving at, loses another quarter
 //! when a frame sent under it still finds a queue, grows when a frame sent
-//! under it got through without queue while it held frames back (by a
-//! quarter, by half from the second clean report in a row, as when a viewer
-//! moves from the relay to a direct path), and is lifted once it covers
-//! everything the broadcast offers. One change at a time: the next waits for
-//! evidence about frames sent after the last one.
+//! under it got through without queue while it held frames back or stays
+//! under what the broadcast offers (by a quarter, by half from the second
+//! clean report in a row, as when a viewer moves from the relay to a direct
+//! path), and is lifted once such a frame got through cleanly under an
+//! allowance that covers everything the broadcast offers. One change at a
+//! time: the next waits for evidence about frames sent after the last one.
 //!
 //! Under an allowance a GOP starts only when the queue is under the cap and
 //! the previous keyframe is paid for; deltas go out while the allowance
@@ -371,11 +372,16 @@ impl LagCap {
         if !tested {
             return None;
         }
-        if allowance.held_back {
-            allowance.raise(now, sent, clean);
-        } else if clean && allowance.bytes_per_s >= offered {
+        if clean && allowance.bytes_per_s >= offered {
+            // Frames got through promptly under an allowance that carries
+            // the whole broadcast (what it held back was burst debt).
             self.allowance = None;
             return Some(LagChange::Released);
+        }
+        // A GOP that fit in the burst held nothing back, but an allowance
+        // under what the broadcast offers holds a later one back.
+        if allowance.held_back || allowance.bytes_per_s < offered {
+            allowance.raise(now, sent, clean);
         }
         None
     }

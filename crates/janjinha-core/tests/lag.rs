@@ -371,9 +371,10 @@ fn the_cap_releases_once_the_path_recovers() {
             1,
             "phase {phase}: released at {released:?} ms"
         );
+        // From 500 kb/s to the 6.9 Mb/s broadcast takes some six raises.
         let after = released[0] - 30_000;
         assert!(
-            after <= 16_000,
+            after <= 12_000,
             "phase {phase}: released {after} ms after the path recovered"
         );
         // From the next GOP on every frame goes out and arrives promptly.
