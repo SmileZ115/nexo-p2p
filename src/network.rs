@@ -9,15 +9,22 @@
 //! who reaches whom directly: the log shows whether failures cluster on one
 //! friend, and friend forwarding will pick its forwarders from it.
 
-use std::{collections::HashMap, net::Ipv6Addr, sync::Mutex, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    net::Ipv6Addr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
-use iroh::{EndpointId, Watcher as _, unstable_net_report::NetReport};
+use iroh::{EndpointAddr, EndpointId, RelayUrl, Watcher as _, unstable_net_report::NetReport};
 use janjinha_core::{
     forwarding,
     network::{Advice, Ipv6Access, NatKind, NetFacts, advice},
+    probe::Prober,
     route::Route,
 };
 use serde::{Deserialize, Serialize};
+use tokio::{runtime::Handle, sync::oneshot};
 
 use crate::{diagnostics::Diagnostics, moq::MediaEndpoint, room::Member};
 
@@ -163,6 +170,10 @@ pub struct NetworkReport {
     /// connections, which ties their path reports to this member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<EndpointId>,
+    /// The relay the media endpoint is reached at. A member that sends it
+    /// takes path probes there (0.22.16 and newer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayUrl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<Verdict>,
     /// One entry per friend this member has a media connection with.
@@ -263,6 +274,7 @@ pub fn report(
     paths.sort_by(|a, b| a.to.as_bytes().cmp(b.to.as_bytes()));
     NetworkReport {
         media: media.map(MediaEndpoint::id),
+        relay: media.and_then(MediaEndpoint::relay_url),
         verdict: facts.map(|facts| Verdict {
             udp: facts.udp_v4 || facts.udp_v6,
             ipv6: facts.ipv6(),
@@ -296,6 +308,7 @@ pub fn worth_publishing(
     let shape = |report: &NetworkReport| {
         (
             report.media,
+            report.relay.clone(),
             report.verdict,
             report
                 .paths
@@ -370,6 +383,116 @@ pub fn planner_room(
         }
     }
     room
+}
+
+/// The members that take path probes, and the relay each is reached at.
+pub fn probe_targets(members: &[Member]) -> HashMap<EndpointId, RelayUrl> {
+    members
+        .iter()
+        .filter_map(|member| {
+            let report = member.network.as_ref()?;
+            Some((report.media?, report.relay.clone()?))
+        })
+        .collect()
+}
+
+/// How a path probe to a friend ended on its own.
+#[derive(Debug)]
+pub struct ProbeEnd {
+    pub friend: EndpointId,
+    /// How long it was open; zero when it never connected.
+    pub held: Duration,
+    /// Why dialing failed, when it did.
+    pub error: Option<String>,
+}
+
+/// The path probes this app keeps open to the room's members, so the room
+/// knows the route between every pair of friends and not only between
+/// those watching each other (see `janjinha_core::probe`).
+#[derive(Default)]
+pub struct PathProbes {
+    prober: Prober<EndpointId>,
+    /// One per probe being dialed or open; dropping it closes the probe.
+    open: HashMap<EndpointId, oneshot::Sender<()>>,
+    ended: Arc<Mutex<Vec<ProbeEnd>>>,
+}
+
+impl PathProbes {
+    /// Opens a probe from `media` to each member the prober wants and
+    /// closes the others. Returns the probes that ended on their own since
+    /// the last call.
+    pub fn sync(
+        &mut self,
+        runtime: &Handle,
+        media: Option<&Arc<MediaEndpoint>>,
+        members: &[Member],
+        now: Instant,
+    ) -> Vec<ProbeEnd> {
+        let ended = std::mem::take(&mut *self.ended.lock().unwrap());
+        for end in &ended {
+            self.open.remove(&end.friend);
+            self.prober.ended(&end.friend, now, end.held);
+        }
+        let Some(media) = media else {
+            self.open.clear();
+            return ended;
+        };
+        let me = media.id();
+        let mut targets = probe_targets(members);
+        let mut announcing: BTreeSet<EndpointId> = targets.keys().copied().collect();
+        if media.relay_url().is_some() {
+            announcing.insert(me);
+        }
+        let wanted = self.prober.wanted(now, &me, &announcing);
+        self.open.retain(|friend, _| wanted.contains(friend));
+        for friend in wanted {
+            if self.open.contains_key(&friend) {
+                continue;
+            }
+            let Some(relay) = targets.remove(&friend) else {
+                continue;
+            };
+            let (stop, stopped) = oneshot::channel();
+            self.open.insert(friend, stop);
+            runtime.spawn(run_probe(
+                media.clone(),
+                EndpointAddr::new(friend).with_relay_url(relay),
+                stopped,
+                self.ended.clone(),
+            ));
+        }
+        ended
+    }
+}
+
+/// Dials a probe and keeps it open until `stopped` fires or it closes on
+/// its own; only the latter is reported.
+async fn run_probe(
+    media: Arc<MediaEndpoint>,
+    friend: EndpointAddr,
+    mut stopped: oneshot::Receiver<()>,
+    ended: Arc<Mutex<Vec<ProbeEnd>>>,
+) {
+    let id = friend.id;
+    let end = tokio::select! {
+        _ = &mut stopped => return,
+        dialed = media.probe(friend) => match dialed {
+            Err(err) => ProbeEnd {
+                friend: id,
+                held: Duration::ZERO,
+                error: Some(format!("{err:#}")),
+            },
+            Ok(probe) => tokio::select! {
+                _ = &mut stopped => return,
+                () = probe.closed() => ProbeEnd {
+                    friend: id,
+                    held: probe.held(),
+                    error: None,
+                },
+            },
+        },
+    };
+    ended.lock().unwrap().push(end);
 }
 
 /// Short text for a route, as the participants list shows it.
@@ -542,6 +665,131 @@ mod tests {
         assert_eq!(plan.via(&bia, &caio), forwarding::Via::Straight);
     }
 
+    /// A three-person call from a user's logs: Caio broadcasts, Arthur
+    /// watches him over a direct path, and Gui's path to Caio never leaves
+    /// the relay. Gui and Arthur reach each other directly, but neither
+    /// watches the other, so only a probe tells the room.
+    fn call_where_only_a_probe_links_the_viewers(probe: bool) -> ([EndpointId; 3], Vec<Member>) {
+        let (caio, arthur, gui) = (
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        );
+        let relayed = |to| PathReport {
+            to,
+            route: Route::Relay,
+            rtt_ms: Some(250),
+            age_s: Some(600),
+            goodput_kbps: Some(600),
+        };
+        let watching = |rate_kbps| WatchReport {
+            broadcaster: caio,
+            rate_kbps,
+            forwarder: None,
+        };
+        let part = |broadcast_kbps, watching: Vec<WatchReport>| ForwardingReport {
+            forwards: true,
+            max_copies: 1,
+            leaving: false,
+            spare_upload_kbps: None,
+            broadcast_kbps,
+            watching,
+        };
+        let mut arthur_paths = vec![path(caio, Route::Direct, 6)];
+        let mut gui_paths = vec![relayed(caio)];
+        if probe {
+            arthur_paths.push(path(gui, Route::Direct, 5));
+            gui_paths.push(path(arthur, Route::Direct, 5));
+        }
+        let members = vec![
+            member(
+                "caio",
+                Some(NetworkReport {
+                    media: Some(caio),
+                    paths: vec![path(arthur, Route::Direct, 6), relayed(gui)],
+                    forwarding: Some(part(Some(8_000), Vec::new())),
+                    ..Default::default()
+                }),
+            ),
+            member(
+                "arthur",
+                Some(NetworkReport {
+                    media: Some(arthur),
+                    paths: arthur_paths,
+                    forwarding: Some(part(None, vec![watching(8_000)])),
+                    ..Default::default()
+                }),
+            ),
+            member(
+                "gui",
+                Some(NetworkReport {
+                    media: Some(gui),
+                    paths: gui_paths,
+                    forwarding: Some(part(None, vec![watching(600)])),
+                    ..Default::default()
+                }),
+            ),
+        ];
+        ([caio, arthur, gui], members)
+    }
+
+    #[test]
+    fn a_probe_between_two_viewers_lets_one_forward_to_the_other() {
+        let ([caio, _, gui], members) = call_where_only_a_probe_links_the_viewers(false);
+        assert_eq!(plan(&members).via(&caio, &gui), forwarding::Via::Relay);
+
+        let ([caio, arthur, gui], members) = call_where_only_a_probe_links_the_viewers(true);
+        assert_eq!(plan(&members).via(&caio, &gui), forwarding::Via::Friend(arthur));
+    }
+
+    #[test]
+    fn only_members_that_say_where_they_are_reached_take_probes() {
+        let relay: RelayUrl = "https://relay.example.org./".parse().unwrap();
+        let (reached, unreached) = (SecretKey::generate().public(), SecretKey::generate().public());
+        let members = [
+            member(
+                "reached",
+                Some(NetworkReport {
+                    media: Some(reached),
+                    relay: Some(relay.clone()),
+                    ..Default::default()
+                }),
+            ),
+            // 0.22.15 and older publish their media endpoint but no relay.
+            member(
+                "older",
+                Some(NetworkReport {
+                    media: Some(unreached),
+                    ..Default::default()
+                }),
+            ),
+            member(
+                "no endpoint yet",
+                Some(NetworkReport {
+                    relay: Some(relay.clone()),
+                    ..Default::default()
+                }),
+            ),
+            member("0.22.13", None),
+        ];
+        assert_eq!(probe_targets(&members), HashMap::from([(reached, relay)]));
+    }
+
+    #[test]
+    fn a_new_relay_goes_out_at_once_and_older_reports_leave_it_out() -> serde_json::Result<()> {
+        let relay: RelayUrl = "https://relay.example.org./".parse().unwrap();
+        let without = NetworkReport::default();
+        let with = NetworkReport {
+            relay: Some(relay),
+            ..Default::default()
+        };
+        assert!(worth_publishing(Some(&without), &with, Duration::from_secs(1)));
+        assert!(!serde_json::to_string(&without)?.contains("relay"));
+        let json = serde_json::to_string(&with)?;
+        assert_eq!(serde_json::from_str::<NetworkReport>(&json)?, with);
+        Ok(())
+    }
+
     #[test]
     fn a_relay_path_younger_than_10_s_is_not_stranded_yet() {
         let ([bia, _, gabi], members) = forwarding_room(3);
@@ -651,6 +899,7 @@ mod tests {
                     }),
                     paths: vec![path(caio, Route::Direct, 12)],
                     forwarding: None,
+                    relay: None,
                 }),
             ),
             member(
@@ -667,6 +916,7 @@ mod tests {
                         path(gabi, Route::Relay, 3_100),
                     ],
                     forwarding: None,
+                    relay: None,
                 }),
             ),
             member(
