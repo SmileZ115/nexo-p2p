@@ -410,6 +410,10 @@ pub enum LowBlocked {
     TopBehind,
     /// The low encoder recently left the top behind or failed to start.
     Waiting,
+    /// The broadcast changed codec: the running low encoder still makes
+    /// the old one. It stops so its viewers move to the top track, and may
+    /// start again at once in the new codec.
+    CodecChanged,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -429,12 +433,24 @@ pub struct LowGate {
     /// Since when the top has been behind while the low encoder runs.
     top_behind_since: Option<Instant>,
     failure: Option<LowFailure>,
+    /// The broadcast changed codec since the last check.
+    codec_changed: bool,
 }
 
 impl LowGate {
+    /// The broadcast changed codec: a low encoder running now makes the old
+    /// one, and the next check stops it (no failure, no wait).
+    pub fn codec_changed(&mut self) {
+        self.codec_changed = true;
+    }
+
     /// Whether the low encoder may run at `now`, `running` or not: `None`
     /// if so, else why not (stop it if it runs).
     pub fn check(&mut self, now: Instant, top: TopEncoder, running: bool) -> Option<LowBlocked> {
+        if std::mem::take(&mut self.codec_changed) && running {
+            self.top_behind_since = None;
+            return Some(LowBlocked::CodecChanged);
+        }
         if !top.above_low_track() {
             self.top_behind_since = None;
             return Some(LowBlocked::TopTooSmall);

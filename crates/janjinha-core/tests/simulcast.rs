@@ -800,6 +800,37 @@ fn blocked_seconds(
     blocked
 }
 
+/// The low track encodes the codec it started with. When the broadcast
+/// changes codec it stops once, so its viewers move to the top track's new
+/// codec, and may start again at once in the new codec: a codec change is
+/// no failure and costs no wait.
+#[test]
+fn a_codec_change_stops_a_running_low_track_once_without_a_wait() {
+    let mut gate = LowGate::default();
+    let now = Instant::now();
+    assert_eq!(gate.check(now, healthy_top(), true), None);
+
+    gate.codec_changed();
+    assert_eq!(
+        gate.check(now, healthy_top(), true),
+        Some(LowBlocked::CodecChanged)
+    );
+    let later = now + Duration::from_secs(1);
+    assert_eq!(gate.check(later, healthy_top(), false), None);
+    assert_eq!(gate.check(later, healthy_top(), true), None);
+}
+
+/// A codec change while no low track runs has nothing to stop, and must not
+/// stop the next low track, which starts in the new codec.
+#[test]
+fn a_codec_change_without_a_low_track_stops_nothing_later() {
+    let mut gate = LowGate::default();
+    let now = Instant::now();
+    gate.codec_changed();
+    assert_eq!(gate.check(now, healthy_top(), false), None);
+    assert_eq!(gate.check(now, healthy_top(), true), None);
+}
+
 #[test]
 fn the_low_encoder_runs_beside_a_top_encoder_with_frames_to_spare() {
     let mut gate = LowGate::default();

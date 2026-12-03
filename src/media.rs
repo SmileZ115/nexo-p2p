@@ -1393,6 +1393,10 @@ impl Broadcast {
         match self.swap_to(codec) {
             Ok(()) => {
                 self.switch.switched(codec);
+                // A running low track still makes the old codec: it stops,
+                // its viewers move to the top track at the new codec's first
+                // keyframe, and it starts again in the new one if needed.
+                self.low_gate.codec_changed();
                 self.log.info(
                     "vídeo",
                     format_args!(
@@ -3339,6 +3343,7 @@ fn low_blocked_reason(blocked: LowBlocked) -> &'static str {
         LowBlocked::TopCapped => "trilha alta limitada a 30 fps",
         LowBlocked::TopBehind => "codificador da trilha alta atrasado",
         LowBlocked::Waiting => "aguardando nova tentativa",
+        LowBlocked::CodecChanged => "codec da transmissão mudou",
     }
 }
 
