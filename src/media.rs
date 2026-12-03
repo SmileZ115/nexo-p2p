@@ -1371,10 +1371,12 @@ fn encoder_input(codec: Codec, d3d_capture: bool) -> &'static str {
 /// Replaces the running encoder, everything between the `main_size`
 /// capsfilter and the `video` tee, with `encoder` for `codec`, without
 /// stopping the stream. The scaled frames wait while the encoders change
-/// (the encoder queue upstream drops what piles up); a new encoder starts
-/// with a keyframe. The new encoder is started before the running one is
-/// touched, so one that cannot start (a GPU out of encoder sessions) leaves
-/// the stream as it was.
+/// (the encoder queue upstream drops what piles up): a frame reaching the
+/// running encoder while it shuts down would get FLUSHING back, and a live
+/// source pauses for good on FLUSHING, without an error. A new encoder
+/// starts with a keyframe. It is started before the running one is touched,
+/// so one that cannot start (a GPU out of encoder sessions) leaves the
+/// stream as it was.
 fn swap_encoder(
     pipeline: &gst::Pipeline,
     codec: Codec,
@@ -1407,13 +1409,19 @@ fn swap_encoder(
         next = element.static_pad("src").and_then(|src| src.peer());
         running.push(element);
     }
-    let (idle, stopped) = std::sync::mpsc::sync_channel(1);
+    // Hold every frame from now on, then wait for the one already on its
+    // way into the running encoder, if any: an idle probe fires at once on
+    // an idle pad, and a frame held by the block does not keep it busy.
     let hold = scaled
-        .add_probe(gst::PadProbeType::IDLE, move |_, _| {
-            let _ = idle.try_send(());
+        .add_probe(gst::PadProbeType::BLOCK_DOWNSTREAM, |_, _| {
             gst::PadProbeReturn::Ok
         })
         .context("Falha ao pausar o codificador.")?;
+    let (idle, stopped) = std::sync::mpsc::sync_channel(1);
+    let _ = scaled.add_probe(gst::PadProbeType::IDLE, move |_, _| {
+        let _ = idle.try_send(());
+        gst::PadProbeReturn::Remove
+    });
     let swapped = (|| -> Result<()> {
         stopped
             .recv_timeout(Duration::from_secs(2))
@@ -2133,6 +2141,41 @@ pub(crate) mod tests {
         // A GPU allows few encoder sessions: the replaced one must end.
         assert_eq!(replaced.current_state(), gst::State::Null);
         Ok(())
+    }
+
+    /// Frames keep coming while the encoder is swapped again and again: a
+    /// frame reaching the replaced encoder while it shuts down would get
+    /// FLUSHING back, and a live source pauses for good on FLUSHING, without
+    /// an error.
+    #[test]
+    fn the_stream_survives_repeated_encoder_swaps() -> Result<()> {
+        gst::init()?;
+        if gst::ElementFactory::find("vp8enc").is_none() {
+            eprintln!("skipping: no vp8enc");
+            return Ok(());
+        }
+        let preset = PRESETS[0];
+        let encoder = vp8_encoder(preset, 2);
+        let live = LiveEncoding::start(
+            &TestEncoder {
+                codec: Codec::Vp8,
+                pipeline: encoder.clone(),
+                d3d: false,
+            },
+            preset,
+        )?;
+        live.wait_for(VideoFormat::Vp8, 5);
+        for swap in 1..=40 {
+            let before = live.count(VideoFormat::Vp8);
+            swap_encoder(&live.pipeline, Codec::Vp8, false, &encoder)?;
+            live.wait_for(VideoFormat::Vp8, before + 5);
+            let after = live.count(VideoFormat::Vp8) - before;
+            ensure!(
+                after >= 5,
+                "the stream stopped at swap {swap}: {after} frames"
+            );
+        }
+        live.stop()
     }
 
     /// An encoder that cannot start (a GPU out of encoder sessions) must not
