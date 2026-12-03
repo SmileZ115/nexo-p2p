@@ -139,6 +139,12 @@ pub enum ControlMsg {
         /// publishers ignore it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         newest_pts_ms: Option<u64>,
+        /// Video formats this viewer and every friend it forwards the
+        /// broadcast to decode (`VideoFormat::name`), so the broadcaster
+        /// picks a codec they all play. Absent from 0.22.13 and older
+        /// viewers; older publishers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decoders: Option<Vec<String>>,
     },
     RequestKeyframe,
 }
@@ -1375,7 +1381,16 @@ impl Publisher {
                             dropped_groups,
                             request_keyframe,
                             newest_pts_ms,
+                            decoders,
                         }) => {
+                            let decoders: Vec<VideoFormat> = decoders
+                                .unwrap_or_default()
+                                .iter()
+                                .filter_map(|name| VideoFormat::from_name(name))
+                                .collect();
+                            if !decoders.is_empty() {
+                                *peer.decoders.lock().unwrap() = Some(decoders);
+                            }
                             if (request_keyframe || buffer_ms > BUFFER_KEYFRAME_THRESHOLD_MS)
                                 && last_kf_ctrl.elapsed() >= Duration::from_millis(300)
                             {
@@ -1707,6 +1722,8 @@ pub struct SubscriberState {
     pub network: metrics::SharedNetwork,
     /// What the broadcast was offered as, for a relay of it.
     source: Source,
+    /// The video formats this viewer decodes.
+    decodes: Vec<VideoFormat>,
     /// The broadcast passing this subscription on to friends, while any
     /// handle to it lives.
     relay: Mutex<Weak<Relay>>,
@@ -1767,6 +1784,31 @@ impl SubscriberState {
         let handle = Arc::new(Relay(publisher));
         *relay = Arc::downgrade(&handle);
         Ok(handle)
+    }
+
+    /// What this viewer and every friend it forwards to decode, for the
+    /// broadcaster's choice of codec. A friend that shares no format with
+    /// it does not narrow it: that friend cannot be served anyway.
+    fn upstream_decoders(&self) -> Vec<VideoFormat> {
+        let mut formats = self.decodes.clone();
+        let Some(relay) = self.relay() else {
+            return formats;
+        };
+        for peer in relay.peers_snapshot() {
+            if peer.conn_state() != ConnState::Connected {
+                continue;
+            }
+            let theirs = peer.decodable();
+            let common: Vec<_> = formats
+                .iter()
+                .copied()
+                .filter(|format| theirs.contains(format))
+                .collect();
+            if !common.is_empty() {
+                formats = common;
+            }
+        }
+        formats
     }
 
     fn relay(&self) -> Option<Arc<Relay>> {
@@ -1857,6 +1899,7 @@ fn start_subscriber(
             has_audio: offer.has_audio,
         },
         relay: Mutex::new(Weak::new()),
+        decodes: decodes.clone(),
         stop,
     });
 
@@ -2045,6 +2088,12 @@ fn start_subscriber(
                         dropped_groups: dropped,
                         request_keyframe: req_kf,
                         newest_pts_ms,
+                        decoders: Some(
+                            sub.upstream_decoders()
+                                .iter()
+                                .map(|format| format.name().to_owned())
+                                .collect(),
+                        ),
                     };
                     if write_control(&mut ctrl_send, &msg).await.is_err() {
                         break;
@@ -2660,6 +2709,76 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// The broadcaster picks a codec its viewers decode, but it sees only
+    /// the friend that forwards, not the friends behind it. The friend
+    /// reports what it and every friend it forwards to decode, and stops
+    /// narrowing when it stops forwarding.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forwarding_friend_tells_the_broadcaster_what_its_viewers_decode() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-forward-codec-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        init_runtime(Handle::current());
+        let bind = || MediaEndpoint::bind(true, MediaPorts::default(), log.clone());
+        let (bia, caio, gabi) = (bind().await?, bind().await?, bind().await?);
+        let publisher = Publisher::start_on(
+            bia.clone(),
+            Uuid::new_v4(),
+            "H264".into(),
+            1280,
+            720,
+            60,
+            false,
+            log.clone(),
+            Arc::new(|| {}),
+        )?;
+        let frames = Arc::new(AtomicU64::new(0));
+        let watching = spawn_subscriber_via(
+            caio.clone(),
+            publisher.create_invite(4)?,
+            "Caio".into(),
+            log.clone(),
+            Default::default(),
+            vec![VideoFormat::H265, VideoFormat::H264],
+            counting(&frames),
+        )?;
+        eventually(10, "Caio did not connect to Bia", || {
+            watching.conn_state() == ConnState::Connected
+        })
+        .await?;
+        let caio_at_bia = publisher.peers_snapshot()[0].clone();
+        let decodes = || caio_at_bia.decodable();
+        assert_eq!(decodes(), vec![VideoFormat::H265, VideoFormat::H264]);
+
+        let relay = watching.forward(caio.clone(), log.clone())?;
+        let forwarded = spawn_subscriber_via(
+            gabi.clone(),
+            relay.create_invite(4)?,
+            "Gabi".into(),
+            log.clone(),
+            Default::default(),
+            vec![VideoFormat::H264, VideoFormat::Vp8],
+            counting(&frames),
+        )?;
+        eventually(10, "Gabi did not connect to Caio", || {
+            forwarded.conn_state() == ConnState::Connected
+        })
+        .await?;
+        eventually(4, "Bia still thinks Caio's viewers decode H.265", || {
+            decodes() == vec![VideoFormat::H264]
+        })
+        .await?;
+
+        drop(relay);
+        eventually(4, "Bia still narrows Caio after he stopped forwarding", || {
+            decodes() == vec![VideoFormat::H265, VideoFormat::H264]
+        })
+        .await?;
+        watching.stop();
+        drop(publisher);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
     #[test]
     fn congestion_control_stays_cubic_unless_bbr3_is_asked_for() {
         assert_eq!(Congestion::parse(None), Congestion::Cubic);
@@ -3200,6 +3319,7 @@ pub(crate) mod tests {
             dropped_groups: 0,
             request_keyframe: false,
             newest_pts_ms: Some(1_000),
+            decoders: Some(vec!["H264".into()]),
         })?;
         assert!(matches!(
             serde_json::from_str::<OlderControlMsg>(&newer_viewer)?,
@@ -3276,6 +3396,7 @@ pub(crate) mod tests {
                 dropped_groups: 0,
                 request_keyframe: false,
                 newest_pts_ms: newest,
+                decoders: None,
             };
             if write_control(&mut ctrl_send, &telemetry).await.is_err() {
                 break;
