@@ -1213,10 +1213,18 @@ impl Broadcast {
         // Its first keyframe moves the viewers waiting for it.
         self.publisher.low_starting();
         let frame_rate = (self.d3d_capture || preset.fps < self.nominal.fps).then_some(preset.fps);
-        // The top track's codec, which every viewer decodes (`CodecSwitch`).
+        // The top track's codec, which every viewer decodes (`CodecSwitch`),
+        // and its encoder first, known to take this machine's frames: a low
+        // track encoder that refuses them fails only after `LowBranch::start`
+        // returned, so the loop below would never move on to the next one.
+        let running = self
+            .pipeline
+            .by_name("video_encoder")
+            .and_then(|encoder| encoder.factory())
+            .map(|factory| factory.name());
         let started = encoder_fragments(self.codec, preset, self.threads).and_then(|encoders| {
             let mut failure = None;
-            for encoder in encoders {
+            for encoder in running_first(encoders, running.as_deref()) {
                 match LowBranch::start(
                     &self.pipeline,
                     self.codec,
@@ -1875,6 +1883,15 @@ impl LowBranch {
 /// `amfh264enc`.
 fn factory_of(encoder: &str) -> &str {
     encoder.split_ascii_whitespace().next().unwrap_or_default()
+}
+
+/// `encoders` (fragments as [`encoder_fragments`] gives them) with the ones
+/// made by `factory` first, keeping their order otherwise.
+fn running_first(mut encoders: Vec<String>, factory: Option<&str>) -> Vec<String> {
+    if let Some(factory) = factory {
+        encoders.sort_by_key(|encoder| factory_of(encoder) != factory);
+    }
+    encoders
 }
 
 /// The encoders that can encode `codec` at `preset`, in the order to try
@@ -2778,6 +2795,24 @@ pub(crate) mod tests {
             "the stream stopped after a failed swap"
         );
         Ok(())
+    }
+
+    /// The low track tries first the encoder the top track runs, the one
+    /// known to take this machine's frames: on a Radeon RX 460 the top track
+    /// runs on Media Foundation because AMF refuses the format, and the low
+    /// track, trying AMF first, failed every time it started.
+    #[test]
+    fn the_low_track_tries_the_encoder_the_top_track_runs_first() {
+        let amf = "amfh265enc name=video_encoder bitrate=1000".to_owned();
+        let mf = "mfh265enc name=video_encoder bitrate=1000".to_owned();
+        let encoders = vec![amf.clone(), mf.clone()];
+        assert_eq!(
+            running_first(encoders.clone(), Some("mfh265enc")),
+            [mf.clone(), amf.clone()]
+        );
+        assert_eq!(running_first(encoders.clone(), Some("amfh265enc")), encoders);
+        assert_eq!(running_first(encoders.clone(), Some("vp8enc")), encoders);
+        assert_eq!(running_first(encoders.clone(), None), encoders);
     }
 
     /// An encoder that starts but refuses the stream's format when it
