@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::{
     Answer, Host, Invitation, Remove, Status, answer, invite_stream,
     moq::{ConnState, MediaEndpoint, Relay},
-    network::{self, ForwardingReport, NetworkReport, PathReport, WatchReport},
+    network::{self, ForwardingReport, NetworkReport, PathProbes, PathReport, WatchReport},
     preferences::{Preferences, read_config, write_config},
     profile::{
         ASSET_BYTES, BadgeLevels, FULL_AVATAR_BYTES, Nameplate, Profile, ProfileImages,
@@ -268,6 +268,9 @@ pub struct Rooms {
     /// When each member's network report last changed: it dates the ages
     /// of the paths in it.
     report_seen: HashMap<Uuid, (Option<NetworkReport>, Instant)>,
+    /// Idle connections to the room's members, so the room knows the route
+    /// between every pair of friends.
+    probes: PathProbes,
     /// Friend forwarding: who should forward which broadcast to whom.
     planner: Planner<EndpointId>,
     plan: Plan<EndpointId>,
@@ -321,6 +324,7 @@ impl Rooms {
             network_checked: None,
             route_map_logged: None,
             report_seen: HashMap::new(),
+            probes: PathProbes::default(),
             planner: Planner::default(),
             plan: Plan::default(),
             plan_logged: None,
@@ -468,6 +472,7 @@ impl Rooms {
         self.network_sent = None;
         self.route_map_logged = None;
         self.report_seen.clear();
+        self.probes = PathProbes::default();
         self.planner = Planner::default();
         self.plan = Plan::default();
         self.plan_logged = None;
@@ -591,6 +596,20 @@ impl Rooms {
             ) && room.publish_network(next.clone())
             {
                 self.network_sent = Some((next, now));
+            }
+            for end in self
+                .probes
+                .sync(&self.runtime, media.as_ref(), &room.members, now)
+            {
+                if let Some(error) = end.error {
+                    self.host.log.info(
+                        "rede",
+                        format_args!(
+                            "Sonda de rota com {} não conectou · {error}",
+                            endpoint_nick(&room.members, &end.friend)
+                        ),
+                    );
+                }
             }
             let seen = self
                 .report_seen
@@ -2508,13 +2527,16 @@ fn watching_report(
 }
 
 /// The forwarding plan as one log line; `None` when nobody needs one.
+/// The nick of the member whose media endpoint is `id`.
+fn endpoint_nick<'a>(members: &'a [Member], id: &EndpointId) -> &'a str {
+    members
+        .iter()
+        .find(|member| member.network.as_ref().and_then(|report| report.media) == Some(*id))
+        .map_or("?", |member| member.nick.as_str())
+}
+
 fn plan_text(plan: &Plan<EndpointId>, members: &[Member]) -> Option<String> {
-    let nick = |id: &EndpointId| {
-        members
-            .iter()
-            .find(|member| member.network.as_ref().and_then(|report| report.media) == Some(*id))
-            .map_or("?", |member| member.nick.as_str())
-    };
+    let nick = |id: &EndpointId| endpoint_nick(members, id);
     let parts: Vec<String> = plan
         .detours
         .iter()

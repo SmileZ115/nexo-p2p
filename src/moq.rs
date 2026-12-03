@@ -3,7 +3,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -17,7 +17,7 @@ use janjinha_core::{
     simulcast::{Allocator, LowEncoder, Track, TrackSwitch, ViewerReport},
 };
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl,
     endpoint::{
         BindOpts, Connection, PathId, PortmapperConfig, QuicTransportConfig, VarInt,
         WeakConnectionHandle, presets,
@@ -34,6 +34,16 @@ use uuid::Uuid;
 use crate::{diagnostics::Diagnostics, metrics, room::hybrid_dns_resolver};
 
 pub const ALPN: &[u8] = b"janjinha/moq/1";
+/// An idle connection between two room members, kept open so the room
+/// learns the route between them (see `janjinha_core::probe`). It carries no
+/// streams; older versions do not accept it.
+pub const PROBE_ALPN: &[u8] = b"janjinha/probe/1";
+/// How long dialing a probe may take: as long as a viewer's first dial.
+const PROBE_DIAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Probes this endpoint holds open for others at once; more are refused.
+const MAX_INCOMING_PROBES: usize = 64;
+/// The application close code of a probe its dialer no longer wants.
+const PROBE_DONE: u32 = 0;
 pub const AUDIO_PRIORITY: i32 = 100;
 pub const VIDEO_PRIORITY: i32 = 10;
 pub const BUFFER_KEYFRAME_THRESHOLD_MS: u32 = 450;
@@ -397,7 +407,7 @@ fn media_builder(lan: bool, accept_alpn: bool, congestion: Congestion) -> iroh::
         builder = builder.dns_resolver(hybrid_dns_resolver()).proxy_from_env();
     }
     if accept_alpn {
-        builder = builder.alpns(vec![ALPN.to_vec()]);
+        builder = builder.alpns(vec![ALPN.to_vec(), PROBE_ALPN.to_vec()]);
     }
     builder
 }
@@ -444,6 +454,37 @@ pub struct MediaEndpoint {
     links: Mutex<Vec<WeakConnectionHandle>>,
     /// The route last seen to each friend, and since when.
     routes: Mutex<HashMap<EndpointId, (Route, Instant)>>,
+    /// Probes friends keep open to this endpoint right now.
+    incoming_probes: AtomicUsize,
+}
+
+/// An idle connection to a friend's media endpoint, kept open so the room
+/// learns the route between the two: it is listed in
+/// [`MediaEndpoint::paths`] like any media connection, and iroh keeps trying
+/// to move it to a direct path for as long as it is open. Dropping it closes
+/// the connection.
+pub struct PathProbe {
+    conn: Connection,
+    opened: Instant,
+}
+
+impl PathProbe {
+    /// Resolves when the connection closes: the friend left, or the path
+    /// died.
+    pub async fn closed(&self) {
+        self.conn.closed().await;
+    }
+
+    /// How long the probe has been open.
+    pub fn held(&self) -> Duration {
+        self.opened.elapsed()
+    }
+}
+
+impl Drop for PathProbe {
+    fn drop(&mut self) {
+        self.conn.close(PROBE_DONE.into(), b"probe done");
+    }
 }
 
 /// The path this app's media takes to one friend's media endpoint.
@@ -486,6 +527,7 @@ impl MediaEndpoint {
             publishers: Mutex::new(HashMap::new()),
             links: Mutex::new(Vec::new()),
             routes: Mutex::new(HashMap::new()),
+            incoming_probes: AtomicUsize::new(0),
         });
         let weak = Arc::downgrade(&media);
         tokio::spawn(async move {
@@ -568,6 +610,25 @@ impl MediaEndpoint {
 
     pub fn lan(&self) -> bool {
         self.lan
+    }
+
+    /// The relay this endpoint is reachable at, once it has one: what a
+    /// friend needs to dial it (iroh learns the direct addresses over the
+    /// relayed connection and hole-punches from there).
+    pub fn relay_url(&self) -> Option<RelayUrl> {
+        self.endpoint.addr().relay_urls().next().cloned()
+    }
+
+    /// Opens a path probe to a friend's media endpoint.
+    pub async fn probe(&self, friend: EndpointAddr) -> Result<PathProbe> {
+        let conn = timeout(PROBE_DIAL_TIMEOUT, self.endpoint.connect(friend, PROBE_ALPN))
+            .await
+            .context("tempo esgotado")??;
+        self.track(&conn);
+        Ok(PathProbe {
+            conn,
+            opened: Instant::now(),
+        })
     }
 
     pub fn ports(&self) -> MediaPorts {
@@ -681,6 +742,10 @@ impl MediaEndpoint {
     /// it names.
     async fn serve_incoming(&self, incoming: iroh::endpoint::Incoming) -> Result<()> {
         let conn = incoming.await?;
+        if conn.alpn() == PROBE_ALPN {
+            self.hold_probe(conn).await;
+            return Ok(());
+        }
         self.track(&conn);
         let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
         ctrl_send.set_priority(i32::MAX)?;
@@ -706,6 +771,18 @@ impl MediaEndpoint {
         };
         let log = publisher.log.clone();
         publisher.serve(conn, ctrl_send, ctrl_recv, subscribe, log).await
+    }
+
+    /// Keeps a friend's probe open, listed among the paths, until the friend
+    /// closes it or the path dies.
+    async fn hold_probe(&self, conn: Connection) {
+        if self.incoming_probes.fetch_add(1, Relaxed) < MAX_INCOMING_PROBES {
+            self.track(&conn);
+            conn.closed().await;
+        } else {
+            conn.close(PROBE_DONE.into(), b"too many probes");
+        }
+        self.incoming_probes.fetch_sub(1, Relaxed);
     }
 }
 
@@ -3292,6 +3369,84 @@ pub(crate) mod tests {
         }
         drop((screen, webcam));
         let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_path_probe_shows_the_route_on_both_ends_until_it_is_dropped() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-probe-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        let me = MediaEndpoint::bind(true, MediaPorts::default(), log.clone()).await?;
+        let friend = MediaEndpoint::bind(true, MediaPorts::default(), log.clone()).await?;
+
+        // Neither broadcasts nor watches: the probe alone gives the route.
+        let probe = me.probe(friend.addr()).await?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while me.paths().is_empty() || friend.paths().is_empty() {
+            ensure!(Instant::now() < deadline, "the probe's path is not listed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (mine, theirs) = (me.paths(), friend.paths());
+        assert_eq!(mine.len(), 1, "{mine:?}");
+        assert_eq!(mine[0].remote, friend.id());
+        assert_eq!(mine[0].route, Route::Direct);
+        assert_eq!(theirs.len(), 1, "{theirs:?}");
+        assert_eq!(theirs[0].remote, me.id());
+
+        // The friend keeps it open: it is not a viewer waiting to subscribe.
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        assert_eq!(friend.paths().len(), 1, "the friend dropped an idle probe");
+        assert!(probe.held() >= Duration::from_secs(11));
+
+        drop(probe);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !me.paths().is_empty() || !friend.paths().is_empty() {
+            ensure!(Instant::now() < deadline, "a dropped probe is still listed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let lines = log.view().recent;
+        assert!(
+            !lines.iter().any(|line| line.contains("Conexão MoQ encerrada")),
+            "a probe was logged as a failed MoQ connection: {lines:#?}"
+        );
+        me.close().await;
+        friend.close().await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
+    }
+
+    /// A probe dialed with nothing but the friend's id and relay, as room
+    /// members announce themselves, through iroh's real relays:
+    /// `cargo test --locked live_path_probe -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs the Internet"]
+    async fn live_path_probe_by_relay_alone() -> Result<()> {
+        let log = Diagnostics::default();
+        let me = MediaEndpoint::bind(false, MediaPorts::default(), log.clone()).await?;
+        let friend = MediaEndpoint::bind(false, MediaPorts::default(), log.clone()).await?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let relay = loop {
+            if let Some(relay) = friend.relay_url() {
+                break relay;
+            }
+            ensure!(Instant::now() < deadline, "no home relay in 15 s");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let started = Instant::now();
+        let probe = me
+            .probe(EndpointAddr::new(friend.id()).with_relay_url(relay))
+            .await?;
+        println!("probe open after {:?}", started.elapsed());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while me.paths().first().is_none_or(|path| path.route != Route::Direct) {
+            ensure!(Instant::now() < deadline, "no direct path: {:?}", me.paths());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        println!("direct after {:?}: {:?}", started.elapsed(), me.paths());
+        drop(probe);
+        me.close().await;
+        friend.close().await;
         Ok(())
     }
 

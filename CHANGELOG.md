@@ -1,5 +1,14 @@
 # Changelog
 
+## Janjinha 0.22.16
+
+- **O repasse por amigos agora acha quem pode repassar mesmo entre espectadores que não se assistem (`janjinha-core::probe`, `src/network.rs`, `src/moq.rs`):** numa chamada a três, um espectador ficou os 13 min no relay (250 ms, caindo para 1–25 fps) enquanto o outro assistia direto a 6 ms, e os dois tinham caminho direto entre si (5 ms numa sessão anterior). O repasse não aconteceu (`nenhum amigo pode repassar`) porque a sala só conhecia a rota de quem tem conexão de mídia, e os dois espectadores não assistiam um ao outro. Agora cada app mantém uma conexão ociosa ("sonda de rota") com cada membro da sala: o iroh faz o hole punching nela como em qualquer conexão e continua tentando o caminho direto enquanto ela está aberta, e a rota entra no mapa da sala e no plano de repasse.
+  - Só uma ponta de cada par disca (o id menor). Sonda que não conecta espera 30 s, dobrando até 8 min; uma que ficou aberta 2 min ou mais é reaberta na hora.
+  - Cada membro publica o relay em que o seu ponto de mídia é encontrado (campo opcional `relay` no relatório de rede), nunca os endereços IP: o iroh descobre os endereços diretos pela própria conexão via relay. Versões anteriores ignoram o campo e não recebem sondas.
+  - Sonda que não conecta gera uma linha `[rede]` `Sonda de rota com … não conectou · …`.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.15
 
 - **A live não cai mais quando a troca de codec encontra um encoder que recusa o vídeo (`src/media.rs`):** em algumas placas (visto numa Radeon RX 460) o encoder AMF inicia, mas recusa o formato do vídeo quando ele chega. No começo da transmissão isso já tinha saída (a live começava pelo Media Foundation), mas na troca ao vivo, quando entrava um espectador que não decodifica H.265, a transmissão ligava o `amfh264enc`, todo quadro voltava `not-negotiated` e a captura parava em ~1 s (`Falha na captura (Windows · DXGI) · Internal data stream error`), a cada nova live. Agora o encoder novo recebe o formato do vídeo antes de substituir o atual; se recusar, a transmissão continua no encoder em uso e a troca tenta o próximo (`mfh264enc`). Cada encoder recusado gera uma linha `[vídeo]` `Não foi possível iniciar … · … recusou o vídeo …`.

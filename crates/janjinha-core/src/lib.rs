@@ -13,6 +13,7 @@ pub mod lag;
 pub mod network;
 pub mod playback;
 pub mod preset;
+pub mod probe;
 pub mod quality;
 pub mod route;
 pub mod simulcast;
