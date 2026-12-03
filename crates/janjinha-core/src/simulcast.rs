@@ -189,6 +189,8 @@ struct Viewer {
     /// When the viewer was last moved down.
     demoted_at: Option<Instant>,
     backoff: Option<UpBackoff>,
+    /// The viewer can only receive the top track (see [`Allocator::pin_top`]).
+    pinned: bool,
 }
 
 impl Viewer {
@@ -203,6 +205,7 @@ impl Viewer {
             moved_at: None,
             demoted_at: None,
             backoff: None,
+            pinned: false,
         }
     }
 
@@ -348,7 +351,7 @@ impl<K: Eq + Hash + Clone> Allocator<K> {
         }
         match state.wanted {
             Track::Top => {
-                if state.keeps_top == Some(false) && others_keep_top {
+                if !state.pinned && state.keeps_top == Some(false) && others_keep_top {
                     state.move_to(Track::Low, now, low_running);
                 }
             }
@@ -368,6 +371,20 @@ impl<K: Eq + Hash + Clone> Allocator<K> {
         let track = state.track(low_running);
         self.note_low_need(now);
         track
+    }
+
+    /// `viewer` can only receive the top track (a version without
+    /// simulcast). Its reports still count: a clean path shows the top track
+    /// fits, so another viewer losing frames on it may move down, and its
+    /// own loss reaches the top's controller as it did before simulcast.
+    pub fn pin_top(&mut self, now: Instant, viewer: K) {
+        let state = self
+            .viewers
+            .entry(viewer)
+            .or_insert_with(|| Viewer::new(now, Route::Unknown));
+        state.pinned = true;
+        state.wanted = Track::Top;
+        self.note_low_need(now);
     }
 
     /// `viewer` left the broadcast.

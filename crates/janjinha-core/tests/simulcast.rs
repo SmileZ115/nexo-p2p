@@ -506,6 +506,37 @@ fn a_viewer_that_stopped_reporting_does_not_count_as_carrying_top() {
     assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Off);
 }
 
+#[test]
+fn an_older_viewer_that_can_only_receive_top_still_shows_the_top_track_fits_its_path() {
+    // Ana runs a version without simulcast: she only ever gets the top
+    // track, but her clean direct path still tells the allocator the top
+    // track is not too big for everyone.
+    let mut room = Room::new();
+    room.join("ana", 6_000, Route::Direct);
+    room.join("eli", 500, Route::Relay);
+    room.allocator.pin_top(room.now, "ana");
+
+    room.seconds(3);
+
+    assert_eq!(room.track("ana"), Track::Top);
+    assert_eq!(room.track("eli"), Track::Low);
+}
+
+#[test]
+fn an_older_viewer_on_a_slow_path_stays_on_top_for_its_controller_to_cut() {
+    let mut room = four_direct_and_one_relayed();
+    room.allocator.pin_top(room.now, "eli");
+
+    room.seconds(30);
+
+    // As before simulcast: eli cannot switch, so the top track adapts to it
+    // and no low encoder starts for nobody.
+    assert_eq!(room.track("eli"), Track::Top);
+    assert_eq!(room.allocator.wanted(&"eli"), Track::Top);
+    assert_eq!(room.allocator.low_encoder(room.now), LowEncoder::Off);
+    assert!(room.loss_on(Track::Top).is_some_and(|loss| loss > 0.8));
+}
+
 /// The low track's encoder and its bitrate controller, driven the way
 /// `Broadcast::monitor` drives the top one: a sample every 2 s from a single
 /// viewer, on a path that cuts the tail of every GOP it cannot carry.

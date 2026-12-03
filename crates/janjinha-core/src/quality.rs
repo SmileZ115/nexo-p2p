@@ -335,6 +335,12 @@ impl Adaptive {
         self.step
     }
 
+    /// Whether every rung is held at 30 fps because the encoder could not
+    /// make 60 frames a second whatever their size (`encoder_gave_up`).
+    pub fn fps_capped(&self) -> bool {
+        self.fps_capped
+    }
+
     /// Caps the ladder at `rung` (0 = the full profile): the controller
     /// starts there and recovery never promotes above it. The low track of
     /// a simulcast broadcast stops at 540p60 this way; every other rule of

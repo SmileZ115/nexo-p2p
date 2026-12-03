@@ -243,6 +243,7 @@ fn an_encoder_that_makes_as_many_frames_at_any_size_settles_at_1080p30() {
             "{max_fps} fps encoder: settled at {settled_at:?} s, now {:?}",
             stream.rung()
         );
+        assert!(stream.pcc.fps_capped(), "{max_fps} fps encoder");
     }
 }
 
@@ -277,6 +278,7 @@ fn when_the_game_lets_go_of_the_encoder_60_fps_comes_back() {
         stream.encoder_with_capacity(1_000.0);
         waited += 2;
     }
+    assert!(!stream.pcc.fps_capped());
 }
 
 #[test]
