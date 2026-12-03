@@ -10,7 +10,7 @@ use axum::{Json, extract::State};
 use eframe::egui::{self, RichText, Vec2};
 use iroh::EndpointId;
 use janjinha_core::{
-    forwarding::{DEFAULT_COPIES, Plan, Planner},
+    forwarding::{DEFAULT_COPIES, Pair, Plan, Planner, Refusal, Via},
     route::Route,
 };
 use tokio::{runtime::Handle, task::AbortHandle};
@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::{
     Answer, Host, Invitation, Remove, Status, answer, invite_stream,
-    moq::MediaEndpoint,
+    moq::{ConnState, MediaEndpoint, Relay},
     network::{self, ForwardingReport, NetworkReport, PathReport, WatchReport},
     preferences::{Preferences, read_config, write_config},
     profile::{
@@ -27,6 +27,7 @@ use crate::{
     },
     remove,
     room::{LiveStream, Member, PeerMessage, RecentRoom, Room, RoomEvent, StreamKey},
+    signal::{Kind, Signal},
     stop,
 };
 
@@ -83,7 +84,31 @@ struct Reception {
     phase: WatchPhase,
     revision: u64,
     /// The friend forwarding this broadcast, when not received straight.
-    via: Option<EndpointId>,
+    via: Option<Forwarder>,
+}
+
+/// A friend passing a broadcast on to this app.
+#[derive(Clone, Copy, PartialEq)]
+struct Forwarder {
+    member: Uuid,
+    media: EndpointId,
+}
+
+/// A broadcast this app passes on to a friend.
+struct Forwarded {
+    key: StreamKey,
+    /// This app's reception the relay was made from.
+    source: Uuid,
+    pair: Pair<EndpointId>,
+    relay: Arc<Relay>,
+    /// The friend's invitation on the relay.
+    token: Uuid,
+}
+
+/// How long the app keeps away from a friend whose forwarding failed: 30 s,
+/// doubling with each failure up to 8 min.
+fn forward_backoff(failures: u32) -> Duration {
+    Duration::from_secs(30 << failures.saturating_sub(1).min(4))
 }
 
 #[derive(Clone, Copy)]
@@ -247,6 +272,13 @@ pub struct Rooms {
     planner: Planner<EndpointId>,
     plan: Plan<EndpointId>,
     plan_logged: Option<String>,
+    /// Broadcasts this app passes on, by friend and request.
+    forwarding: HashMap<(Uuid, Uuid), Forwarded>,
+    /// The user lets this app forward friends' broadcasts.
+    forward_streams: bool,
+    /// Friends whose forwarding failed for a broadcast: how often, and
+    /// until when not to ask them again.
+    forward_failures: HashMap<(StreamKey, EndpointId), (u32, Instant)>,
     avatars: HashMap<Uuid, ImageCache>,
     animated_avatars: HashMap<Uuid, AnimatedAvatar>,
     recent: Vec<RecentRoom>,
@@ -292,6 +324,9 @@ impl Rooms {
             planner: Planner::default(),
             plan: Plan::default(),
             plan_logged: None,
+            forwarding: HashMap::new(),
+            forward_streams: true,
+            forward_failures: HashMap::new(),
             avatars: HashMap::new(),
             animated_avatars: HashMap::new(),
             recent,
@@ -436,6 +471,8 @@ impl Rooms {
         self.planner = Planner::default();
         self.plan = Plan::default();
         self.plan_logged = None;
+        self.forwarding.clear();
+        self.forward_failures.clear();
         self.profile_card = ProfileCard::default();
         self.avatars.clear();
         self.animated_avatars.clear();
@@ -504,6 +541,7 @@ impl Rooms {
             return;
         };
         let nick = preferences.nick.as_str();
+        self.forward_streams = preferences.forward_streams;
         let auto_watch = preferences.auto_watch;
         let room_sounds = preferences.room_sounds;
         self.profile.update(preferences, room);
@@ -526,10 +564,10 @@ impl Rooms {
             &self.profile.images,
         );
         let now = Instant::now();
-        if self
+        let ticked = self
             .network_checked
-            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
-        {
+            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1));
+        if ticked {
             self.network_checked = Some(now);
             let media = MediaEndpoint::current(room.is_lan());
             let forwarding = ForwardingReport {
@@ -605,6 +643,10 @@ impl Rooms {
         self.viewer_cues(status, room_sounds);
         for event in watch.take_events() {
             self.watch_event(ctx, watch, event);
+        }
+        if ticked {
+            self.prune_forwarding();
+            self.follow_plan(ctx, watch);
         }
         let expired: Vec<_> = self
             .receptions
@@ -813,6 +855,8 @@ impl Rooms {
         }
     }
 
+    /// The broadcast restarted: watch it again, straight from the
+    /// broadcaster (the plan moves it to a friend again if it should).
     fn reconnect(
         &mut self,
         ctx: &egui::Context,
@@ -820,22 +864,25 @@ impl Rooms {
         key: StreamKey,
         revision: u64,
     ) {
+        self.resubscribe(ctx, watch, key, Some(revision), None);
+    }
+
+    /// Watches `key` again, from the broadcaster or through `via`.
+    fn resubscribe(
+        &mut self,
+        ctx: &egui::Context,
+        watch: &mut WatchGrid,
+        key: StreamKey,
+        revision: Option<u64>,
+        via: Option<Forwarder>,
+    ) {
         let Some(reception) = self.receptions.get(&key) else {
             return;
         };
-        let old = reception.request;
+        let (old, old_via) = (reception.request, reception.via);
+        let revision = revision.unwrap_or(reception.revision);
         let request = Uuid::new_v4();
-        self.unwatch(key, old);
-        if let Err(error) = self.relay(
-            key.owner,
-            PeerMessage::Watch {
-                stream: key.stream,
-                request,
-            },
-        ) {
-            self.fail_watch(ctx, watch, key, error.to_string());
-            return;
-        }
+        self.unwatch(key, old, old_via);
         self.receptions.insert(
             key,
             Reception {
@@ -843,10 +890,318 @@ impl Rooms {
                 since: Instant::now(),
                 phase: WatchPhase::Waiting,
                 revision,
-                via: None,
+                via,
             },
         );
         watch.reconnect_remote(old, request);
+        if let Err(error) = self.relay(
+            target(key, via),
+            PeerMessage::Watch {
+                stream: key.stream,
+                request,
+            },
+        ) {
+            self.fail_watch(ctx, watch, key, error.to_string());
+        }
+    }
+
+    /// The media endpoint of member `member`, from its network report.
+    fn media_of(&self, member: Uuid) -> Option<EndpointId> {
+        let room = self.room.as_ref()?;
+        room.members
+            .iter()
+            .find(|item| item.id == member)?
+            .network
+            .as_ref()?
+            .media
+    }
+
+    fn nick_of(&self, member: Uuid) -> String {
+        self.room
+            .as_ref()
+            .and_then(|room| room.members.iter().find(|item| item.id == member))
+            .map_or_else(|| "?".to_owned(), |item| item.nick.clone())
+    }
+
+    /// Moves every broadcast this app watches to the way the plan says: to
+    /// the friend it names, or back to the broadcaster.
+    fn follow_plan(&mut self, ctx: &egui::Context, watch: &mut WatchGrid) {
+        let Some(room) = &self.room else {
+            return;
+        };
+        let Some(me) = self.media_of(room.id) else {
+            return;
+        };
+        let now = Instant::now();
+        self.forward_failures
+            .retain(|_, (failures, until)| now < *until + forward_backoff(*failures) * 4);
+        let mut moves = Vec::new();
+        for (&key, reception) in &self.receptions {
+            if reception.phase != WatchPhase::Watching {
+                continue;
+            }
+            let Some(broadcaster) = self.media_of(key.owner) else {
+                continue;
+            };
+            let want = match self.plan.via(&broadcaster, &me) {
+                Via::Friend(friend) => Some(friend),
+                Via::Straight | Via::Relay => None,
+            };
+            if reception.via.map(|via| via.media) == want {
+                continue;
+            }
+            let via = match want {
+                Some(media) => {
+                    let blocked = self
+                        .forward_failures
+                        .get(&(key, media))
+                        .is_some_and(|(_, until)| now < *until);
+                    let member = room.members.iter().find(|member| {
+                        member.network.as_ref().and_then(|report| report.media) == Some(media)
+                    });
+                    match member {
+                        Some(member) if !blocked => Some(Forwarder {
+                            member: member.id,
+                            media,
+                        }),
+                        _ => {
+                            self.planner
+                                .refused(now, &Pair::new(broadcaster, me), &media);
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+            moves.push((key, via));
+        }
+        for (key, via) in moves {
+            let owner = self.nick_of(key.owner);
+            let text = match via {
+                Some(via) => format!(
+                    "Recebendo a transmissão de {owner} via {}",
+                    self.nick_of(via.member)
+                ),
+                None => format!("Recebendo a transmissão de {owner} direto de novo"),
+            };
+            self.host.log.for_stream(key.stream).info("rede", text);
+            self.resubscribe(ctx, watch, key, None, via);
+        }
+    }
+
+    /// A broadcast received through a friend failed: keep away from that
+    /// friend for a while and watch it straight again. `false` when it was
+    /// not received through a friend.
+    fn fall_back(
+        &mut self,
+        ctx: &egui::Context,
+        watch: &mut WatchGrid,
+        key: StreamKey,
+        message: &str,
+    ) -> bool {
+        let Some(via) = self
+            .receptions
+            .get(&key)
+            .and_then(|reception| reception.via)
+        else {
+            return false;
+        };
+        let now = Instant::now();
+        let failures = self
+            .forward_failures
+            .get(&(key, via.media))
+            .map_or(1, |(failures, _)| failures + 1);
+        self.forward_failures.insert(
+            (key, via.media),
+            (failures, now + forward_backoff(failures)),
+        );
+        let me = self.room.as_ref().and_then(|room| self.media_of(room.id));
+        if let (Some(broadcaster), Some(me)) = (self.media_of(key.owner), me) {
+            self.planner
+                .refused(now, &Pair::new(broadcaster, me), &via.media);
+        }
+        self.host.log.for_stream(key.stream).warn(
+            "rede",
+            format_args!(
+                "O repasse de {} via {} falhou · {message} · voltando direto",
+                self.nick_of(key.owner),
+                self.nick_of(via.member),
+            ),
+        );
+        self.resubscribe(ctx, watch, key, None, None);
+        true
+    }
+
+    /// A friend asks this app to pass on `stream`, which it watches.
+    fn forward_to(&mut self, from: Uuid, stream: Uuid, request: Uuid, watch: &WatchGrid) {
+        if self.forwarding.contains_key(&(from, request)) {
+            return;
+        }
+        let message = match self.start_forwarding(from, stream, request, watch) {
+            Ok(code) => {
+                let sent = self.relay(
+                    from,
+                    PeerMessage::Offer {
+                        stream,
+                        request,
+                        code,
+                    },
+                );
+                if sent.is_ok() {
+                    self.host.log.for_stream(stream).info(
+                        "rede",
+                        format_args!("Repassando a transmissão para {}", self.nick_of(from)),
+                    );
+                } else {
+                    self.forwarding.remove(&(from, request));
+                }
+                return;
+            }
+            Err(error) => error.to_string(),
+        };
+        self.host.log.for_stream(stream).info(
+            "rede",
+            format_args!("Repasse para {} recusado · {message}", self.nick_of(from)),
+        );
+        let _ = self.relay(
+            from,
+            PeerMessage::Failed {
+                stream,
+                request,
+                message,
+            },
+        );
+    }
+
+    /// Checks that this app may pass `stream` on to `from` and starts the
+    /// relay; the code is the offer for the friend.
+    fn start_forwarding(
+        &mut self,
+        from: Uuid,
+        stream: Uuid,
+        request: Uuid,
+        watch: &WatchGrid,
+    ) -> Result<String> {
+        ensure!(
+            self.forward_streams,
+            "Este amigo não repassa transmissões agora."
+        );
+        let (&key, reception) = self
+            .receptions
+            .iter()
+            .find(|(key, reception)| {
+                key.stream == stream
+                    && reception.phase == WatchPhase::Watching
+                    && reception.via.is_none()
+            })
+            .ok_or_else(|| anyhow!(refusal_text(Refusal::NotStraight)))?;
+        let room = self
+            .room
+            .as_ref()
+            .ok_or_else(|| anyhow!("Entre em uma sala primeiro."))?;
+        let media = MediaEndpoint::current(room.is_lan())
+            .ok_or_else(|| anyhow!("O ponto de mídia ainda não abriu."))?;
+        let (Some(broadcaster), Some(viewer)) = (self.media_of(key.owner), self.media_of(from))
+        else {
+            return Err(anyhow!(refusal_text(Refusal::RelayedLeg)));
+        };
+        let pair = Pair::new(broadcaster, viewer);
+        let serving: Vec<_> = self
+            .forwarding
+            .values()
+            .map(|forwarded| forwarded.pair.clone())
+            .collect();
+        let now = Instant::now();
+        let seen = self
+            .report_seen
+            .iter()
+            .map(|(&id, &(_, at))| (id, at))
+            .collect();
+        network::planner_room(&room.members, &seen, now)
+            .can_forward(&media.id(), &pair, &serving)
+            .map_err(|refusal| anyhow!(refusal_text(refusal)))?;
+        let subscriber = watch
+            .subscriber(reception.request)
+            .ok_or_else(|| anyhow!(refusal_text(Refusal::NotStraight)))?;
+        let relay = subscriber.forward(media, self.host.log.clone())?;
+        let offer = relay.create_invite(crate::media::MAX_PEERS)?;
+        let owner = room.members.iter().find(|member| member.id == key.owner);
+        let code = Signal {
+            id: offer.token,
+            kind: Kind::Offer,
+            sdp: serde_json::to_string(&offer)?,
+            lan: room.is_lan(),
+            nick: owner.map(|member| member.nick.clone()),
+            title: owner
+                .and_then(|member| member.streams.iter().find(|item| item.id == stream))
+                .map(|item| item.title.clone()),
+        }
+        .encode()?;
+        self.forwarding.insert(
+            (from, request),
+            Forwarded {
+                key,
+                source: reception.request,
+                pair,
+                relay,
+                token: offer.token,
+            },
+        );
+        Ok(code)
+    }
+
+    /// Ends forwarding to friends that left or stopped watching, and every
+    /// relay whose source this app no longer gets straight.
+    fn prune_forwarding(&mut self) {
+        let members: HashSet<Uuid> = self
+            .room
+            .as_ref()
+            .map(|room| room.members.iter().map(|member| member.id).collect())
+            .unwrap_or_default();
+        let receptions = &self.receptions;
+        let mut ended = Vec::new();
+        self.forwarding.retain(|&(viewer, request), forwarded| {
+            let source = receptions.get(&forwarded.key).is_some_and(|reception| {
+                reception.request == forwarded.source
+                    && reception.phase == WatchPhase::Watching
+                    && reception.via.is_none()
+            });
+            let peer = forwarded
+                .relay
+                .peers_snapshot()
+                .into_iter()
+                .find(|peer| peer.token == forwarded.token);
+            let connected = peer.as_ref().is_some_and(|peer| {
+                !matches!(
+                    peer.conn_state(),
+                    ConnState::Failed | ConnState::Disconnected
+                )
+            });
+            let keep = source && connected && members.contains(&viewer);
+            if !keep {
+                if let Some(peer) = peer {
+                    forwarded.relay.remove_peer(peer.id);
+                }
+                ended.push((viewer, request, forwarded.key.stream, source));
+            }
+            keep
+        });
+        for (viewer, request, stream, source) in ended {
+            self.host.log.for_stream(stream).info(
+                "rede",
+                format_args!("Repasse para {} encerrado", self.nick_of(viewer)),
+            );
+            if !source {
+                let _ = self.relay(
+                    viewer,
+                    PeerMessage::Failed {
+                        stream,
+                        request,
+                        message: "O amigo parou de receber a transmissão.".into(),
+                    },
+                );
+            }
+        }
     }
 
     fn live(&self) -> Vec<Live> {
@@ -935,10 +1290,11 @@ impl Rooms {
         else {
             return;
         };
+        let via = reception.via;
         match event {
             WatchEvent::Answer { code, .. } if reception.phase == WatchPhase::Negotiating => {
                 match self.relay(
-                    key.owner,
+                    target(key, via),
                     PeerMessage::Answer {
                         stream: key.stream,
                         request: tile,
@@ -956,7 +1312,7 @@ impl Rooms {
             WatchEvent::Answer { .. } => {}
             WatchEvent::Left { retry, .. } => {
                 self.receptions.remove(&key);
-                self.unwatch(key, tile);
+                self.unwatch(key, tile, via);
                 self.dismissed.insert(key);
                 if retry {
                     if let Err(error) = self.watch_stream(watch, key) {
@@ -965,18 +1321,21 @@ impl Rooms {
                 }
             }
             WatchEvent::Failed(_) => {
+                if self.fall_back(ctx, watch, key, "a conexão de mídia caiu") {
+                    return;
+                }
                 if let Some(reception) = self.receptions.get_mut(&key) {
                     reception.phase = WatchPhase::Failed;
                 }
-                self.unwatch(key, tile);
+                self.unwatch(key, tile, via);
             }
             WatchEvent::Join { .. } => unreachable!(),
         }
     }
 
-    fn unwatch(&self, key: StreamKey, request: Uuid) {
+    fn unwatch(&self, key: StreamKey, request: Uuid, via: Option<Forwarder>) {
         let _ = self.relay(
-            key.owner,
+            target(key, via),
             PeerMessage::Unwatch {
                 stream: key.stream,
                 request,
@@ -991,15 +1350,18 @@ impl Rooms {
         key: StreamKey,
         message: String,
     ) {
+        if self.fall_back(ctx, watch, key, &message) {
+            return;
+        }
         if let Some(reception) = self.receptions.get_mut(&key) {
             reception.phase = WatchPhase::Failed;
-            let request = reception.request;
+            let (request, via) = (reception.request, reception.via);
             self.host
                 .log
                 .for_stream(key.stream)
                 .warn("recepção", &message);
             watch.fail_remote(ctx, request, message);
-            self.unwatch(key, request);
+            self.unwatch(key, request, via);
         }
     }
 
@@ -1055,6 +1417,12 @@ impl Rooms {
         status: &Status,
     ) {
         match message {
+            PeerMessage::Watch { stream, request }
+                if !status.broadcasts.iter().any(|item| item.id == stream)
+                    && self.receptions.keys().any(|key| key.stream == stream) =>
+            {
+                self.forward_to(from, stream, request, watch);
+            }
             PeerMessage::Watch { stream, request } => {
                 if self
                     .transmissions
@@ -1112,19 +1480,38 @@ impl Rooms {
                 request,
                 code,
             } => {
-                let key = StreamKey {
-                    owner: from,
-                    stream,
-                };
-                let Some(reception) = self.receptions.get_mut(&key) else {
+                let Some((&key, reception)) =
+                    self.receptions.iter_mut().find(|(key, reception)| {
+                        key.stream == stream
+                            && reception.request == request
+                            && target(**key, reception.via) == from
+                    })
+                else {
                     return;
                 };
-                if reception.request != request || reception.phase != WatchPhase::Waiting {
+                if reception.phase != WatchPhase::Waiting {
                     return;
                 }
                 match watch.accept_offer(ctx, request, &code, nick) {
                     Ok(()) => reception.phase = WatchPhase::Negotiating,
                     Err(error) => self.fail_watch(ctx, watch, key, error.to_string()),
+                }
+            }
+            PeerMessage::Answer {
+                stream,
+                request,
+                code,
+            } if self.forwarding.contains_key(&(from, request)) => {
+                let forwarded = &self.forwarding[&(from, request)];
+                if forwarded.key.stream == stream
+                    && let Ok(signal) = Signal::decode(&code, Kind::Answer)
+                    && let Some(peer) = forwarded
+                        .relay
+                        .peers_snapshot()
+                        .into_iter()
+                        .find(|peer| peer.token == forwarded.token)
+                {
+                    *peer.nick.lock().unwrap() = signal.nick;
                 }
             }
             PeerMessage::Answer {
@@ -1161,6 +1548,26 @@ impl Rooms {
                     }
                 });
             }
+            PeerMessage::Unwatch { stream, request }
+                if self
+                    .forwarding
+                    .get(&(from, request))
+                    .is_some_and(|forwarded| forwarded.key.stream == stream) =>
+            {
+                if let Some(forwarded) = self.forwarding.remove(&(from, request))
+                    && let Some(peer) = forwarded
+                        .relay
+                        .peers_snapshot()
+                        .into_iter()
+                        .find(|peer| peer.token == forwarded.token)
+                {
+                    forwarded.relay.remove_peer(peer.id);
+                }
+                self.host.log.for_stream(stream).info(
+                    "rede",
+                    format_args!("Repasse para {} encerrado", self.nick_of(from)),
+                );
+            }
             PeerMessage::Unwatch { stream, request } => {
                 if self
                     .transmissions
@@ -1175,14 +1582,22 @@ impl Rooms {
                 request,
                 message,
             } => {
-                let key = StreamKey {
-                    owner: from,
-                    stream,
+                let Some(key) = self
+                    .receptions
+                    .iter()
+                    .find(|(key, item)| {
+                        key.stream == stream
+                            && item.request == request
+                            && target(**key, item.via) == from
+                    })
+                    .map(|(key, _)| *key)
+                else {
+                    return;
                 };
                 if self
                     .receptions
                     .get(&key)
-                    .is_some_and(|item| item.request == request && item.phase != WatchPhase::Failed)
+                    .is_some_and(|item| item.phase != WatchPhase::Failed)
                 {
                     let message = message
                         .chars()
@@ -2027,6 +2442,24 @@ impl Rooms {
     }
 }
 
+/// The member a reception's messages go to: the friend forwarding it, or
+/// the broadcaster.
+fn target(key: StreamKey, via: Option<Forwarder>) -> Uuid {
+    via.map_or(key.owner, |via| via.member)
+}
+
+/// Why a friend does not forward, as the viewer's log shows it.
+fn refusal_text(refusal: Refusal) -> &'static str {
+    match refusal {
+        Refusal::NotAThirdFriend => "Pedido de repasse inválido.",
+        Refusal::NotForwarding => "Este amigo não repassa transmissões agora.",
+        Refusal::RelayedLeg => "Este amigo não tem conexão direta com as duas pontas.",
+        Refusal::NotStraight => "Este amigo não recebe essa transmissão direto.",
+        Refusal::NoCopyLeft => "Este amigo já repassa o máximo de cópias.",
+        Refusal::NotEnoughUpload => "Falta upload a este amigo para mais uma cópia.",
+    }
+}
+
 /// What this app's encoders put out, summed; `None` when not broadcasting.
 fn broadcast_kbps(status: &Status) -> Option<u32> {
     let rates: Vec<u32> = status
@@ -2066,7 +2499,7 @@ fn watching_report(
             None => watching.push(WatchReport {
                 broadcaster,
                 rate_kbps: rate,
-                forwarder: reception.via,
+                forwarder: reception.via.map(|via| via.media),
             }),
         }
     }
