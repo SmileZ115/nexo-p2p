@@ -14,7 +14,8 @@ use janjinha_core::{
     quality::{Adaptive, Signals},
     route::Route,
     simulcast::{
-        Allocator, LOW_MAX_KBPS, LowEncoder, Track, TrackSwitch, ViewerReport, low_controller,
+        Allocator, LOW_MAX_KBPS, LowBlocked, LowEncoder, LowGate, TopEncoder, Track, TrackSwitch,
+        ViewerReport, low_controller,
     },
 };
 
@@ -748,4 +749,203 @@ fn a_late_frame_of_a_replaced_group_is_not_sent() {
 
     assert_eq!(switch.admit(Track::Top, 7, false), None);
     assert_eq!(switch.admit(Track::Top, 8, false), Some(2));
+}
+
+fn preset(id: &str) -> Preset {
+    PRESETS
+        .iter()
+        .copied()
+        .find(|preset| preset.id == id)
+        .expect("preset")
+}
+
+/// A 1080p60 broadcast whose top encoder keeps up with a 60 fps source.
+fn healthy_top() -> TopEncoder {
+    TopEncoder {
+        nominal: preset("1080p60"),
+        rung: 0,
+        fps_capped: false,
+        capture_fps: Some(60),
+        encoded_fps: Some(60),
+        target_fps: 60,
+    }
+}
+
+/// The top encoder makes `encoded_fps` of the 60 frames the source delivers.
+fn top_behind_at(encoded_fps: u32) -> TopEncoder {
+    TopEncoder {
+        encoded_fps: Some(encoded_fps),
+        ..healthy_top()
+    }
+}
+
+/// The monitor checks the gate once a second while `top` holds; returns
+/// the seconds at which it blocked the low encoder (which then stops).
+fn blocked_seconds(
+    gate: &mut LowGate,
+    now: &mut Instant,
+    running: &mut bool,
+    seconds: u64,
+    top: TopEncoder,
+) -> Vec<u64> {
+    let mut blocked = Vec::new();
+    for second in 1..=seconds {
+        *now += Duration::from_secs(1);
+        let verdict = gate.check(*now, top, *running);
+        if verdict.is_some() {
+            blocked.push(second);
+        }
+        *running = verdict.is_none();
+    }
+    blocked
+}
+
+#[test]
+fn the_low_encoder_runs_beside_a_top_encoder_with_frames_to_spare() {
+    let mut gate = LowGate::default();
+
+    assert_eq!(gate.check(Instant::now(), healthy_top(), false), None);
+    // 720p60 on top still leaves room for a 540p60 low track.
+    let top = TopEncoder {
+        rung: 1,
+        ..healthy_top()
+    };
+    assert_eq!(gate.check(Instant::now(), top, true), None);
+}
+
+#[test]
+fn no_low_track_while_the_top_is_no_bigger_than_the_low_one() {
+    let mut gate = LowGate::default();
+    let at_540p = TopEncoder {
+        rung: 2,
+        ..healthy_top()
+    };
+    let small_broadcast = TopEncoder {
+        nominal: preset("720p30"),
+        rung: 0,
+        target_fps: 30,
+        capture_fps: Some(30),
+        encoded_fps: Some(30),
+        ..healthy_top()
+    };
+    let now = Instant::now();
+
+    assert_eq!(
+        gate.check(now, at_540p, false),
+        Some(LowBlocked::TopTooSmall)
+    );
+    assert_eq!(
+        gate.check(now, at_540p, true),
+        Some(LowBlocked::TopTooSmall)
+    );
+    // 720p on top is still bigger than the low track's 540p.
+    assert_eq!(gate.check(now, small_broadcast, false), None);
+    let tiny = TopEncoder {
+        rung: 2,
+        ..small_broadcast
+    };
+    assert_eq!(gate.check(now, tiny, false), Some(LowBlocked::TopTooSmall));
+}
+
+#[test]
+fn no_low_encoder_starts_while_the_top_encoder_is_behind_or_held_at_30_fps() {
+    let mut gate = LowGate::default();
+    let capped = TopEncoder {
+        fps_capped: true,
+        target_fps: 30,
+        encoded_fps: Some(30),
+        ..healthy_top()
+    };
+    let now = Instant::now();
+
+    assert_eq!(
+        gate.check(now, top_behind_at(50), false),
+        Some(LowBlocked::TopBehind)
+    );
+    assert_eq!(gate.check(now, capped, false), Some(LowBlocked::TopCapped));
+    assert_eq!(gate.check(now, capped, true), Some(LowBlocked::TopCapped));
+}
+
+#[test]
+fn a_source_that_delivers_fewer_frames_is_not_a_busy_encoder() {
+    // A game running at 45 fps, or a still screen: the encoder keeps up with
+    // every frame it is given.
+    let mut gate = LowGate::default();
+    let game = TopEncoder {
+        capture_fps: Some(45),
+        encoded_fps: Some(45),
+        ..healthy_top()
+    };
+    let still = TopEncoder {
+        capture_fps: Some(2),
+        encoded_fps: None,
+        ..healthy_top()
+    };
+
+    assert_eq!(gate.check(Instant::now(), game, false), None);
+    assert_eq!(gate.check(Instant::now(), still, false), None);
+}
+
+#[test]
+fn a_moment_behind_does_not_stop_the_low_encoder() {
+    let mut gate = LowGate::default();
+    let (mut now, mut running) = (Instant::now(), true);
+
+    let blocked = blocked_seconds(&mut gate, &mut now, &mut running, 3, top_behind_at(50));
+    assert!(blocked.is_empty(), "blocked at {blocked:?} s");
+    let blocked = blocked_seconds(&mut gate, &mut now, &mut running, 60, healthy_top());
+    assert!(blocked.is_empty(), "blocked at {blocked:?} s");
+}
+
+#[test]
+fn a_low_encoder_that_leaves_the_top_behind_stops_and_waits_longer_each_time() {
+    let mut gate = LowGate::default();
+    let (mut now, mut running) = (Instant::now(), true);
+
+    // The second encoder leaves the top encoder short of frames: it stops
+    // once the top has been behind for 4 s, and nothing starts it again for
+    // 2 minutes (the top recovers 5 s after it stopped).
+    let blocked = blocked_seconds(&mut gate, &mut now, &mut running, 10, top_behind_at(50));
+    assert_eq!(blocked.first(), Some(&5), "blocked at {blocked:?} s");
+    assert!(!running);
+    let first_wait = blocked_seconds(&mut gate, &mut now, &mut running, 600, healthy_top());
+    assert_eq!(first_wait.len(), 120 - 6, "waited {} s", first_wait.len());
+    assert!(running);
+
+    // It does it again: the next wait is twice as long.
+    blocked_seconds(&mut gate, &mut now, &mut running, 10, top_behind_at(50));
+    assert!(!running);
+    let second_wait = blocked_seconds(&mut gate, &mut now, &mut running, 600, healthy_top());
+    assert_eq!(second_wait.len(), 240 - 6, "waited {} s", second_wait.len());
+}
+
+#[test]
+fn a_low_encoder_that_then_ran_10_minutes_without_trouble_waits_2_minutes_again() {
+    let mut gate = LowGate::default();
+    let (mut now, mut running) = (Instant::now(), true);
+    blocked_seconds(&mut gate, &mut now, &mut running, 10, top_behind_at(50));
+    blocked_seconds(&mut gate, &mut now, &mut running, 1_000, healthy_top());
+    assert!(running);
+
+    blocked_seconds(&mut gate, &mut now, &mut running, 10, top_behind_at(50));
+    let wait = blocked_seconds(&mut gate, &mut now, &mut running, 600, healthy_top());
+
+    assert_eq!(wait.len(), 120 - 6, "waited {} s", wait.len());
+}
+
+#[test]
+fn a_low_encoder_that_fails_to_start_waits_before_the_next_try() {
+    let mut gate = LowGate::default();
+    let now = Instant::now();
+
+    gate.failed(now);
+
+    assert_eq!(
+        gate.check(now + Duration::from_secs(119), healthy_top(), false),
+        Some(LowBlocked::Waiting)
+    );
+    assert_eq!(
+        gate.check(now + Duration::from_secs(120), healthy_top(), false),
+        None
+    );
 }

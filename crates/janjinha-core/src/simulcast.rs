@@ -13,16 +13,18 @@
 //! every telemetry message and [`Allocator::leave`] when a viewer goes;
 //! whenever [`Allocator::track`] of a viewer changes (after a report or
 //! after the low track starts or stops), it asks that track's keyframe
-//! pacer for a keyframe and moves the viewer at it. Each encoder's monitor
-//! takes its loss from [`Allocator::track_loss`], and the sender starts or
-//! stops the low encoder when [`Allocator::low_encoder`] says so.
+//! pacer for a keyframe and moves the viewer at it ([`TrackSwitch`]). Each
+//! encoder's monitor takes its loss from [`Allocator::track_loss`], and the
+//! sender starts or stops the low encoder when [`Allocator::low_encoder`]
+//! says so and [`LowGate`] lets it: never beside a struggling top encoder.
 
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
 
 use crate::delivery::broadcast_loss;
-use crate::quality::{Adaptive, Quality};
+use crate::preset::Preset;
+use crate::quality::{Adaptive, Quality, smaller_profile};
 use crate::route::Route;
 
 /// A viewer losing up to this share of the top track's frames still carries
@@ -80,6 +82,21 @@ pub const LOW_MAX_KBPS: u32 = 2_500;
 /// Bitrate the low encoder starts at when no viewer's path was measured:
 /// what promotes the ladder into 540p60.
 const LOW_START_KBPS: u32 = 1_400;
+
+/// How long the top encoder may fall behind its source while the low
+/// encoder runs before the low encoder stops: two monitor samples, so one
+/// slow second (a scene change, a game loading) does not stop it.
+const LOW_MAY_SLOW_TOP_FOR: Duration = Duration::from_secs(4);
+
+/// After the low encoder left the top behind, or failed to start, it is
+/// not started again for this long, doubling with each further failure up
+/// to 8x (16 min), as the quality ladder waits before retrying a rung the
+/// encoder could not sustain.
+const LOW_RETRY_AFTER: Duration = Duration::from_secs(120);
+const LOW_RETRY_MAX_DOUBLINGS: u32 = 3;
+/// A failure is forgotten once this long passed after its wait ended
+/// without another.
+const LOW_FAILURES_FORGOTTEN_AFTER: Duration = Duration::from_secs(600);
 
 /// One of the two renditions of a simulcast broadcast.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -339,6 +356,135 @@ pub fn low_controller(upload_kbps: Option<u32>, start_kbps: u32, now: Instant) -
     Adaptive::new(Quality::Auto { upload_kbps }, LOW_MAX_KBPS, now)
         .with_top_rung(LOW_TOP_RUNG)
         .starting_at(start_kbps)
+}
+
+/// How the top track's encoder is doing, as the broadcast's monitor sees it.
+#[derive(Clone, Copy)]
+pub struct TopEncoder {
+    /// The broadcast's full profile: the top track's rung 0.
+    pub nominal: Preset,
+    /// Rung the top track is encoded at (`Adaptive::step`).
+    pub rung: usize,
+    /// The top's ladder holds every rung at 30 fps (`Adaptive::fps_capped`).
+    pub fps_capped: bool,
+    /// Frames per second the source delivered, if measured.
+    pub capture_fps: Option<u32>,
+    /// Frames per second out of the top encoder; `None` while the source is
+    /// idle.
+    pub encoded_fps: Option<u32>,
+    /// Frame rate of the rung being encoded.
+    pub target_fps: u32,
+}
+
+impl TopEncoder {
+    /// Whether the top track is larger than the low track can ever be: at
+    /// 540p60 or below the low track would be the same picture, encoded
+    /// twice.
+    fn above_low_track(&self) -> bool {
+        let pixels = |preset: Preset| u64::from(preset.width) * u64::from(preset.height);
+        pixels(smaller_profile(self.nominal, self.rung))
+            > pixels(smaller_profile(self.nominal, LOW_TOP_RUNG))
+    }
+
+    /// Whether the encoder loses frames the source delivered, with the
+    /// quality ladder's tolerance. A source that delivers fewer frames (a
+    /// game at 45 fps, a still screen) is not a busy encoder.
+    fn behind(&self) -> bool {
+        let tolerance = (self.target_fps / 15).max(2);
+        let source = self
+            .capture_fps
+            .map_or(self.target_fps, |fps| fps.min(self.target_fps));
+        self.encoded_fps
+            .is_some_and(|encoded| encoded + tolerance < source)
+    }
+}
+
+/// Why the low track's encoder may not run now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LowBlocked {
+    /// The top track is at 540p60 or below: the low one would be as big.
+    TopTooSmall,
+    /// The top encoder is held at 30 fps: it has no frames to spare.
+    TopCapped,
+    /// The top encoder loses frames the source delivers.
+    TopBehind,
+    /// The low encoder recently left the top behind or failed to start.
+    Waiting,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LowFailure {
+    failures: u32,
+    at: Instant,
+    wait: Duration,
+}
+
+/// Decides whether the low track's encoder may run beside the top one. A
+/// second encoder costs the machine what the top encoder may need: it never
+/// starts while the top one is struggling, and one that leaves the top
+/// behind stops and waits before the next try. Viewers that want the low
+/// track meanwhile stay on the top one and count for its controller.
+#[derive(Clone, Debug, Default)]
+pub struct LowGate {
+    /// Since when the top has been behind while the low encoder runs.
+    top_behind_since: Option<Instant>,
+    failure: Option<LowFailure>,
+}
+
+impl LowGate {
+    /// Whether the low encoder may run at `now`, `running` or not: `None`
+    /// if so, else why not (stop it if it runs).
+    pub fn check(&mut self, now: Instant, top: TopEncoder, running: bool) -> Option<LowBlocked> {
+        if !top.above_low_track() {
+            self.top_behind_since = None;
+            return Some(LowBlocked::TopTooSmall);
+        }
+        if top.fps_capped {
+            self.top_behind_since = None;
+            return Some(LowBlocked::TopCapped);
+        }
+        if !running {
+            self.top_behind_since = None;
+            if top.behind() {
+                return Some(LowBlocked::TopBehind);
+            }
+            let waiting = self
+                .failure
+                .is_some_and(|failure| now < failure.at + failure.wait);
+            return waiting.then_some(LowBlocked::Waiting);
+        }
+        if !top.behind() {
+            self.top_behind_since = None;
+            return None;
+        }
+        let since = *self.top_behind_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < LOW_MAY_SLOW_TOP_FOR {
+            return None;
+        }
+        self.top_behind_since = None;
+        self.failed(now);
+        Some(LowBlocked::TopBehind)
+    }
+
+    /// The low encoder failed (to start, or by leaving the top behind):
+    /// wait before the next try, longer after each recent failure.
+    pub fn failed(&mut self, now: Instant) {
+        let failures = match self.failure {
+            Some(last)
+                if now.saturating_duration_since(last.at)
+                    < last.wait + LOW_FAILURES_FORGOTTEN_AFTER =>
+            {
+                last.failures + 1
+            }
+            _ => 1,
+        };
+        let doublings = (failures - 1).min(LOW_RETRY_MAX_DOUBLINGS);
+        self.failure = Some(LowFailure {
+            failures,
+            at: now,
+            wait: LOW_RETRY_AFTER * (1 << doublings),
+        });
+    }
 }
 
 /// What a viewer's path carries according to one report. A path that loses
