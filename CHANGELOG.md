@@ -1,5 +1,12 @@
 # Changelog
 
+## Janjinha 0.22.15
+
+- **A live não cai mais quando a troca de codec encontra um encoder que recusa o vídeo (`src/media.rs`):** em algumas placas (visto numa Radeon RX 460) o encoder AMF inicia, mas recusa o formato do vídeo quando ele chega. No começo da transmissão isso já tinha saída (a live começava pelo Media Foundation), mas na troca ao vivo, quando entrava um espectador que não decodifica H.265, a transmissão ligava o `amfh264enc`, todo quadro voltava `not-negotiated` e a captura parava em ~1 s (`Falha na captura (Windows · DXGI) · Internal data stream error`), a cada nova live. Agora o encoder novo recebe o formato do vídeo antes de substituir o atual; se recusar, a transmissão continua no encoder em uso e a troca tenta o próximo (`mfh264enc`). Cada encoder recusado gera uma linha `[vídeo]` `Não foi possível iniciar … · … recusou o vídeo …`.
+- **A trilha baixa (simulcast) começa pelo encoder que a trilha alta usa:** na mesma placa ela tentava sempre o AMF primeiro e falhava a cada início, sem passar para o Media Foundation.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.14
 
 - **Amigos repassam a transmissão para quem ficou no relay (`janjinha-core::forwarding`, `src/desktop/rooms.rs`, `src/moq.rs`):** quando o hole punching entre dois amigos falha, o espectador ficava no relay (0,02–0,7 Mb/s, RTT de 3–20 s, `480×270` travando a cada 10–20 s) enquanto os pares diretos recebiam 5–7 Mb/s em `1080p60`. Agora, depois de 10 s no relay, o espectador passa a receber a transmissão através de um amigo que tem conexão direta com as duas pontas e já a assiste direto. O amigo repassa os mesmos quadros, sem recodificar, e os pedidos de keyframe sobem para quem transmite.
