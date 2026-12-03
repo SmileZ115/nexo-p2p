@@ -497,11 +497,7 @@ impl Broadcast {
         for codec in candidates.iter().copied().filter(|codec| codec.is_gpu()) {
             let profile = preset(&capture, codec);
             for encoder in hardware_encoders(codec.format(), profile) {
-                let factory = encoder
-                    .split_ascii_whitespace()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned();
+                let factory = factory_of(&encoder).to_owned();
                 match open(&capture, codec, profile, Some(encoder)) {
                     Ok(broadcast) => {
                         accelerated = Some(broadcast);
@@ -1217,10 +1213,18 @@ impl Broadcast {
         // Its first keyframe moves the viewers waiting for it.
         self.publisher.low_starting();
         let frame_rate = (self.d3d_capture || preset.fps < self.nominal.fps).then_some(preset.fps);
-        // The top track's codec, which every viewer decodes (`CodecSwitch`).
+        // The top track's codec, which every viewer decodes (`CodecSwitch`),
+        // and its encoder first, known to take this machine's frames: a low
+        // track encoder that refuses them fails only after `LowBranch::start`
+        // returned, so the loop below would never move on to the next one.
+        let running = self
+            .pipeline
+            .by_name("video_encoder")
+            .and_then(|encoder| encoder.factory())
+            .map(|factory| factory.name());
         let started = encoder_fragments(self.codec, preset, self.threads).and_then(|encoders| {
             let mut failure = None;
-            for encoder in encoders {
+            for encoder in running_first(encoders, running.as_deref()) {
                 match LowBranch::start(
                     &self.pipeline,
                     self.codec,
@@ -1429,7 +1433,18 @@ impl Broadcast {
                     self.adaptive.set_format(codec.format());
                     return Ok(());
                 }
-                Err(error) => failure = Some(error),
+                Err(error) => {
+                    // The next encoder may take over: only this line would
+                    // say why this one did not.
+                    self.log.warn(
+                        "vídeo",
+                        format_args!(
+                            "Não foi possível iniciar {} · {error:#}",
+                            factory_of(&encoder)
+                        ),
+                    );
+                    failure = Some(error);
+                }
             }
         }
         Err(failure.unwrap_or_else(|| anyhow!("Codificador {} indisponível.", codec.label())))
@@ -1864,6 +1879,21 @@ impl LowBranch {
     }
 }
 
+/// The element factory an encoder fragment starts with, such as
+/// `amfh264enc`.
+fn factory_of(encoder: &str) -> &str {
+    encoder.split_ascii_whitespace().next().unwrap_or_default()
+}
+
+/// `encoders` (fragments as [`encoder_fragments`] gives them) with the ones
+/// made by `factory` first, keeping their order otherwise.
+fn running_first(mut encoders: Vec<String>, factory: Option<&str>) -> Vec<String> {
+    if let Some(factory) = factory {
+        encoders.sort_by_key(|encoder| factory_of(encoder) != factory);
+    }
+    encoders
+}
+
 /// The encoders that can encode `codec` at `preset`, in the order to try
 /// them: this machine's hardware encoders for a GPU codec.
 fn encoder_fragments(codec: Codec, preset: Preset, threads: usize) -> Result<Vec<String>> {
@@ -1893,24 +1923,15 @@ fn encoder_input(codec: Codec, d3d_capture: bool) -> &'static str {
 /// (the encoder queue upstream drops what piles up): a frame reaching the
 /// running encoder while it shuts down would get FLUSHING back, and a live
 /// source pauses for good on FLUSHING, without an error. A new encoder
-/// starts with a keyframe. It is started before the running one is touched,
-/// so one that cannot start (a GPU out of encoder sessions) leaves the
-/// stream as it was.
+/// starts with a keyframe. It is started, and given the stream's format,
+/// before the running one is touched, so one that cannot start (a GPU out of
+/// encoder sessions) or refuses the format leaves the stream as it was.
 fn swap_encoder(
     pipeline: &gst::Pipeline,
     codec: Codec,
     d3d_capture: bool,
     encoder: &str,
 ) -> Result<()> {
-    let chain = gst::parse::bin_from_description(
-        &format!("{}{encoder}", encoder_input(codec, d3d_capture)),
-        true,
-    )
-    .with_context(|| format!("Falha ao preparar o codificador {}.", codec.label()))?;
-    if let Err(error) = chain.set_state(gst::State::Playing) {
-        let _ = chain.set_state(gst::State::Null);
-        return Err(error).with_context(|| format!("O codificador {} não iniciou.", codec.label()));
-    }
     let scaled = pipeline
         .by_name("main_size")
         .and_then(|size| size.static_pad("src"))
@@ -1919,6 +1940,19 @@ fn swap_encoder(
         .by_name("video")
         .and_then(|tee| tee.static_pad("sink"))
         .context("Vídeo indisponível.")?;
+    let chain = gst::parse::bin_from_description(
+        &format!("{}{encoder}", encoder_input(codec, d3d_capture)),
+        true,
+    )
+    .with_context(|| format!("Falha ao preparar o codificador {}.", codec.label()))?;
+    if let Err(error) = chain
+        .set_state(gst::State::Playing)
+        .map_err(anyhow::Error::from)
+        .and_then(|_| takes_the_stream(&chain, &scaled))
+    {
+        let _ = chain.set_state(gst::State::Null);
+        return Err(error).with_context(|| format!("O codificador {} não iniciou.", codec.label()));
+    }
     let mut running = Vec::new();
     let mut next = scaled.peer();
     while let Some(pad) = next.filter(|pad| *pad != encoded) {
@@ -1964,6 +1998,39 @@ fn swap_encoder(
     })();
     scaled.remove_probe(hold);
     swapped
+}
+
+/// Whether `chain`, an encoder chain started outside the pipeline, takes
+/// the frames `scaled` carries: their format goes in as the stream would
+/// bring it, and the chain's encoder must accept it. A hardware encoder
+/// opens its session only when the format arrives, and AMF on some GPUs (a
+/// Radeon RX 460) refuses it there; linked in, it would answer every frame
+/// "not-negotiated", and the live capture stops for good on that.
+fn takes_the_stream(chain: &gst::Bin, scaled: &gst::Pad) -> Result<()> {
+    // Nothing has flowed yet: there is no format to try.
+    let Some(caps) = scaled.current_caps() else {
+        return Ok(());
+    };
+    let input = chain
+        .static_pad("sink")
+        .context("Entrada do codificador indisponível.")?;
+    let encoder = chain
+        .by_name("video_encoder")
+        .context("Codificador indisponível.")?;
+    // No queue comes before the encoder: each element hands the format on
+    // before `send_event` returns.
+    input.send_event(gst::event::StreamStart::new("janjinha-encoder-check"));
+    input.send_event(gst::event::Caps::new(&caps));
+    ensure!(
+        encoder
+            .static_pad("sink")
+            .is_some_and(|pad| pad.has_current_caps()),
+        "{} recusou o vídeo {caps}",
+        encoder
+            .factory()
+            .map_or_else(|| encoder.name(), |factory| factory.name()),
+    );
+    Ok(())
 }
 
 /// The format of an encoded stream with `caps`.
@@ -2727,6 +2794,74 @@ pub(crate) mod tests {
             live.count(VideoFormat::H264) >= before + 30,
             "the stream stopped after a failed swap"
         );
+        Ok(())
+    }
+
+    /// The low track tries first the encoder the top track runs, the one
+    /// known to take this machine's frames: on a Radeon RX 460 the top track
+    /// runs on Media Foundation because AMF refuses the format, and the low
+    /// track, trying AMF first, failed every time it started.
+    #[test]
+    fn the_low_track_tries_the_encoder_the_top_track_runs_first() {
+        let amf = "amfh265enc name=video_encoder bitrate=1000".to_owned();
+        let mf = "mfh265enc name=video_encoder bitrate=1000".to_owned();
+        let encoders = vec![amf.clone(), mf.clone()];
+        assert_eq!(
+            running_first(encoders.clone(), Some("mfh265enc")),
+            [mf.clone(), amf.clone()]
+        );
+        assert_eq!(running_first(encoders.clone(), Some("amfh265enc")), encoders);
+        assert_eq!(running_first(encoders.clone(), Some("vp8enc")), encoders);
+        assert_eq!(running_first(encoders.clone(), None), encoders);
+    }
+
+    /// An encoder that starts but refuses the stream's format when it
+    /// arrives must not cost the stream its video either: AMF on a Radeon
+    /// RX 460 opens its session only then, and linked in, it answered every
+    /// frame "not-negotiated" and the live capture stopped for good.
+    #[test]
+    fn an_encoder_that_refuses_the_stream_leaves_the_running_one_in_place() -> Result<()> {
+        gst::init()?;
+        if gst::ElementFactory::find("vp8enc").is_none() {
+            eprintln!("skipping: no vp8enc");
+            return Ok(());
+        }
+        let preset = PRESETS[0];
+        // libvpx refuses a quantizer range that ends below its start, but
+        // only once the format arrives.
+        let refusing = format!(
+            "{} min-quantizer=60 max-quantizer=10",
+            vp8_encoder(preset, 2)
+        );
+        for d3d in [false, true] {
+            if d3d && !d3d11_test_source() {
+                continue;
+            }
+            let running = TestEncoder {
+                codec: Codec::Vp8,
+                pipeline: vp8_encoder(preset, 2),
+                d3d,
+            };
+            let live = LiveEncoding::start(&running, preset)?;
+            live.wait_for(VideoFormat::Vp8, 10);
+            let kept = live.pipeline.by_name("video_encoder");
+            let swapped = swap_encoder(&live.pipeline, Codec::Vp8, d3d, &refusing);
+            let before = live.count(VideoFormat::Vp8);
+            live.wait_for(VideoFormat::Vp8, before + 30);
+            let after = live.count(VideoFormat::Vp8) - before;
+            let encoder = live.pipeline.by_name("video_encoder");
+            let stopped = live.stop();
+            assert!(
+                swapped.is_err(),
+                "d3d={d3d}: the swap claims an encoder that refuses the stream"
+            );
+            assert!(
+                after >= 30,
+                "d3d={d3d}: the stream stopped after the swap ({after} frames): {stopped:?}"
+            );
+            assert_eq!(encoder, kept, "d3d={d3d}: the running encoder was replaced");
+            stopped?;
+        }
         Ok(())
     }
 
