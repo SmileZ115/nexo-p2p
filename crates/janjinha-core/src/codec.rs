@@ -1,5 +1,7 @@
 //! Which video encoder a broadcast runs, decided without touching GStreamer.
 
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 /// The encoder the user picked in the settings.
@@ -170,6 +172,102 @@ pub fn negotiate<'a>(
     candidates
         .iter()
         .copied()
-        .find(|codec| viewers.iter().all(|decodes| decodes.contains(&codec.format())))
+        .find(|codec| {
+            viewers
+                .iter()
+                .all(|decodes| decodes.contains(&codec.format()))
+        })
         .or_else(|| candidates.last().copied())
+}
+
+/// How long a more efficient codec must stay every viewer's choice before a
+/// running broadcast moves back to it.
+pub const UPGRADE_DELAY: Duration = Duration::from_secs(10);
+
+/// When a running broadcast changes codec, as viewers join and leave. A
+/// viewer that cannot decode the current codec gets a switch at once; a more
+/// efficient codec comes back only after being every viewer's choice for
+/// `UPGRADE_DELAY`, so a burst of joins and leaves costs one switch, not one
+/// each. A codec whose encoder failed to start is not tried again.
+#[derive(Clone, Debug)]
+pub struct CodecSwitch {
+    candidates: Vec<VideoCodec>,
+    current: VideoCodec,
+    /// The more efficient codec every viewer decodes, and since when.
+    better: Option<(VideoCodec, Instant)>,
+}
+
+impl CodecSwitch {
+    /// A broadcast running `current`, which may switch to any of
+    /// `candidates` (best first, as `candidates` gives them).
+    pub fn new(candidates: Vec<VideoCodec>, current: VideoCodec) -> Self {
+        Self {
+            candidates,
+            current,
+            better: None,
+        }
+    }
+
+    pub fn current(&self) -> VideoCodec {
+        self.current
+    }
+
+    /// The codec an invite names: what a viewer that does not say what it
+    /// decodes would get. Such a viewer (0.22.12 and older) builds one
+    /// decoder, for that codec, and never changes it.
+    pub fn offered(&self) -> Option<VideoCodec> {
+        negotiate(&self.candidates, [None])
+    }
+
+    /// The codec to switch to now, if any. Each viewer is the formats it
+    /// said it decodes, `None` for one that did not say (as in `negotiate`).
+    pub fn decide<'a>(
+        &mut self,
+        now: Instant,
+        viewers: impl IntoIterator<Item = Option<&'a [VideoFormat]>>,
+    ) -> Option<VideoCodec> {
+        let viewers: Vec<&[VideoFormat]> = viewers
+            .into_iter()
+            .map(|decodes| decodes.unwrap_or(OLDER_VIEWER_DECODES))
+            .collect();
+        let best = negotiate(
+            &self.candidates,
+            viewers.iter().map(|&decodes| Some(decodes)),
+        )?;
+        if best == self.current {
+            self.better = None;
+            return None;
+        }
+        let everyone_watches = self.candidates.contains(&self.current)
+            && viewers
+                .iter()
+                .all(|decodes| decodes.contains(&self.current.format()));
+        if !everyone_watches {
+            self.better = None;
+            return Some(best);
+        }
+        match self.better {
+            Some((codec, since)) if codec == best => {
+                (now.duration_since(since) >= UPGRADE_DELAY).then_some(best)
+            }
+            _ => {
+                self.better = Some((best, now));
+                None
+            }
+        }
+    }
+
+    /// The broadcast now runs `codec`.
+    pub fn switched(&mut self, codec: VideoCodec) {
+        self.current = codec;
+        self.better = None;
+    }
+
+    /// The encoder of `codec` failed to start: never pick it again.
+    pub fn failed(&mut self, codec: VideoCodec) {
+        self.candidates.retain(|&candidate| candidate != codec);
+        if self.better.is_some_and(|(better, _)| better == codec) {
+            self.better = None;
+        }
+    }
 }
