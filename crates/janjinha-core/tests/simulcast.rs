@@ -13,7 +13,9 @@ use janjinha_core::{
     preset::{PRESETS, Preset},
     quality::{Adaptive, Signals},
     route::Route,
-    simulcast::{Allocator, LOW_MAX_KBPS, LowEncoder, Track, ViewerReport, low_controller},
+    simulcast::{
+        Allocator, LOW_MAX_KBPS, LowEncoder, Track, TrackSwitch, ViewerReport, low_controller,
+    },
 };
 
 /// Bitrate of the top track in these rooms: 1080p60 at Internet slow-start.
@@ -631,4 +633,119 @@ fn the_network_never_takes_the_low_tracks_60_fps() {
     }
 
     assert_eq!(low.rung(), (480, 270, 60));
+}
+
+/// One frame of a simulcast broadcast as the sender pushes it: its track,
+/// its group at the source (both tracks draw from one counter) and whether
+/// it is a keyframe.
+type Pushed = (Track, u64, bool);
+
+/// Both tracks as the sender pushes them, interleaved: a GOP of three
+/// frames per track, the low track's groups numbered between the top's.
+fn interleaved(gops: u64) -> Vec<Pushed> {
+    let mut frames = Vec::new();
+    for gop in 0..gops {
+        for (track, group) in [(Track::Top, 2 * gop + 1), (Track::Low, 2 * gop + 2)] {
+            for frame in 0..3 {
+                frames.push((track, group, frame == 0));
+            }
+        }
+    }
+    frames
+}
+
+/// What one viewer is sent of `frames`: each frame's track and the group it
+/// gets it in.
+fn sent(switch: &mut TrackSwitch, frames: &[Pushed]) -> Vec<(Track, u64)> {
+    frames
+        .iter()
+        .filter_map(|&(track, group, keyframe)| {
+            switch
+                .admit(track, group, keyframe)
+                .map(|group| (track, group))
+        })
+        .collect()
+}
+
+#[test]
+fn a_viewer_is_sent_only_its_tracks_frames_in_consecutive_groups() {
+    let mut switch = TrackSwitch::default();
+
+    let got = sent(&mut switch, &interleaved(3));
+
+    // The low track's groups sit between the top's at the source; the
+    // viewer still sees 1, 2, 3: a gap would look like a lost GOP.
+    let expected: Vec<(Track, u64)> = [1, 2, 3]
+        .into_iter()
+        .flat_map(|group| [(Track::Top, group); 3])
+        .collect();
+    assert_eq!(got, expected);
+}
+
+#[test]
+fn a_viewer_changes_track_at_the_next_keyframe_of_the_new_track() {
+    let mut switch = TrackSwitch::default();
+    let frames = interleaved(3);
+    let (first_gop, rest) = frames.split_at(4); // top's GOP and the low keyframe
+    assert_eq!(sent(&mut switch, first_gop).len(), 3);
+
+    // Moved down in the middle of the low track's GOP: its deltas cannot be
+    // decoded without their keyframe, so the top track flows until the low
+    // track's next keyframe.
+    assert!(switch.want(Track::Low));
+    assert!(!switch.want(Track::Low), "already moving there");
+    let got = sent(&mut switch, rest);
+
+    assert_eq!(switch.current(), Track::Low);
+    assert_eq!(
+        got,
+        [
+            (Track::Top, 2),
+            (Track::Top, 2),
+            (Track::Top, 2),
+            (Track::Low, 3),
+            (Track::Low, 3),
+            (Track::Low, 3),
+            (Track::Low, 4),
+            (Track::Low, 4),
+            (Track::Low, 4),
+        ]
+    );
+}
+
+#[test]
+fn group_numbers_keep_rising_across_moves_both_ways() {
+    let mut switch = TrackSwitch::default();
+    let frames = interleaved(6);
+    let mut got = Vec::new();
+    for (index, gops) in frames.chunks(6).enumerate() {
+        switch.want(if index % 2 == 0 {
+            Track::Low
+        } else {
+            Track::Top
+        });
+        got.extend(sent(&mut switch, gops));
+    }
+
+    let groups: Vec<u64> = got.iter().map(|&(_, group)| group).collect();
+    assert_eq!(groups.first(), Some(&1));
+    assert!(
+        groups
+            .windows(2)
+            .all(|pair| pair[1] == pair[0] || pair[1] == pair[0] + 1),
+        "{got:?}"
+    );
+    let moves = got.windows(2).filter(|pair| pair[0].0 != pair[1].0).count();
+    assert_eq!(moves, 6, "{got:?}");
+}
+
+#[test]
+fn a_late_frame_of_a_replaced_group_is_not_sent() {
+    // A forwarded broadcast's frames can arrive out of order across groups.
+    let mut switch = TrackSwitch::default();
+    assert_eq!(switch.admit(Track::Top, 7, true), Some(1));
+    assert_eq!(switch.admit(Track::Top, 8, true), Some(2));
+
+    assert_eq!(switch.admit(Track::Top, 7, false), None);
+    assert_eq!(switch.admit(Track::Top, 8, false), Some(2));
 }

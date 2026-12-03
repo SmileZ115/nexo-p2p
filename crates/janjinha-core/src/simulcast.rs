@@ -92,6 +92,69 @@ pub enum Track {
     Low,
 }
 
+/// Which video frames one viewer of a simulcast broadcast is sent: those of
+/// one track at a time, moving to another track only at a keyframe of it
+/// (its deltas cannot be decoded without one), in groups numbered for this
+/// viewer alone.
+///
+/// The viewer drops any group older than the newest it has seen, takes late
+/// frames of the group just before the newest as normal overlap, and counts
+/// a gap of two as lost GOPs. Both tracks draw their group ids from one
+/// counter, so a track's groups are not consecutive at the source: each
+/// viewer gets its own consecutive numbering, rising across moves.
+#[derive(Clone, Debug, Default)]
+pub struct TrackSwitch {
+    current: Track,
+    wanted: Track,
+    /// The group being sent: its id at the source and for this viewer.
+    group: Option<(u64, u64)>,
+    /// Last group id given to this viewer.
+    numbered: u64,
+}
+
+impl TrackSwitch {
+    /// Track whose frames the viewer is sent now.
+    pub fn current(&self) -> Track {
+        self.current
+    }
+
+    /// Track the viewer moves to at that track's next keyframe (the current
+    /// one when it is not moving).
+    pub fn wanted(&self) -> Track {
+        self.wanted
+    }
+
+    /// The viewer should receive `track`; returns whether that is news.
+    pub fn want(&mut self, track: Track) -> bool {
+        let changed = self.wanted != track;
+        self.wanted = track;
+        changed
+    }
+
+    /// A video frame of `track`, in group `group` at the source: the group
+    /// this viewer receives it in, or `None` when it is not for this viewer
+    /// (another track, a delta before the keyframe that moves it, or a late
+    /// frame of a group already replaced).
+    pub fn admit(&mut self, track: Track, group: u64, keyframe: bool) -> Option<u64> {
+        if track != self.current {
+            if track != self.wanted || !keyframe {
+                return None;
+            }
+            self.current = track;
+            self.group = None;
+        }
+        match self.group {
+            Some((source, numbered)) if source == group => Some(numbered),
+            Some((source, _)) if group < source => None,
+            _ => {
+                self.numbered += 1;
+                self.group = Some((group, self.numbered));
+                Some(self.numbered)
+            }
+        }
+    }
+}
+
 /// What one viewer's telemetry told the sender (once a second).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ViewerReport {
