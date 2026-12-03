@@ -1095,6 +1095,53 @@ impl Publisher {
             keyframe,
             payload: Arc::from(payload),
         };
+        self.send_video(frame);
+    }
+
+    /// Passes on a video frame received from another broadcast, keeping its
+    /// group and object. A late frame of a group already replaced is
+    /// dropped: the viewer's sender would otherwise skip the whole new GOP.
+    pub fn relay_video(
+        &self,
+        format: VideoFormat,
+        group_id: u64,
+        object_id: u32,
+        pts_ms: u64,
+        keyframe: bool,
+        payload: &[u8],
+    ) {
+        if group_id < self.video_group_id.fetch_max(group_id, Relaxed) {
+            return;
+        }
+        self.send_video(MediaFrame {
+            track: TRACK_VIDEO,
+            format: Some(format),
+            group_id,
+            object_id,
+            pts_ms,
+            keyframe,
+            payload: Arc::from(payload),
+        });
+    }
+
+    /// Passes on an audio frame received from another broadcast.
+    pub fn relay_audio(&self, group_id: u64, object_id: u32, pts_ms: u64, payload: &[u8]) {
+        self.send_audio(MediaFrame {
+            track: TRACK_AUDIO,
+            format: None,
+            group_id,
+            object_id,
+            pts_ms,
+            keyframe: object_id == 0,
+            payload: Arc::from(payload),
+        });
+    }
+
+    /// Queues a video frame for every connected viewer that decodes it.
+    fn send_video(&self, frame: MediaFrame) {
+        let Some(format) = frame.format else {
+            return;
+        };
         let peers = self.peers.lock().unwrap();
         for peer in peers.iter() {
             if peer.conn_state() != ConnState::Connected || !peer.decodes(format) {
@@ -1103,7 +1150,7 @@ impl Publisher {
             if let Some(tx) = peer.video_tx.lock().unwrap().as_ref() {
                 let queued = tx.try_send(frame.clone()).is_ok();
                 if let Ok(mut t) = peer.telemetry.lock() {
-                    t.offered_video(pts_ms);
+                    t.offered_video(frame.pts_ms);
                     if !queued {
                         t.record_local_drop();
                     }
@@ -1130,6 +1177,11 @@ impl Publisher {
             keyframe: object_id == 0,
             payload: Arc::from(payload),
         };
+        self.send_audio(frame);
+    }
+
+    /// Queues an audio frame for every connected viewer.
+    fn send_audio(&self, frame: MediaFrame) {
         let peers = self.peers.lock().unwrap();
         for peer in peers.iter() {
             if peer.conn_state() != ConnState::Connected {
@@ -1503,16 +1555,40 @@ impl Publisher {
     }
 }
 
-impl Drop for Publisher {
-    fn drop(&mut self) {
-        // The endpoint outlives the broadcast; its viewers' connections end
-        // here, each closed by its own `serve` task.
+impl Publisher {
+    /// Ends the broadcast: no new viewer is accepted and every viewer's
+    /// connection is closed by its own `serve` task. The endpoint stays.
+    fn close(&self) {
         self.media.unregister(self.stream_id);
         if let Ok(peers) = self.peers.lock() {
             for peer in peers.iter() {
                 let _ = peer.stop.send(true);
             }
         }
+    }
+}
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A broadcast passing a subscription on to friends. Its viewers' `serve`
+/// tasks hold the publisher, so dropping the last handle closes it.
+pub struct Relay(Arc<Publisher>);
+
+impl std::ops::Deref for Relay {
+    type Target = Publisher;
+
+    fn deref(&self) -> &Publisher {
+        &self.0
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -1532,7 +1608,21 @@ pub struct SubscriberState {
     /// (0 = none yet), reported to the publisher with the telemetry.
     pub newest_video_pts: AtomicU64,
     pub network: metrics::SharedNetwork,
+    /// What the broadcast was offered as, for a relay of it.
+    source: Source,
+    /// The broadcast passing this subscription on to friends, while any
+    /// handle to it lives.
+    relay: Mutex<Weak<Relay>>,
     stop: watch::Sender<bool>,
+}
+
+/// What a broadcast was offered as.
+struct Source {
+    codec: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    has_audio: bool,
 }
 
 impl SubscriberState {
@@ -1547,6 +1637,43 @@ impl SubscriberState {
 
     pub fn stop(&self) {
         let _ = self.stop.send(true);
+    }
+
+    /// Passes this subscription's media on to the viewers of a new
+    /// broadcast on `media`: a friend forwarding to a friend that cannot
+    /// reach the broadcaster directly. Frames keep their groups and
+    /// objects, and the relay's keyframe requests go upstream, where the
+    /// broadcaster's pacer decides. Every viewer it is asked for shares one
+    /// relay; forwarding ends when the last handle to it is dropped.
+    pub fn forward(self: &Arc<Self>, media: Arc<MediaEndpoint>, log: Diagnostics) -> Result<Arc<Relay>> {
+        let mut relay = self.relay.lock().unwrap();
+        if let Some(relay) = relay.upgrade() {
+            return Ok(relay);
+        }
+        let upstream = Arc::downgrade(self);
+        let source = &self.source;
+        let publisher = Publisher::start_on(
+            media,
+            Uuid::new_v4(),
+            source.codec.clone(),
+            source.width,
+            source.height,
+            source.fps,
+            source.has_audio,
+            log,
+            Arc::new(move || {
+                if let Some(upstream) = upstream.upgrade() {
+                    upstream.request_keyframe();
+                }
+            }),
+        )?;
+        let handle = Arc::new(Relay(publisher));
+        *relay = Arc::downgrade(&handle);
+        Ok(handle)
+    }
+
+    fn relay(&self) -> Option<Arc<Relay>> {
+        self.relay.lock().unwrap().upgrade()
     }
 }
 
@@ -1625,6 +1752,14 @@ fn start_subscriber(
         last_kf_rx: Mutex::new(None),
         newest_video_pts: AtomicU64::new(0),
         network,
+        source: Source {
+            codec: offer.codec.clone(),
+            width: offer.width,
+            height: offer.height,
+            fps: offer.fps,
+            has_audio: offer.has_audio,
+        },
+        relay: Mutex::new(Weak::new()),
         stop,
     });
 
@@ -1881,7 +2016,7 @@ fn start_subscriber(
                                 return;
                             }
                             let mut received_any = false;
-                            while let Ok(Some((_, pts_ms, keyframe, payload))) = read_object(&mut recv).await {
+                            while let Ok(Some((object_id, pts_ms, keyframe, payload))) = read_object(&mut recv).await {
                                 let latest = latest_vg.load(Relaxed);
                                 if latest > group_id + 1 {
                                     // Two or more GOPs behind: genuinely stale, drop and request keyframe.
@@ -1906,6 +2041,9 @@ fn start_subscriber(
                                         *t = Some(Instant::now());
                                     }
                                 }
+                                if let Some(relay) = sub_c.relay() {
+                                    relay.relay_video(format, group_id, object_id, pts_ms, keyframe, &payload);
+                                }
                                 (cb_v)(format, pts_ms, keyframe, payload);
                             }
                             if !received_any && latest_vg.load(Relaxed) > group_id + 1 {
@@ -1913,8 +2051,11 @@ fn start_subscriber(
                                 sub_c.request_keyframe();
                             }
                         } else if track == TRACK_AUDIO {
-                            while let Ok(Some((_, pts_ms, _, payload))) = read_object(&mut recv).await {
+                            while let Ok(Some((object_id, pts_ms, _, payload))) = read_object(&mut recv).await {
                                 sub_c.acked_bytes.fetch_add(payload.len() as u64, Relaxed);
+                                if let Some(relay) = sub_c.relay() {
+                                    relay.relay_audio(group_id, object_id, pts_ms, &payload);
+                                }
                                 (cb_a)(pts_ms, payload);
                             }
                         }
@@ -2298,6 +2439,126 @@ mod tests {
             }),
             on_audio: Arc::new(|_, _| {}),
         }
+    }
+
+    /// Waits until `done` holds, or fails with `what` after `secs`.
+    async fn eventually(secs: u64, what: &str, done: impl Fn() -> bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !done() {
+            ensure!(Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
+    /// Bia broadcasts; Caio watches her and forwards to Gabi, who cannot
+    /// reach Bia: Gabi gets Bia's frames, keyframe first, her keyframe
+    /// requests reach Bia, and dropping Caio's forwarding ends hers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_friend_forwards_a_broadcast_to_a_friend_and_keyframe_requests_go_upstream() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-forward-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        init_runtime(Handle::current());
+        let bind = || MediaEndpoint::bind(true, MediaPorts::default(), log.clone());
+        let (bia, caio, gabi) = (bind().await?, bind().await?, bind().await?);
+        let requests = Arc::new(AtomicU64::new(0));
+        let counted = requests.clone();
+        let publisher = Publisher::start_on(
+            bia.clone(),
+            Uuid::new_v4(),
+            "H264".into(),
+            1280,
+            720,
+            60,
+            true,
+            log.clone(),
+            Arc::new(move || {
+                counted.fetch_add(1, Relaxed);
+            }),
+        )?;
+        let caio_frames = Arc::new(AtomicU64::new(0));
+        let watching = spawn_subscriber_via(
+            caio.clone(),
+            publisher.create_invite(4)?,
+            "Caio".into(),
+            log.clone(),
+            Default::default(),
+            vec![VideoFormat::H264],
+            counting(&caio_frames),
+        )?;
+        eventually(10, "Caio did not connect to Bia", || {
+            watching.conn_state() == ConnState::Connected
+        })
+        .await?;
+        let before = requests.load(Relaxed);
+
+        let relay = watching.forward(caio.clone(), log.clone())?;
+        assert!(Arc::ptr_eq(&relay, &watching.forward(caio.clone(), log.clone())?));
+        let offer = relay.create_invite(4)?;
+        assert_eq!((offer.codec.as_str(), offer.width, offer.fps), ("H264", 1280, 60));
+        assert!(offer.has_audio);
+        let video: Arc<Mutex<Vec<(u64, bool)>>> = Default::default();
+        let audio = Arc::new(AtomicU64::new(0));
+        let (got_video, got_audio) = (video.clone(), audio.clone());
+        let forwarded = spawn_subscriber_via(
+            gabi.clone(),
+            offer,
+            "Gabi".into(),
+            log.clone(),
+            Default::default(),
+            vec![VideoFormat::H264],
+            SubscriberCallbacks {
+                on_video: Arc::new(move |_, pts_ms, keyframe, _| {
+                    got_video.lock().unwrap().push((pts_ms, keyframe));
+                }),
+                on_audio: Arc::new(move |_, _| {
+                    got_audio.fetch_add(1, Relaxed);
+                }),
+            },
+        )?;
+        eventually(10, "Gabi did not connect to Caio", || {
+            forwarded.conn_state() == ConnState::Connected
+        })
+        .await?;
+        eventually(3, "Gabi's keyframe request did not reach Bia", || {
+            requests.load(Relaxed) > before
+        })
+        .await?;
+
+        let t0 = Instant::now();
+        let total = 3 * 60;
+        for i in 0..total {
+            let keyframe = i % 60 == 0;
+            let size = if keyframe { 40 * 1024 } else { 4 * 1024 };
+            publisher.push_video(VideoFormat::H264, i * 1000 / 60, keyframe, vec![7; size]);
+            if i % 3 == 0 {
+                publisher.push_audio(i * 1000 / 60, vec![1; 160]);
+            }
+            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                t0 + Duration::from_micros((i + 1) * 16_666),
+            ))
+            .await;
+        }
+        eventually(5, "Gabi got too few forwarded frames", || {
+            video.lock().unwrap().len() as u64 >= total * 9 / 10
+        })
+        .await?;
+        let frames = video.lock().unwrap().clone();
+        assert!(frames[0].1, "the first forwarded frame is not a keyframe");
+        assert!(frames.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(audio.load(Relaxed) > 0, "no forwarded audio");
+        assert!(caio_frames.load(Relaxed) >= total * 9 / 10);
+
+        drop(relay);
+        eventually(5, "Gabi's forwarding outlived Caio's relay", || {
+            forwarded.conn_state() != ConnState::Connected
+        })
+        .await?;
+        assert_eq!(watching.conn_state(), ConnState::Connected);
+        watching.stop();
+        drop(publisher);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        Ok(())
     }
 
     #[test]
