@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use janjinha_core::{
+    codec::VideoFormat,
     delivery::FrameDelivery,
     route::{Route, RouteLog, RouteReport},
 };
@@ -31,7 +32,13 @@ pub const VIDEO_PRIORITY: i32 = 10;
 pub const BUFFER_KEYFRAME_THRESHOLD_MS: u32 = 450;
 
 const TRACK_AUDIO: u8 = 1;
+/// Video for a viewer that did not say what it decodes (0.22.12 and
+/// older): H.264 or VP8, as its offer says.
 const TRACK_VIDEO: u8 = 2;
+/// Video whose stream header names its format after the group id, for
+/// viewers that said what they decode. Older viewers ignore track ids they
+/// do not know.
+const TRACK_VIDEO_TAGGED: u8 = 3;
 const FLAG_KEYFRAME: u8 = 1 << 0;
 const MAX_CONTROL_BYTES: usize = 64 * 1024;
 const MAX_OBJECT_BYTES: usize = 8 * 1024 * 1024;
@@ -90,6 +97,11 @@ pub enum ControlMsg {
         stream_id: Uuid,
         token: Uuid,
         nick: String,
+        /// Video formats the viewer decodes (`VideoFormat::name`). Absent
+        /// from 0.22.12 and older viewers, which decode only H.264 and VP8
+        /// and read only `TRACK_VIDEO`; older publishers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decoders: Option<Vec<String>>,
     },
     SubscribeOk {
         codec: String,
@@ -128,6 +140,8 @@ pub enum ControlMsg {
 #[derive(Clone, Debug)]
 pub struct MediaFrame {
     pub track: u8,
+    /// Format of a video frame; `None` for audio.
+    pub format: Option<VideoFormat>,
     pub group_id: u64,
     pub object_id: u32,
     pub pts_ms: u64,
@@ -367,6 +381,38 @@ async fn write_uni_header(
     Ok(())
 }
 
+/// The byte that names `format` in a `TRACK_VIDEO_TAGGED` header.
+fn format_id(format: VideoFormat) -> u8 {
+    match format {
+        VideoFormat::Vp8 => 1,
+        VideoFormat::H264 => 2,
+        VideoFormat::H265 => 3,
+        VideoFormat::Av1 => 4,
+    }
+}
+
+fn format_from_id(id: u8) -> Option<VideoFormat> {
+    VideoFormat::ALL
+        .into_iter()
+        .find(|&format| format_id(format) == id)
+}
+
+/// Opens a video group for a viewer: on the legacy track for one that did
+/// not say what it decodes, else on the tagged track with its format.
+async fn write_video_header(
+    send: &mut iroh::endpoint::SendStream,
+    tagged: bool,
+    format: VideoFormat,
+    group_id: u64,
+) -> Result<()> {
+    if !tagged {
+        return write_uni_header(send, TRACK_VIDEO, group_id).await;
+    }
+    write_uni_header(send, TRACK_VIDEO_TAGGED, group_id).await?;
+    send.write_all(&[format_id(format)]).await?;
+    Ok(())
+}
+
 async fn read_uni_header(recv: &mut iroh::endpoint::RecvStream) -> Result<(u8, u64)> {
     let mut header = [0u8; 9];
     recv.read_exact(&mut header).await?;
@@ -422,10 +468,38 @@ pub struct PeerInvite {
     pub telemetry: Mutex<PeerTelemetry>,
     pub video_tx: Mutex<Option<mpsc::Sender<MediaFrame>>>,
     pub audio_tx: Mutex<Option<mpsc::Sender<MediaFrame>>>,
+    /// Video formats the viewer said it decodes; `None` until it subscribes,
+    /// and for a viewer that does not say (0.22.12 and older).
+    pub decoders: Mutex<Option<Vec<VideoFormat>>>,
+    /// The format the invite named. A viewer that does not say what it
+    /// decodes built its one decoder for this format.
+    pub offered: Option<VideoFormat>,
     pub stop: watch::Sender<bool>,
 }
 
 impl PeerInvite {
+    /// Whether this viewer can decode video in `format`.
+    pub fn decodes(&self, format: VideoFormat) -> bool {
+        match self.decoders.lock().unwrap().as_deref() {
+            Some(decoders) => decoders.contains(&format),
+            None => self.offered == Some(format),
+        }
+    }
+
+    /// Every video format this viewer can decode.
+    pub fn decodable(&self) -> Vec<VideoFormat> {
+        self.decoders
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.offered.into_iter().collect())
+    }
+
+    /// Whether this viewer reads `TRACK_VIDEO_TAGGED`.
+    fn reads_tagged_video(&self) -> bool {
+        self.decoders.lock().unwrap().is_some()
+    }
+
     pub fn label(&self) -> String {
         let short = &self.id.simple().to_string()[..8];
         self.nick
@@ -521,6 +595,11 @@ impl Publisher {
         Ok(publisher)
     }
 
+    /// Names `codec` in the invites made from now on.
+    pub fn set_codec(&self, codec: &str) {
+        *self.codec.lock().unwrap() = codec.to_owned();
+    }
+
     pub fn update_meta(&self, width: u32, height: u32, fps: u32) {
         self.width.store(width, Relaxed);
         self.height.store(height, Relaxed);
@@ -556,6 +635,7 @@ impl Publisher {
             "A transmissão aceita até {max_peers} conexões."
         );
         let (stop, _) = watch::channel(false);
+        let codec = self.codec.lock().unwrap().clone();
         let peer = Arc::new(PeerInvite {
             id: Uuid::new_v4(),
             token: Uuid::new_v4(),
@@ -566,6 +646,8 @@ impl Publisher {
             telemetry: Mutex::new(PeerTelemetry::default()),
             video_tx: Mutex::new(None),
             audio_tx: Mutex::new(None),
+            decoders: Mutex::new(None),
+            offered: VideoFormat::from_name(&codec),
             stop,
         });
         let token = peer.token;
@@ -574,7 +656,7 @@ impl Publisher {
             addr: self.endpoint.addr(),
             stream_id: self.stream_id,
             token,
-            codec: self.codec.lock().unwrap().clone(),
+            codec,
             width: self.width.load(Relaxed),
             height: self.height.load(Relaxed),
             fps: self.fps.load(Relaxed),
@@ -598,7 +680,9 @@ impl Publisher {
         self.peers.lock().unwrap().clone()
     }
 
-    pub fn push_video(&self, pts_ms: u64, keyframe: bool, payload: Vec<u8>) {
+    /// Sends a video frame to every connected viewer that decodes `format`.
+    /// The first frame of a format must be a keyframe.
+    pub fn push_video(&self, format: VideoFormat, pts_ms: u64, keyframe: bool, payload: Vec<u8>) {
         let (group_id, object_id) = if keyframe || self.video_group_id.load(Relaxed) == 0 {
             let g = self.video_group_id.fetch_add(1, Relaxed) + 1;
             self.video_object_id.store(1, Relaxed);
@@ -610,6 +694,7 @@ impl Publisher {
         };
         let frame = MediaFrame {
             track: TRACK_VIDEO,
+            format: Some(format),
             group_id,
             object_id,
             pts_ms,
@@ -618,7 +703,7 @@ impl Publisher {
         };
         let peers = self.peers.lock().unwrap();
         for peer in peers.iter() {
-            if peer.conn_state() != ConnState::Connected {
+            if peer.conn_state() != ConnState::Connected || !peer.decodes(format) {
                 continue;
             }
             if let Some(tx) = peer.video_tx.lock().unwrap().as_ref() {
@@ -644,6 +729,7 @@ impl Publisher {
         };
         let frame = MediaFrame {
             track: TRACK_AUDIO,
+            format: None,
             group_id,
             object_id,
             pts_ms,
@@ -673,6 +759,7 @@ impl Publisher {
             stream_id,
             token,
             nick,
+            decoders,
         } = timeout(Duration::from_secs(10), read_control(&mut ctrl_recv)).await??
         else {
             bail!("Mensagem inicial inválida.");
@@ -697,6 +784,12 @@ impl Publisher {
         };
 
         *peer.nick.lock().unwrap() = Some(nick.clone());
+        *peer.decoders.lock().unwrap() = decoders.map(|names| {
+            names
+                .iter()
+                .filter_map(|name| VideoFormat::from_name(name))
+                .collect()
+        });
         {
             let mut peers = self.peers.lock().unwrap();
             peers.retain(|p| {
@@ -842,6 +935,7 @@ impl Publisher {
         let mut current: Option<(u64, iroh::endpoint::SendStream)> = None;
         let mut prev_stream: Option<iroh::endpoint::SendStream> = None;
         let mut skip_until_keyframe = true;
+        let tagged = peer.reads_tagged_video();
         loop {
             let frame = tokio::select! {
                 _ = stop.changed() => break,
@@ -881,7 +975,8 @@ impl Publisher {
                 match timeout(GOP_OPEN_TIMEOUT, conn.open_uni()).await {
                     Ok(Ok(mut stream)) => {
                         let _ = stream.set_priority(VIDEO_PRIORITY);
-                        if write_uni_header(&mut stream, TRACK_VIDEO, frame.group_id)
+                        let format = frame.format.unwrap_or(VideoFormat::H264);
+                        if write_video_header(&mut stream, tagged, format, frame.group_id)
                             .await
                             .is_ok()
                         {
@@ -1059,7 +1154,9 @@ impl Drop for SubscriberState {
 }
 
 pub struct SubscriberCallbacks {
-    pub on_video: Arc<dyn Fn(u64, bool, Vec<u8>) + Send + Sync>,
+    /// A video frame: its format, presentation time, whether it is a
+    /// keyframe, and its payload.
+    pub on_video: Arc<dyn Fn(VideoFormat, u64, bool, Vec<u8>) + Send + Sync>,
     pub on_audio: Arc<dyn Fn(u64, Vec<u8>) + Send + Sync>,
 }
 
@@ -1069,6 +1166,7 @@ pub fn spawn_subscriber(
     nick: String,
     log: Diagnostics,
     network: metrics::SharedNetwork,
+    decodes: Vec<VideoFormat>,
     callbacks: SubscriberCallbacks,
 ) -> Result<Arc<SubscriberState>> {
     let handle = runtime()?;
@@ -1092,6 +1190,8 @@ pub fn spawn_subscriber(
 
     let sub = state.clone();
     let id = offer.stream_id.simple().to_string()[..8].to_owned();
+    // The format of `TRACK_VIDEO`, all an older publisher sends.
+    let legacy_format = VideoFormat::from_name(&offer.codec);
     handle.spawn(async move {
         let endpoint = match bind_endpoint(lan, false).await {
             Ok(ep) => ep,
@@ -1130,6 +1230,7 @@ pub fn spawn_subscriber(
                 stream_id: offer.stream_id,
                 token: offer.token,
                 nick,
+                decoders: Some(decodes.iter().map(|format| format.name().to_owned()).collect()),
             },
         )
         .await
@@ -1299,7 +1400,18 @@ pub fn spawn_subscriber(
                         let Ok((track, group_id)) = read_uni_header(&mut recv).await else {
                             return;
                         };
-                        if track == TRACK_VIDEO {
+                        let format = match track {
+                            TRACK_VIDEO => legacy_format,
+                            TRACK_VIDEO_TAGGED => {
+                                let mut id = [0u8; 1];
+                                if recv.read_exact(&mut id).await.is_err() {
+                                    return;
+                                }
+                                format_from_id(id[0])
+                            }
+                            _ => None,
+                        };
+                        if let Some(format) = format {
                             let prev = latest_vg.fetch_max(group_id, Relaxed);
                             if group_id < prev {
                                 return;
@@ -1330,7 +1442,7 @@ pub fn spawn_subscriber(
                                         *t = Some(Instant::now());
                                     }
                                 }
-                                (cb_v)(pts_ms, keyframe, payload);
+                                (cb_v)(format, pts_ms, keyframe, payload);
                             }
                             if !received_any && latest_vg.load(Relaxed) > group_id + 1 {
                                 sub_c.dropped_groups.fetch_add(1, Relaxed);
@@ -1358,7 +1470,7 @@ pub fn spawn_subscriber(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[cfg(unix)]
@@ -1421,6 +1533,8 @@ mod tests {
             telemetry: Mutex::new(PeerTelemetry::default()),
             video_tx: Mutex::new(None),
             audio_tx: Mutex::new(None),
+            decoders: Mutex::new(None),
+            offered: Some(VideoFormat::H264),
             stop,
         })
     }
@@ -1455,6 +1569,7 @@ mod tests {
             for object_id in 0..3u32 {
                 tx.send(MediaFrame {
                     track: TRACK_VIDEO,
+                    format: Some(VideoFormat::H264),
                     group_id,
                     object_id,
                     pts_ms: group_id * 1000 + u64::from(object_id) * 16,
@@ -1496,6 +1611,7 @@ mod tests {
             for object_id in 0..AUDIO_GROUP_FRAMES as u32 {
                 tx.send(MediaFrame {
                     track: TRACK_AUDIO,
+                    format: None,
                     group_id,
                     object_id,
                     pts_ms: (group_id * AUDIO_GROUP_FRAMES as u64 + u64::from(object_id)) * 20,
@@ -1562,8 +1678,9 @@ mod tests {
             "Loopback".into(),
             log.clone(),
             net.clone(),
+            vec![VideoFormat::H264],
             SubscriberCallbacks {
-                on_video: Arc::new(move |pts_ms, _, _| {
+                on_video: Arc::new(move |_, pts_ms, _, _| {
                     let now_ms = t0.elapsed().as_millis() as u64;
                     let e2e_ms = now_ms.saturating_sub(pts_ms);
                     if let Ok(mut list) = lat.lock() {
@@ -1590,7 +1707,12 @@ mod tests {
         let mut expected_audio = 0u64;
         for i in 0..total_frames {
             let pts_ms = t0.elapsed().as_millis() as u64;
-            publisher.push_video(pts_ms, i % 30 == 0, video_payload.clone());
+            publisher.push_video(
+                VideoFormat::H264,
+                pts_ms,
+                i % 30 == 0,
+                video_payload.clone(),
+            );
             if i % 6 != 5 {
                 publisher.push_audio(pts_ms, audio_payload.clone());
                 expected_audio += 1;
@@ -1662,8 +1784,9 @@ mod tests {
             "Limpo".into(),
             log.clone(),
             Default::default(),
+            vec![VideoFormat::H264],
             SubscriberCallbacks {
-                on_video: Arc::new(|_, _, _| {}),
+                on_video: Arc::new(|_, _, _, _| {}),
                 on_audio: Arc::new(|_, _| {}),
             },
         )?;
@@ -1679,7 +1802,12 @@ mod tests {
         let payload = vec![0xABu8; 6 * 1024];
         for i in 0..4 * 60 + 30 {
             let keyframe = i >= 30 && (i - 30) % 60 == 0;
-            publisher.push_video(t0.elapsed().as_millis() as u64, keyframe, payload.clone());
+            publisher.push_video(
+                VideoFormat::H264,
+                t0.elapsed().as_millis() as u64,
+                keyframe,
+                payload.clone(),
+            );
             tokio::time::sleep_until(tokio::time::Instant::from_std(
                 t0 + Duration::from_micros((i + 1) * 16_666),
             ))
@@ -1776,14 +1904,178 @@ mod tests {
         assert!(t.loss_frac.is_some_and(|loss| loss > 0.8), "{:?}", t.loss_frac);
     }
 
+    /// A video frame as a viewer receives it.
+    pub(crate) struct ReceivedFrame {
+        pub group: u64,
+        pub object: u32,
+        pub keyframe: bool,
+        pub payload: Vec<u8>,
+    }
+
+    /// Subscribes to `offer` as a 0.22.12 viewer does, which does not say
+    /// what it decodes and knows only the legacy video track, and collects
+    /// the video frames it gets.
+    pub(crate) async fn watch_as_older_viewer(
+        offer: MoqOffer,
+        frames: Arc<Mutex<Vec<ReceivedFrame>>>,
+    ) -> Result<()> {
+        let endpoint = bind_endpoint(true, false).await?;
+        let conn = endpoint.connect(offer.addr.clone(), ALPN).await?;
+        let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
+        let subscribe = format!(
+            r#"{{"type":"subscribe","stream_id":"{}","token":"{}","nick":"Antigo"}}"#,
+            offer.stream_id, offer.token
+        );
+        ctrl_send
+            .write_all(&(subscribe.len() as u32).to_be_bytes())
+            .await?;
+        ctrl_send.write_all(subscribe.as_bytes()).await?;
+        ensure!(matches!(
+            read_control(&mut ctrl_recv).await?,
+            ControlMsg::SubscribeOk { .. }
+        ));
+        while let Ok(mut recv) = conn.accept_uni().await {
+            let frames = frames.clone();
+            tokio::spawn(async move {
+                let mut header = [0u8; 9];
+                if recv.read_exact(&mut header).await.is_err() || header[0] != TRACK_VIDEO {
+                    return;
+                }
+                let group = u64::from_be_bytes(header[1..].try_into().unwrap());
+                while let Ok(Some((object, _, keyframe, payload))) = read_object(&mut recv).await {
+                    frames.lock().unwrap().push(ReceivedFrame {
+                        group,
+                        object,
+                        keyframe,
+                        payload,
+                    });
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// A broadcast that changes codec mid-stream (H.265, VP8, then H.264)
+    /// must never hand a viewer a frame it cannot decode. An older viewer
+    /// built its decoder for the codec its invite named (H.264) and would
+    /// feed it H.265 or VP8. Every payload names its format.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_viewer_gets_only_the_formats_it_decodes() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-formats-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        init_runtime(Handle::current());
+        let pub_log = log.clone();
+        let publisher = tokio::task::spawn_blocking(move || {
+            Publisher::start(Uuid::new_v4(), true, "H264".into(), 1280, 720, 60, false, pub_log, Arc::new(|| {}))
+        })
+        .await??;
+
+        let newer_frames = Arc::new(Mutex::new(Vec::new()));
+        let collected = newer_frames.clone();
+        let newer = spawn_subscriber(
+            publisher.create_invite(4)?,
+            true,
+            "Novo".into(),
+            log.clone(),
+            Default::default(),
+            vec![VideoFormat::H265, VideoFormat::H264],
+            SubscriberCallbacks {
+                on_video: Arc::new(move |format, _, _, payload| {
+                    collected.lock().unwrap().push((format, payload));
+                }),
+                on_audio: Arc::new(|_, _| {}),
+            },
+        )?;
+        let older_frames = Arc::new(Mutex::new(Vec::new()));
+        let older = tokio::spawn(watch_as_older_viewer(
+            publisher.create_invite(4)?,
+            older_frames.clone(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while newer.conn_state() != ConnState::Connected
+            || publisher
+                .peers_snapshot()
+                .iter()
+                .any(|peer| peer.conn_state() != ConnState::Connected)
+        {
+            ensure!(Instant::now() < deadline, "the viewers did not connect");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let t0 = Instant::now();
+        let mut sent = 0u64;
+        for format in [VideoFormat::H265, VideoFormat::Vp8, VideoFormat::H264] {
+            for frame in 0..60 {
+                publisher.push_video(
+                    format,
+                    t0.elapsed().as_millis() as u64,
+                    frame % 30 == 0,
+                    format.name().as_bytes().to_vec(),
+                );
+                sent += 1;
+                tokio::time::sleep_until(tokio::time::Instant::from_std(
+                    t0 + Duration::from_micros(sent * 16_666),
+                ))
+                .await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        newer.stop();
+        older.abort();
+        drop(publisher);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let newer_frames = newer_frames.lock().unwrap();
+        for format in [VideoFormat::H265, VideoFormat::H264] {
+            assert!(
+                newer_frames.iter().any(|(got, _)| *got == format),
+                "the newer viewer got no {} frame",
+                format.name()
+            );
+        }
+        for (format, payload) in newer_frames.iter() {
+            assert_ne!(*format, VideoFormat::Vp8, "the newer viewer got VP8");
+            assert_eq!(payload.as_slice(), format.name().as_bytes());
+        }
+        let older_frames = older_frames.lock().unwrap();
+        assert!(!older_frames.is_empty(), "the older viewer got no frame");
+        for frame in older_frames.iter() {
+            assert_eq!(
+                frame.payload.as_slice(),
+                b"H264",
+                "the older viewer got a frame it cannot decode"
+            );
+        }
+        Ok(())
+    }
+
     /// `ControlMsg` as 0.22.11 and older know it.
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     enum OlderControlMsg {
+        Subscribe {
+            #[allow(dead_code)]
+            nick: String,
+        },
         Telemetry {
             #[allow(dead_code)]
             acked_frames: u64,
         },
+    }
+
+    #[test]
+    fn subscribing_stays_compatible_with_older_publishers() -> Result<()> {
+        let newer_viewer = serde_json::to_string(&ControlMsg::Subscribe {
+            stream_id: Uuid::new_v4(),
+            token: Uuid::new_v4(),
+            nick: "Novo".into(),
+            decoders: Some(vec!["AV1".into(), "H265".into()]),
+        })?;
+        assert!(matches!(
+            serde_json::from_str::<OlderControlMsg>(&newer_viewer)?,
+            OlderControlMsg::Subscribe { .. }
+        ));
+        Ok(())
     }
 
     #[test]

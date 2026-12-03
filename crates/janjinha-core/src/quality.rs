@@ -198,6 +198,9 @@ pub struct Adaptive {
     /// Rung and encoded frame rate of the last time the encoder could not
     /// sustain 60 fps and resolution was lowered.
     last_encoder_failure: Option<(usize, u32)>,
+    /// Bitrate the encoded format needs relative to H.264 (rung thresholds
+    /// scale by it).
+    bitrate_factor: f64,
     /// A higher bitrate made viewers lose frames: when to probe again.
     probe_backoff: Option<ProbeBackoff>,
     prev_rtt_ms: Option<f64>,
@@ -271,13 +274,6 @@ const PROFILE_STEPS: [(u32, u32, u32, u32); 5] = [
 /// Frame rate of every rung while the encoder cannot sustain 60 fps.
 const CAPPED_FPS: u32 = 30;
 
-/// A rung is kept until the bitrate falls below 3/4 of the bitrate that
-/// promotes into it. One 24% congestion cut (PCC's mildest) therefore never
-/// changes resolution or frame rate by itself, and a rung that was just
-/// promoted at its threshold does not bounce straight back down.
-fn keeps_rung(target_kbps: u32, step: usize) -> bool {
-    u64::from(target_kbps) * 4 >= u64::from(PROFILE_STEPS[step].3) * 3
-}
 
 pub fn smaller_profile(original: Preset, step: usize) -> Preset {
     let (w, h, fps, _) = PROFILE_STEPS[step.min(PROFILE_STEPS.len() - 1)];
@@ -320,6 +316,7 @@ impl Adaptive {
             fps_capped: false,
             fps_limit: None,
             last_encoder_failure: None,
+            bitrate_factor: 1.0,
             probe_backoff: None,
             prev_rtt_ms: None,
             rtt_ewma_ms: None,
@@ -333,6 +330,25 @@ impl Adaptive {
     /// Current rung of the quality ladder (0 = full profile); see `smaller_profile`.
     pub fn step(&self) -> usize {
         self.step
+    }
+
+    /// The broadcast now encodes `format`: a more efficient one reaches
+    /// each rung at a lower bitrate.
+    pub fn set_format(&mut self, format: crate::codec::VideoFormat) {
+        self.bitrate_factor = format.bitrate_factor();
+    }
+
+    /// Bitrate that promotes into `step` in the current format.
+    fn threshold(&self, step: usize) -> u32 {
+        (f64::from(PROFILE_STEPS[step].3) * self.bitrate_factor).round() as u32
+    }
+
+    /// A rung is kept until the bitrate falls below 3/4 of the bitrate that
+    /// promotes into it. One 24% congestion cut (PCC's mildest) therefore
+    /// never changes resolution or frame rate by itself, and a rung that
+    /// was just promoted at its threshold does not bounce straight back down.
+    fn keeps_rung(&self, target_kbps: u32, step: usize) -> bool {
+        u64::from(target_kbps) * 4 >= u64::from(self.threshold(step)) * 3
     }
 
     /// Resolution and frame rate to encode, `original` scaled down to the
@@ -631,7 +647,7 @@ impl Adaptive {
             let clean_elapsed = now.saturating_duration_since(*self.clean_since.get_or_insert(now));
             if clean_elapsed >= wait {
                 let step_ceiling = if self.scale_for_network && self.step > 0 {
-                    PROFILE_STEPS[self.step - 1].3.min(limit)
+                    self.threshold(self.step - 1).min(limit)
                 } else {
                     limit
                 };
@@ -652,7 +668,7 @@ impl Adaptive {
                     reason = "PCC · recuperação em degrau (bitrate)";
                     (self.target_kbps + increment).min(step_ceiling)
                 } else if self.step > 0
-                    && (!self.scale_for_network || self.target_kbps >= PROFILE_STEPS[self.step - 1].3)
+                    && (!self.scale_for_network || self.target_kbps >= self.threshold(self.step - 1))
                     && self.may_promote(now)
                 {
                     self.pcc_dir = 1;
@@ -677,7 +693,7 @@ impl Adaptive {
         };
 
         let target = target_raw.max(MIN_VIDEO_KBPS).min(limit);
-        let constrained = self.scale_for_network && !keeps_rung(target, self.step);
+        let constrained = self.scale_for_network && !self.keeps_rung(target, self.step);
         let critical_fps = encoded_fps.is_some_and(|fps| fps < target_fps / 2);
         let critical_cpu_step_down = if critical_fps {
             now.saturating_duration_since(*self.critical_fps_since.get_or_insert(now))
@@ -736,7 +752,7 @@ impl Adaptive {
         // 270p at 6 Mb/s made every frame as large as at 1080p and kept a
         // relayed viewer at 8 fps after the encoder forced the step down.
         let target = if self.scale_for_network && self.step > previous_step {
-            target.min(PROFILE_STEPS[self.step - 1].3).max(MIN_VIDEO_KBPS)
+            target.min(self.threshold(self.step - 1)).max(MIN_VIDEO_KBPS)
         } else {
             target
         };
@@ -806,7 +822,7 @@ impl Adaptive {
         };
         let target = target.max(MIN_VIDEO_KBPS).min(limit);
         let previous_step = self.step;
-        let constrained = self.scale_for_network && target < PROFILE_STEPS[self.step].3;
+        let constrained = self.scale_for_network && target < self.threshold(self.step);
         if below_fps_floor || constrained {
             self.stable_samples = 0;
             self.pressure_samples = self.pressure_samples.saturating_add(1);
@@ -822,7 +838,7 @@ impl Adaptive {
         } else {
             self.pressure_samples = 0;
             let can_raise = self.step > 0
-                && (!self.scale_for_network || target >= PROFILE_STEPS[self.step - 1].3);
+                && (!self.scale_for_network || target >= self.threshold(self.step - 1));
             if can_raise && !losing_packets && !congested {
                 self.stable_samples += 1;
                 if self.stable_samples >= 4 {
