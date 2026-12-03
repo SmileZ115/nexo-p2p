@@ -11,9 +11,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use janjinha_core::{
     codec::{OLDER_VIEWER_DECODES, VideoFormat},
-    delivery::FrameDelivery,
+    delivery::{FrameDelivery, broadcast_loss},
     lag::{LagCap, LagChange, VideoFrame},
     route::{Route, RouteLog, RouteReport},
+    simulcast::{Allocator, LowEncoder, Track, TrackSwitch, ViewerReport},
 };
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode,
@@ -146,6 +147,9 @@ pub enum ControlMsg {
 #[derive(Clone, Debug)]
 pub struct MediaFrame {
     pub track: u8,
+    /// Rendition of a simulcast broadcast a video frame belongs to; `Top`
+    /// for audio and for a broadcast with a single rendition.
+    pub rendition: Track,
     /// Format of a video frame; `None` for audio.
     pub format: Option<VideoFormat>,
     pub group_id: u64,
@@ -885,6 +889,9 @@ pub struct PeerInvite {
     /// says what it decodes subscribes: those always report the newest
     /// frame they received, which the cap needs.
     pub lag: Mutex<Option<LagCap>>,
+    /// Which track of a simulcast broadcast this viewer is sent, and the
+    /// group ids it sees.
+    pub tracks: Mutex<TrackSwitch>,
     pub stop: watch::Sender<bool>,
 }
 
@@ -961,11 +968,66 @@ pub struct Publisher {
     fps: AtomicU32,
     has_audio: AtomicBool,
     peers: Arc<Mutex<Vec<Arc<PeerInvite>>>>,
+    /// Forces a keyframe of the top track (through its pacer).
     keyframe_trigger: Arc<dyn Fn() + Send + Sync>,
+    /// Forces a keyframe of the low track, once simulcast is on.
+    low_keyframes: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Counter both tracks draw their group ids from.
     video_group_id: AtomicU64,
-    video_object_id: AtomicU32,
+    /// Each track's current group at the source and its next object.
+    video_groups: [Mutex<(u64, u32)>; 2],
     audio_group_id: AtomicU64,
     audio_object_id: AtomicU32,
+    /// Which track each viewer gets, once simulcast is on.
+    simulcast: Mutex<Option<Simulcast>>,
+}
+
+/// The track allocation of a simulcast broadcast.
+struct Simulcast {
+    allocator: Allocator<Uuid>,
+    /// Bitrate the top track is encoded at.
+    top_kbps: u32,
+    low: LowState,
+}
+
+/// The low track's encoder, as the publisher knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LowState {
+    Off,
+    /// Started: its first keyframe makes the low track available.
+    Starting,
+    Running,
+}
+
+fn track_index(track: Track) -> usize {
+    match track {
+        Track::Top => 0,
+        Track::Low => 1,
+    }
+}
+
+fn track_label(track: Track) -> &'static str {
+    match track {
+        Track::Top => "alta",
+        Track::Low => "baixa",
+    }
+}
+
+/// What the viewers whose telemetry one track's bitrate controller hears
+/// report (`Allocator::counts_for`).
+#[derive(Debug, Default)]
+pub struct TrackViewers {
+    /// Viewers connected or connecting.
+    pub viewers: usize,
+    pub connected: usize,
+    /// Connected viewers whose send queue overflowed lately.
+    pub congested: usize,
+    /// Fresh frame loss of each connected viewer.
+    pub losses: Vec<f64>,
+    /// Loss of the worst of them (`Allocator::track_loss`).
+    pub loss: Option<f64>,
+    /// Fresh round-trip times of the connected viewers.
+    pub rtts: Vec<f64>,
 }
 
 impl Publisher {
@@ -1020,10 +1082,12 @@ impl Publisher {
             has_audio: AtomicBool::new(has_audio),
             peers: peers.clone(),
             keyframe_trigger,
+            low_keyframes: Mutex::new(None),
             video_group_id: AtomicU64::new(0),
-            video_object_id: AtomicU32::new(0),
+            video_groups: Default::default(),
             audio_group_id: AtomicU64::new(0),
             audio_object_id: AtomicU32::new(0),
+            simulcast: Mutex::new(None),
         });
         media.register(&publisher);
         Ok(publisher)
@@ -1077,6 +1141,7 @@ impl Publisher {
             decoders: Mutex::new(None),
             remote: Mutex::new(None),
             lag: Mutex::new(None),
+            tracks: Mutex::new(TrackSwitch::default()),
             stop,
         });
         let token = peer.token;
@@ -1109,28 +1174,46 @@ impl Publisher {
         self.peers.lock().unwrap().clone()
     }
 
-    /// Sends a video frame to every connected viewer that decodes `format`.
-    /// The first frame of a format must be a keyframe.
+    /// Sends a video frame of the top track to every connected viewer on it
+    /// that decodes `format`. The first frame of a format must be a keyframe.
     pub fn push_video(&self, format: VideoFormat, pts_ms: u64, keyframe: bool, payload: Vec<u8>) {
-        let (group_id, object_id) = if keyframe || self.video_group_id.load(Relaxed) == 0 {
-            let g = self.video_group_id.fetch_add(1, Relaxed) + 1;
-            self.video_object_id.store(1, Relaxed);
-            (g, 0)
-        } else {
-            let g = self.video_group_id.load(Relaxed);
-            let o = self.video_object_id.fetch_add(1, Relaxed);
-            (g, o)
+        self.push_track_video(Track::Top, format, pts_ms, keyframe, payload);
+    }
+
+    /// Sends a video frame of `track` to every connected viewer on it that
+    /// decodes `format`. The low track's first keyframe after
+    /// [`Self::low_starting`] makes it available to the viewers that need it.
+    pub fn push_track_video(
+        &self,
+        track: Track,
+        format: VideoFormat,
+        pts_ms: u64,
+        keyframe: bool,
+        payload: Vec<u8>,
+    ) {
+        let (group_id, object_id) = {
+            let mut group = self.video_groups[track_index(track)].lock().unwrap();
+            if keyframe || group.0 == 0 {
+                *group = (self.video_group_id.fetch_add(1, Relaxed) + 1, 1);
+                (group.0, 0)
+            } else {
+                group.1 += 1;
+                (group.0, group.1 - 1)
+            }
         };
-        let frame = MediaFrame {
+        if track == Track::Low && keyframe {
+            self.low_keyframe(Instant::now());
+        }
+        self.send_video(MediaFrame {
             track: TRACK_VIDEO,
+            rendition: track,
             format: Some(format),
             group_id,
             object_id,
             pts_ms,
             keyframe,
             payload: Arc::from(payload),
-        };
-        self.send_video(frame);
+        });
     }
 
     /// Passes on a video frame received from another broadcast, keeping its
@@ -1150,6 +1233,7 @@ impl Publisher {
         }
         self.send_video(MediaFrame {
             track: TRACK_VIDEO,
+            rendition: Track::Top,
             format: Some(format),
             group_id,
             object_id,
@@ -1163,6 +1247,7 @@ impl Publisher {
     pub fn relay_audio(&self, group_id: u64, object_id: u32, pts_ms: u64, payload: &[u8]) {
         self.send_audio(MediaFrame {
             track: TRACK_AUDIO,
+            rendition: Track::Top,
             format: None,
             group_id,
             object_id,
@@ -1172,18 +1257,42 @@ impl Publisher {
         });
     }
 
-    /// Queues a video frame for every connected viewer that decodes it.
+    /// Queues a video frame for every connected viewer that decodes it and
+    /// is on its track (or moves to it at this keyframe), in the group that
+    /// viewer numbers it in. Only frames queued for a viewer count as
+    /// offered to it.
     fn send_video(&self, frame: MediaFrame) {
         let Some(format) = frame.format else {
             return;
         };
-        let peers = self.peers.lock().unwrap();
-        for peer in peers.iter() {
-            if peer.conn_state() != ConnState::Connected || !peer.decodes(format) {
-                continue;
-            }
-            if let Some(tx) = peer.video_tx.lock().unwrap().as_ref() {
-                let queued = tx.try_send(frame.clone()).is_ok();
+        let mut moved = Vec::new();
+        {
+            let peers = self.peers.lock().unwrap();
+            for peer in peers.iter() {
+                if peer.conn_state() != ConnState::Connected || !peer.decodes(format) {
+                    continue;
+                }
+                let Some(tx) = peer.video_tx.lock().unwrap().clone() else {
+                    continue;
+                };
+                let group_id = {
+                    let mut tracks = peer.tracks.lock().unwrap();
+                    let before = tracks.current();
+                    let admitted = tracks.admit(frame.rendition, frame.group_id, frame.keyframe);
+                    let Some(group_id) = admitted else {
+                        continue;
+                    };
+                    if tracks.current() != before {
+                        moved.push((peer.clone(), before, tracks.current()));
+                    }
+                    group_id
+                };
+                let queued = tx
+                    .try_send(MediaFrame {
+                        group_id,
+                        ..frame.clone()
+                    })
+                    .is_ok();
                 if let Ok(mut t) = peer.telemetry.lock() {
                     t.offered_video(frame.pts_ms);
                     if !queued {
@@ -1192,6 +1301,233 @@ impl Publisher {
                 }
             }
         }
+        for (peer, from, to) in moved {
+            self.log.info(
+                "moq",
+                format_args!(
+                    "amigo={} · trilha de vídeo: {} → {}",
+                    peer.label(),
+                    track_label(from),
+                    track_label(to),
+                ),
+            );
+        }
+    }
+
+    /// Turns this broadcast into a simulcast one: a viewer whose path cannot
+    /// carry the top track (encoded at `top_kbps`) may move to a low track,
+    /// whose forced keyframes go through `low_keyframes`.
+    pub fn enable_simulcast(&self, top_kbps: u32, low_keyframes: Arc<dyn Fn() + Send + Sync>) {
+        *self.low_keyframes.lock().unwrap() = Some(low_keyframes);
+        let mut simulcast = self.simulcast.lock().unwrap();
+        let mut allocator = Allocator::new();
+        // A viewer that subscribed already and does not say what it decodes
+        // can only take the top track.
+        let now = Instant::now();
+        for peer in self.peers.lock().unwrap().iter() {
+            if peer.conn_state() == ConnState::Connected && !peer.reads_tagged_video() {
+                allocator.pin_top(now, peer.id);
+            }
+        }
+        *simulcast = Some(Simulcast {
+            allocator,
+            top_kbps,
+            low: LowState::Off,
+        });
+    }
+
+    /// The top track is now encoded at `kbps`.
+    pub fn set_top_kbps(&self, kbps: u32) {
+        if let Some(simulcast) = self.simulcast.lock().unwrap().as_mut() {
+            simulcast.top_kbps = kbps;
+        }
+    }
+
+    /// What to do with the low track's encoder now (`Off` without simulcast).
+    pub fn low_encoder(&self, now: Instant) -> LowEncoder {
+        self.simulcast
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(LowEncoder::Off, |simulcast| simulcast.allocator.low_encoder(now))
+    }
+
+    /// Bitrate to start the low encoder at (`Allocator::low_start_kbps`).
+    pub fn low_start_kbps(&self) -> Option<u32> {
+        self.simulcast
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|simulcast| simulcast.allocator.low_start_kbps())
+    }
+
+    /// The low encoder is starting: its first keyframe moves the viewers
+    /// that need it to the low track.
+    pub fn low_starting(&self) {
+        if let Some(simulcast) = self.simulcast.lock().unwrap().as_mut() {
+            simulcast.low = LowState::Starting;
+        }
+    }
+
+    /// The low track's encoder produced a keyframe: the first one after it
+    /// started makes the track available. The viewers moving to it move at
+    /// this keyframe, so none is asked for.
+    fn low_keyframe(&self, now: Instant) {
+        let started = match self.simulcast.lock().unwrap().as_mut() {
+            Some(simulcast) if simulcast.low == LowState::Starting => {
+                simulcast.allocator.low_started(now);
+                simulcast.low = LowState::Running;
+                true
+            }
+            _ => false,
+        };
+        if started {
+            self.reconcile(Some(Track::Low));
+        }
+    }
+
+    /// The low encoder is stopping: its viewers move back to the top track
+    /// at its next keyframe. Keep the low encoder running until
+    /// [`Self::viewers_on`] the low track is 0, or they see a gap until then.
+    pub fn low_stopped(&self, now: Instant) {
+        if let Some(simulcast) = self.simulcast.lock().unwrap().as_mut() {
+            if simulcast.low == LowState::Running {
+                simulcast.allocator.low_stopped(now);
+            }
+            simulcast.low = LowState::Off;
+        }
+        self.reconcile(None);
+    }
+
+    /// Connected viewers being sent `track` now.
+    pub fn viewers_on(&self, track: Track) -> usize {
+        self.peers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|peer| {
+                peer.conn_state() == ConnState::Connected
+                    && peer.tracks.lock().unwrap().current() == track
+            })
+            .count()
+    }
+
+    /// What the viewers that count for `track`'s bitrate controller report.
+    /// Without simulcast every viewer counts for the top track.
+    pub fn track_viewers(&self, now: Instant, track: Track) -> TrackViewers {
+        let simulcast = self.simulcast.lock().unwrap();
+        let counts_for = |id: &Uuid| {
+            simulcast
+                .as_ref()
+                .map_or(Some(Track::Top), |simulcast| simulcast.allocator.counts_for(now, id))
+        };
+        let mut viewers = TrackViewers::default();
+        let mut losses = Vec::new();
+        for peer in self.peers.lock().unwrap().iter() {
+            let state = peer.conn_state();
+            if !matches!(state, ConnState::Connected | ConnState::Connecting)
+                || counts_for(&peer.id) != Some(track)
+            {
+                continue;
+            }
+            viewers.viewers += 1;
+            if state != ConnState::Connected {
+                continue;
+            }
+            viewers.connected += 1;
+            let Ok(t) = peer.telemetry.try_lock() else {
+                continue;
+            };
+            if t.is_locally_congested() {
+                viewers.congested += 1;
+            }
+            let fresh = t
+                .sampled_at
+                .is_some_and(|time| now.saturating_duration_since(time) < Duration::from_secs(9));
+            if fresh {
+                if let Some(loss) = t.loss_frac {
+                    losses.push((peer.id, loss));
+                }
+                if let Some(rtt) = t.rtt_ms {
+                    viewers.rtts.push(rtt);
+                }
+            }
+        }
+        viewers.losses = losses.iter().map(|&(_, loss)| loss).collect();
+        viewers.loss = match simulcast.as_ref() {
+            Some(simulcast) => simulcast.allocator.track_loss(
+                now,
+                track,
+                losses.iter().map(|(id, loss)| (id, *loss)),
+            ),
+            None => broadcast_loss(viewers.losses.iter().copied()),
+        };
+        viewers
+    }
+
+    /// A viewer's telemetry, for the allocator.
+    fn report_viewer(&self, now: Instant, peer: &PeerInvite, report: ViewerReport) {
+        {
+            let mut simulcast = self.simulcast.lock().unwrap();
+            let Some(simulcast) = simulcast.as_mut() else {
+                return;
+            };
+            let top_kbps = simulcast.top_kbps;
+            simulcast.allocator.report(now, peer.id, report, top_kbps);
+        }
+        self.reconcile(None);
+    }
+
+    /// Points every viewer at the track the allocator gives it, and asks
+    /// each track a viewer is moving to for a keyframe, unless one of
+    /// `keyframe_of` is about to go out.
+    fn reconcile(&self, keyframe_of: Option<Track>) {
+        let mut wanted = [false; 2];
+        {
+            let simulcast = self.simulcast.lock().unwrap();
+            let Some(simulcast) = simulcast.as_ref() else {
+                return;
+            };
+            for peer in self.peers.lock().unwrap().iter() {
+                if peer.conn_state() != ConnState::Connected {
+                    continue;
+                }
+                let track = simulcast.allocator.track(&peer.id);
+                let mut tracks = peer.tracks.lock().unwrap();
+                if tracks.want(track) && tracks.current() != track && keyframe_of != Some(track) {
+                    wanted[track_index(track)] = true;
+                }
+            }
+        }
+        for track in [Track::Top, Track::Low] {
+            if wanted[track_index(track)] {
+                self.request_keyframe(track);
+            }
+        }
+    }
+
+    /// Asks `track`'s encoder for a keyframe, through its pacer.
+    fn request_keyframe(&self, track: Track) {
+        let trigger = match track {
+            Track::Top => Some(self.keyframe_trigger.clone()),
+            Track::Low => self.low_keyframes.lock().unwrap().clone(),
+        };
+        if let Some(trigger) = trigger {
+            trigger();
+        }
+    }
+
+    /// Keyframe requests on behalf of `peer` (it joined, lost data or its
+    /// send queue overflowed): they go to the track it is moving to, or the
+    /// one it is on.
+    fn keyframes_for(self: &Arc<Self>, peer: &Arc<PeerInvite>) -> Arc<dyn Fn() + Send + Sync> {
+        let (publisher, peer) = (Arc::downgrade(self), Arc::downgrade(peer));
+        Arc::new(move || {
+            if let (Some(publisher), Some(peer)) = (publisher.upgrade(), peer.upgrade()) {
+                let track = peer.tracks.lock().unwrap().wanted();
+                publisher.request_keyframe(track);
+            }
+        })
     }
 
     pub fn push_audio(&self, pts_ms: u64, payload: Vec<u8>) {
@@ -1205,6 +1541,7 @@ impl Publisher {
         };
         let frame = MediaFrame {
             track: TRACK_AUDIO,
+            rendition: Track::Top,
             format: None,
             group_id,
             object_id,
@@ -1274,6 +1611,12 @@ impl Publisher {
                 .collect()
         });
         *peer.lag.lock().unwrap() = peer.reads_tagged_video().then(LagCap::new);
+        if !peer.reads_tagged_video()
+            && let Some(simulcast) = self.simulcast.lock().unwrap().as_mut()
+        {
+            // An older version can only take the top track.
+            simulcast.allocator.pin_top(Instant::now(), peer.id);
+        }
         {
             let mut peers = self.peers.lock().unwrap();
             peers.retain(|p| {
@@ -1316,12 +1659,14 @@ impl Publisher {
             ),
         );
         let mut route_log = RouteLog::new(Instant::now(), connected_route);
-        (self.keyframe_trigger)();
+        // Keyframe requests for this viewer go to the track it is on.
+        let kf_ctrl = self.keyframes_for(&peer);
+        (kf_ctrl)();
 
         let mut stop_rx = peer.stop.subscribe();
         let conn_v = conn.clone();
         let peer_v = peer.clone();
-        let kf_trigger = self.keyframe_trigger.clone();
+        let kf_trigger = kf_ctrl.clone();
         let mut stop_v = peer.stop.subscribe();
         let video_task = tokio::spawn(async move {
             Self::run_video_sender(conn_v, vrx, peer_v, kf_trigger, &mut stop_v).await;
@@ -1333,7 +1678,6 @@ impl Publisher {
             Self::run_audio_sender(conn_a, arx, &mut stop_a).await;
         });
 
-        let kf_ctrl = self.keyframe_trigger.clone();
         let mut last_kf_ctrl = Instant::now() - Duration::from_secs(1);
         loop {
             tokio::select! {
@@ -1367,6 +1711,7 @@ impl Publisher {
                             }
                             let rtt_ms = selected_path_rtt_ms(&conn);
                             let mut frame_loss = None;
+                            let mut report = None;
                             if let Ok(mut t) = peer.telemetry.lock() {
                                 t.record_telemetry(
                                     Instant::now(),
@@ -1379,6 +1724,20 @@ impl Publisher {
                                     newest_pts_ms,
                                 );
                                 frame_loss = t.frame_loss;
+                                // The congestion window says little while the
+                                // track is app-limited (it stays near what the
+                                // low track uses), so the allocator gets no
+                                // capacity estimate and probes the top track
+                                // with its backoff instead.
+                                report = Some(ViewerReport {
+                                    route: selected_route(&conn),
+                                    loss: t.loss_frac,
+                                    delivered_kbps: t.kbps,
+                                    capacity_kbps: None,
+                                });
+                            }
+                            if let Some(report) = report {
+                                self.report_viewer(Instant::now(), &peer, report);
                             }
                             let rtt = rtt_ms.map(|ms| Duration::from_secs_f64(ms / 1000.0));
                             let lag_change = peer
@@ -1430,6 +1789,9 @@ impl Publisher {
         let _ = peer.stop.send(true);
         video_task.abort();
         audio_task.abort();
+        if let Some(simulcast) = self.simulcast.lock().unwrap().as_mut() {
+            simulcast.allocator.leave(Instant::now(), &peer.id);
+        }
         peer.state.store(ConnState::Disconnected as u8, Relaxed);
         *peer.ended_at.lock().unwrap() = Some(Instant::now());
         conn.close(0u32.into(), b"done");
@@ -2221,6 +2583,7 @@ mod tests {
             decoders: Mutex::new(None),
             remote: Mutex::new(None),
             lag: Mutex::new(None),
+            tracks: Mutex::new(TrackSwitch::default()),
             stop,
         })
     }
@@ -2255,6 +2618,7 @@ mod tests {
             for object_id in 0..3u32 {
                 tx.send(MediaFrame {
                     track: TRACK_VIDEO,
+                    rendition: Track::Top,
                     format: Some(VideoFormat::H264),
                     group_id,
                     object_id,
@@ -2297,6 +2661,7 @@ mod tests {
             for object_id in 0..AUDIO_GROUP_FRAMES as u32 {
                 tx.send(MediaFrame {
                     track: TRACK_AUDIO,
+                    rendition: Track::Top,
                     format: None,
                     group_id,
                     object_id,
@@ -3249,6 +3614,239 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         reader.abort();
+        Ok(())
+    }
+
+    /// A video frame a viewer got: its group, whether it is a keyframe, and
+    /// its payload.
+    type Seen = (u64, bool, Vec<u8>);
+
+    /// Subscribes to `offer` as a current viewer and records each video
+    /// frame with its group. Once a second it reports the newest frame it
+    /// received and that it received `share` of the frames: below 1, a path
+    /// that loses the rest.
+    async fn watch_recording_groups(
+        offer: MoqOffer,
+        nick: &'static str,
+        share: f64,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    ) -> Result<()> {
+        let endpoint = bind_endpoint(true, false).await?;
+        let conn = endpoint.connect(offer.addr.clone(), ALPN).await?;
+        let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
+        let subscribe = ControlMsg::Subscribe {
+            stream_id: offer.stream_id,
+            token: offer.token,
+            nick: nick.into(),
+            decoders: Some(vec![VideoFormat::H264.name().into()]),
+        };
+        write_control(&mut ctrl_send, &subscribe).await?;
+        ensure!(matches!(
+            read_control(&mut ctrl_recv).await?,
+            ControlMsg::SubscribeOk { .. }
+        ));
+        let newest = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicU64::new(0));
+        let reader = tokio::spawn({
+            let (conn, newest, received) = (conn.clone(), newest.clone(), received.clone());
+            async move {
+                while let Ok(mut recv) = conn.accept_uni().await {
+                    let (seen, newest, received) = (seen.clone(), newest.clone(), received.clone());
+                    tokio::spawn(async move {
+                        let mut header = [0u8; 10];
+                        if recv.read_exact(&mut header).await.is_err()
+                            || header[0] != TRACK_VIDEO_TAGGED
+                        {
+                            return;
+                        }
+                        let group = u64::from_be_bytes(header[1..9].try_into().unwrap());
+                        while let Ok(Some((_, pts_ms, keyframe, payload))) =
+                            read_object(&mut recv).await
+                        {
+                            seen.lock().unwrap().push((group, keyframe, payload));
+                            received.fetch_add(1, Relaxed);
+                            newest.fetch_max(pts_ms + 1, Relaxed);
+                        }
+                    });
+                }
+            }
+        });
+        loop {
+            let frames = (received.load(Relaxed) as f64 * share) as u64;
+            let telemetry = ControlMsg::Telemetry {
+                decoded_fps: 60,
+                buffer_ms: 50,
+                acked_bytes: frames * 1_000,
+                acked_frames: frames,
+                dropped_groups: 0,
+                request_keyframe: false,
+                newest_pts_ms: newest.load(Relaxed).checked_sub(1),
+            };
+            if write_control(&mut ctrl_send, &telemetry).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        reader.abort();
+        Ok(())
+    }
+
+    /// The tracks a viewer got, in group order: each group's track (by its
+    /// payload), checking that no group mixes tracks and that the viewer
+    /// saw consecutive groups from 1, each starting with a keyframe.
+    fn tracks_by_group(seen: &[Seen]) -> Result<Vec<Vec<u8>>> {
+        let mut groups: std::collections::BTreeMap<u64, (bool, Vec<u8>)> = Default::default();
+        for (group, keyframe, payload) in seen {
+            let entry = groups.entry(*group).or_insert((false, payload.clone()));
+            entry.0 |= *keyframe;
+            ensure!(entry.1 == *payload, "group {group} mixes tracks");
+        }
+        let ids: Vec<u64> = groups.keys().copied().collect();
+        ensure!(
+            ids.iter().copied().eq(1..=ids.len() as u64),
+            "groups were not consecutive from 1: {ids:?}"
+        );
+        ensure!(
+            groups.values().all(|(keyframe, _)| *keyframe),
+            "a group came without its keyframe"
+        );
+        Ok(groups.into_values().map(|(_, track)| track).collect())
+    }
+
+    /// The tracks in `tracks`, each run of groups of one track once.
+    fn runs(tracks: &[Vec<u8>]) -> Vec<&[u8]> {
+        let mut runs: Vec<&[u8]> = Vec::new();
+        for track in tracks {
+            if runs.last() != Some(&track.as_slice()) {
+                runs.push(track);
+            }
+        }
+        runs
+    }
+
+    /// Ana and Lia watch on clean paths, Lia from a version without
+    /// simulcast; Eli's path loses 90% of the top track. Eli moves to the
+    /// low track at its first keyframe and back to the top track at the top
+    /// track's next keyframe once the low encoder stops; the others only
+    /// ever get the top track, and nobody sees a gap in its groups.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn each_viewer_gets_one_track_and_moves_at_a_keyframe_of_the_other() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-simulcast-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        init_runtime(Handle::current());
+        let host = MediaEndpoint::bind(true, MediaPorts::default(), log.clone()).await?;
+        let top_requests = Arc::new(AtomicU64::new(0));
+        let low_requests = Arc::new(AtomicU64::new(0));
+        let counter = |requests: &Arc<AtomicU64>| -> Arc<dyn Fn() + Send + Sync> {
+            let requests = requests.clone();
+            Arc::new(move || {
+                requests.fetch_add(1, Relaxed);
+            })
+        };
+        let publisher = Publisher::start_on(
+            host.clone(),
+            Uuid::new_v4(),
+            "H264".into(),
+            1920,
+            1080,
+            60,
+            false,
+            log.clone(),
+            counter(&top_requests),
+        )?;
+        publisher.enable_simulcast(4_500, counter(&low_requests));
+        let (ana, eli) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let lia = Arc::new(Mutex::new(Vec::new()));
+        let watch = |nick, share, seen: &Arc<Mutex<Vec<Seen>>>| -> Result<_> {
+            let offer = publisher.create_invite(4)?;
+            Ok(tokio::spawn(watch_recording_groups(offer, nick, share, seen.clone())))
+        };
+        let viewers = [
+            watch("Ana", 1.0, &ana)?,
+            watch("Eli", 0.1, &eli)?,
+            tokio::spawn(watch_as_older_viewer(publisher.create_invite(4)?, lia.clone())),
+        ];
+        eventually(5, "the viewers did not connect", || {
+            let peers = publisher.peers_snapshot();
+            peers.len() == 3 && peers.iter().all(|peer| peer.conn_state() == ConnState::Connected)
+        })
+        .await?;
+        let ana_peer = publisher
+            .peers_snapshot()
+            .into_iter()
+            .find(|peer| peer.nick.lock().unwrap().as_deref() == Some("Ana"))
+            .context("Ana not found")?;
+        let mut ana_worst_loss = 0.0f64;
+
+        // The media side: a GOP every half second on each track, the low
+        // encoder started when the publisher asks and stopped 3 s later.
+        let (t0, mut low_frames, mut low_since) = (Instant::now(), None::<u64>, None);
+        let mut top_requests_at_stop = None;
+        for frame in 0..60 * 12u64 {
+            if let Some(loss) = ana_peer.telemetry.lock().unwrap().frame_loss {
+                ana_worst_loss = ana_worst_loss.max(loss);
+            }
+            let pts_ms = frame * 1000 / 60;
+            publisher.push_video(VideoFormat::H264, pts_ms, frame % 30 == 0, b"top".to_vec());
+            if let Some(low) = low_frames.as_mut() {
+                publisher.push_track_video(
+                    Track::Low,
+                    VideoFormat::H264,
+                    pts_ms,
+                    *low % 30 == 0,
+                    b"low".to_vec(),
+                );
+                *low += 1;
+            }
+            let now = Instant::now();
+            match (publisher.low_encoder(now), low_since) {
+                (LowEncoder::Start, None) => {
+                    publisher.low_starting();
+                    low_frames = Some(0);
+                    low_since = Some(now);
+                }
+                (_, Some(since))
+                    if top_requests_at_stop.is_none()
+                        && now.duration_since(since) >= Duration::from_secs(3) =>
+                {
+                    top_requests_at_stop = Some(top_requests.load(Relaxed));
+                    publisher.low_stopped(now);
+                }
+                _ => {}
+            }
+            if top_requests_at_stop.is_some() && publisher.viewers_on(Track::Low) == 0 {
+                low_frames = None;
+            }
+            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                t0 + Duration::from_micros((frame + 1) * 16_666),
+            ))
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for viewer in viewers {
+            viewer.abort();
+        }
+        drop(publisher);
+        let text = log.export();
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        let top_at_stop = top_requests_at_stop.context("the low encoder never started")?;
+        let eli = tracks_by_group(&eli.lock().unwrap())?;
+        assert_eq!(runs(&eli), [&b"top"[..], b"low", b"top"], "Eli's tracks");
+        assert!(
+            top_requests.load(Relaxed) > top_at_stop,
+            "moving Eli back did not ask the top track for a keyframe"
+        );
+        let ana = tracks_by_group(&ana.lock().unwrap())?;
+        assert_eq!(runs(&ana), [&b"top"[..]], "Ana's tracks");
+        // Only frames of her own track count as offered to her: counting the
+        // low track's frames too would show half of them lost.
+        assert!(ana_worst_loss < 0.2, "Ana's frame loss reached {ana_worst_loss}");
+        let lia = lia.lock().unwrap();
+        assert!(!lia.is_empty(), "the older viewer got no frame");
+        assert!(lia.iter().all(|payload| payload.as_slice() == b"top"));
+        assert_eq!(text.matches("trilha de vídeo: alta → baixa").count(), 1, "{text}");
+        assert_eq!(text.matches("trilha de vídeo: baixa → alta").count(), 1, "{text}");
         Ok(())
     }
 
