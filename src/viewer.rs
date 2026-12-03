@@ -291,6 +291,11 @@ async fn gstreamer_moq_in_process_pipeline() -> Result<()> {
 }
 
 impl Viewer {
+    /// The subscription this viewer plays, to pass on to a friend.
+    pub fn subscriber(&self) -> &Arc<SubscriberState> {
+        &self.subscriber
+    }
+
     pub fn connect(
         signal: Signal,
         nick: String,

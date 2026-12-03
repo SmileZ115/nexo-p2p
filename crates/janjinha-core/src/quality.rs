@@ -180,6 +180,8 @@ pub struct Adaptive {
     pub network: bool,
     scale_for_network: bool,
     step: usize,
+    /// Highest rung recovery may promote into (0 = the full profile).
+    top_step: usize,
     recovering: bool,
     pressure_samples: u8,
     loss_samples: u8,
@@ -304,6 +306,7 @@ impl Adaptive {
             network,
             scale_for_network: matches!(quality, Quality::Auto { .. }),
             step: 0,
+            top_step: 0,
             recovering: false,
             pressure_samples: 0,
             loss_samples: 0,
@@ -330,6 +333,39 @@ impl Adaptive {
     /// Current rung of the quality ladder (0 = full profile); see `smaller_profile`.
     pub fn step(&self) -> usize {
         self.step
+    }
+
+    /// Whether every rung is held at 30 fps because the encoder could not
+    /// make 60 frames a second whatever their size (`encoder_gave_up`).
+    pub fn fps_capped(&self) -> bool {
+        self.fps_capped
+    }
+
+    /// Caps the ladder at `rung` (0 = the full profile): the controller
+    /// starts there and recovery never promotes above it. The low track of
+    /// a simulcast broadcast stops at 540p60 this way; every other rule of
+    /// the ladder (60 fps first, hysteresis, probe backoff) is unchanged.
+    pub fn with_top_rung(mut self, rung: usize) -> Self {
+        self.top_step = rung.min(PROFILE_STEPS.len() - 1);
+        self.step = self.step.max(self.top_step);
+        self
+    }
+
+    /// Starts at `kbps` instead of the full bitrate, on the highest rung
+    /// (not above the top rung) that bitrate keeps, as if the bitrate had
+    /// just been cut there; recovery climbs from it after the usual wait.
+    pub fn starting_at(mut self, kbps: u32) -> Self {
+        let kbps = kbps.clamp(MIN_VIDEO_KBPS, self.initial_kbps.max(MIN_VIDEO_KBPS));
+        self.target_kbps = kbps;
+        self.start_kbps = kbps;
+        self.step = self.top_step;
+        while self.scale_for_network
+            && self.step + 1 < PROFILE_STEPS.len()
+            && !self.keeps_rung(kbps, self.step)
+        {
+            self.step += 1;
+        }
+        self
     }
 
     /// The broadcast now encodes `format`: a more efficient one reaches
@@ -575,7 +611,7 @@ impl Adaptive {
                     self.clean_since = Some(now);
                     reason = "PCC · recuperação em degrau (FPS)";
                 }
-            } else if self.step > 0 && encoder_healthy && self.may_promote(now) {
+            } else if self.step > self.top_step && encoder_healthy && self.may_promote(now) {
                 let wait = if self.recovering {
                     RECOVERY_STEP_DURATION
                 } else {
@@ -646,7 +682,7 @@ impl Adaptive {
             };
             let clean_elapsed = now.saturating_duration_since(*self.clean_since.get_or_insert(now));
             if clean_elapsed >= wait {
-                let step_ceiling = if self.scale_for_network && self.step > 0 {
+                let step_ceiling = if self.scale_for_network && self.step > self.top_step {
                     self.threshold(self.step - 1).min(limit)
                 } else {
                     limit
@@ -667,7 +703,7 @@ impl Adaptive {
                     self.clean_since = Some(now);
                     reason = "PCC · recuperação em degrau (bitrate)";
                     (self.target_kbps + increment).min(step_ceiling)
-                } else if self.step > 0
+                } else if self.step > self.top_step
                     && (!self.scale_for_network || self.target_kbps >= self.threshold(self.step - 1))
                     && self.may_promote(now)
                 {
@@ -837,7 +873,7 @@ impl Adaptive {
             }
         } else {
             self.pressure_samples = 0;
-            let can_raise = self.step > 0
+            let can_raise = self.step > self.top_step
                 && (!self.scale_for_network || target >= self.threshold(self.step - 1));
             if can_raise && !losing_packets && !congested {
                 self.stable_samples += 1;

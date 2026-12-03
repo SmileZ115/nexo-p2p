@@ -4,8 +4,11 @@ use eframe::egui::{self, RichText, Stroke, Vec2};
 
 use anyhow::{Context, Result, ensure};
 
+use janjinha_core::network::advice;
+
 use crate::{
     diagnostics::Diagnostics,
+    network,
     preferences::{OpusMode, OpusSettings, Preferences, Theme, VideoEncoder},
     signal,
 };
@@ -161,6 +164,7 @@ impl Desktop {
                                         self.host.log.directory(),
                                         self.preparing_report,
                                     );
+                                    direct_connection(ui, self.host.options.lan);
                                 }
                                 SettingsTab::Profile(tab) => {
                                     choose_image = settings.profile_editor.show(
@@ -291,6 +295,15 @@ fn general(
             &mut settings.preferences.room_sounds,
             "Sons de entrada e saída",
         );
+        ui.checkbox(
+            &mut settings.preferences.forward_streams,
+            "Repassar transmissões para amigos sem conexão direta",
+        )
+        .on_hover_text(
+            "Quando um amigo não consegue conexão direta com quem transmite, este \
+             aplicativo pode repassar a transmissão que você já está assistindo. \
+             Usa o seu upload para uma cópia.",
+        );
     });
     section(ui, "", |ui| {
         ui.collapsing("Configurações avançadas", |ui| {
@@ -354,6 +367,37 @@ fn general(
         })
         .inner
     })
+}
+
+/// What the network check found and what the user can change for more
+/// friends to connect directly instead of through the relay.
+fn direct_connection(ui: &mut egui::Ui, lan: bool) {
+    section(ui, "Conexão direta", |ui| {
+        if lan {
+            ui.weak("No modo LAN a conexão é sempre direta.");
+            return;
+        }
+        let Some(facts) = network::facts() else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Verificando a rede…");
+            });
+            return;
+        };
+        ui.label(format!("IPv6: {}", network::ipv6_label(facts.ipv6())));
+        ui.label(format!("Roteador: {}", network::nat_label(facts.nat())));
+        if let Some(port) = facts.port_v4 {
+            ui.label(format!("Porta UDP de mídia: {port}"));
+        }
+        let tips = advice(&facts);
+        if tips.is_empty() {
+            ui.weak("Nada a mudar: com IPv6 nativo, amigos que também têm IPv6 conectam direto.");
+        }
+        for tip in tips {
+            ui.add_space(4.0);
+            ui.colored_label(ui.visuals().warn_fg_color, network::advice_text(tip));
+        }
+    });
 }
 
 fn audio(ui: &mut egui::Ui, opus: &mut OpusSettings, ignore_discord_audio: &mut bool) {

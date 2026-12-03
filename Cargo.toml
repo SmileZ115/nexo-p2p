@@ -1,6 +1,6 @@
 [package]
 name = "janjinha"
-version = "0.22.13"
+version = "0.22.14"
 edition = "2024"
 rust-version = "1.91"
 publish = false
@@ -21,8 +21,10 @@ gst = { package = "gstreamer", version = "0.24", features = ["v1_22"] }
 gst-app = { package = "gstreamer-app", version = "0.24", features = ["v1_22"] }
 gst-video = { package = "gstreamer-video", version = "0.24", features = ["v1_22"] }
 janjinha-core = { path = "crates/janjinha-core" }
-iroh = { version = "1.5", default-features = false, features = ["platform-verifier", "portmapper", "tls-ring"] }
+iroh = { version = "1.5", default-features = false, features = ["platform-verifier", "portmapper", "tls-ring", "unstable-net-report"] }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+netdev = "0.47"
+noq-proto = { version = "1.5", default-features = false }
 k256 = { version = "0.13", default-features = false, features = ["schnorr", "std"] }
 resvg = { version = "0.45", default-features = false }
 regex = "1"

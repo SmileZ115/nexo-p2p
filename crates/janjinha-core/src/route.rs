@@ -7,14 +7,19 @@
 
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 /// How often a connection whose route does not change is reported again.
 const STILL_EVERY: Duration = Duration::from_secs(30);
 
-/// Path a QUIC connection's packets take.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Path a QUIC connection's packets take. Friends tell each other their
+/// routes, so a value this version does not know reads as `Unknown`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Route {
     Direct,
     Relay,
+    #[serde(other)]
     Unknown,
 }
 

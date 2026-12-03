@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -13,6 +13,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use janjinha_core::keyframe::{KeyframePacer, Request as KeyframeRequest};
+use janjinha_core::simulcast::{self, LowBlocked, LowEncoder, LowGate, TopEncoder, Track};
 
 use crate::{
     audio,
@@ -105,7 +106,43 @@ pub struct Broadcast {
     last_keyframe: Instant,
     request_keyframe: Arc<dyn Fn() + Send + Sync>,
     preview: Preview,
+    /// The low track, while its encoder runs.
+    low: Option<LowTrack>,
+    low_gate: LowGate,
+    /// Where the low track's keyframe requests go while its encoder runs.
+    low_target: KeyframeTarget,
+    low_keyframes: Arc<Mutex<KeyframePacer>>,
+    request_low_keyframe: Arc<dyn Fn() + Send + Sync>,
+    /// Error of the low track's encoder, handled at the next monitor.
+    low_failed: Option<String>,
 }
+
+/// An encoder and a pad its output reaches, for keyframe requests.
+type KeyframeTarget = Arc<Mutex<Option<(gst::Element, gst::Pad)>>>;
+
+/// The low track of a simulcast broadcast while its encoder runs.
+struct LowTrack {
+    branch: LowBranch,
+    /// Its own quality ladder, capped at 540p60 (`simulcast::low_controller`).
+    adaptive: Adaptive,
+    /// Size, frame rate and bitrate it is encoded at.
+    preset: Preset,
+    started: Instant,
+    /// Its encoder made its first keyframe.
+    keyframed: Arc<AtomicBool>,
+    last_keyframe: Instant,
+    /// Since when its viewers are moving back to the top track before the
+    /// encoder stops.
+    stopping: Option<Instant>,
+}
+
+/// How long the low track's encoder may take to make its first keyframe
+/// (the allocator counts its waiting viewers for the top track after as
+/// long).
+const LOW_START_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a stopping low track keeps encoding for its viewers to move
+/// back to the top track (at the top's next keyframe, at most 1 s away).
+const LOW_DRAIN: Duration = Duration::from_secs(3);
 
 #[derive(Clone)]
 pub struct BroadcastOptions {
@@ -675,25 +712,19 @@ impl Broadcast {
         // The encoder changes with the codec: look it up on each request.
         // Weak: the publisher holding this closure is held by the pipeline.
         let kf_pipeline = pipeline.downgrade();
-        let force_keyframe: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let Some(pipeline) = kf_pipeline.upgrade() else {
-                return;
-            };
-            let ev = gst_video::UpstreamForceKeyUnitEvent::builder()
-                .all_headers(true)
-                .build();
-            if let Some(enc) = pipeline.by_name("video_encoder") {
-                let _ = enc.send_event(ev.clone());
-            }
-            if let Some(pad) = pipeline
-                .by_name("video")
-                .and_then(|video| video.static_pad("sink"))
-            {
-                let _ = pad.push_event(ev);
+        let force_top: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(pipeline) = kf_pipeline.upgrade() {
+                force_keyframe(
+                    pipeline.by_name("video_encoder").as_ref(),
+                    pipeline
+                        .by_name("video")
+                        .and_then(|video| video.static_pad("sink"))
+                        .as_ref(),
+                );
             }
         });
         let keyframes = Arc::new(Mutex::new(KeyframePacer::new(MIN_FORCED_KEYFRAME_INTERVAL)));
-        let request_keyframe = paced_keyframes(keyframes.clone(), force_keyframe);
+        let request_keyframe = paced_keyframes(keyframes.clone(), force_top);
         let publisher = moq::Publisher::start(
             options.id,
             options.lan,
@@ -774,6 +805,18 @@ impl Broadcast {
                 active_preset.kbps = start_kbps;
             }
         }
+        // The low track's forced keyframes go through their own pacer to
+        // its encoder while one runs (invariant 10).
+        let low_target = KeyframeTarget::default();
+        let low_keyframes = Arc::new(Mutex::new(KeyframePacer::new(MIN_FORCED_KEYFRAME_INTERVAL)));
+        let target = low_target.clone();
+        let force_low: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some((encoder, output)) = target.lock().ok().and_then(|target| target.clone()) {
+                force_keyframe(Some(&encoder), Some(&output));
+            }
+        });
+        let request_low_keyframe = paced_keyframes(low_keyframes.clone(), force_low);
+        publisher.enable_simulcast(active_preset.kbps, request_low_keyframe.clone());
         let mut broadcast = Self {
             id: options.id,
             title: options.title.clone(),
@@ -804,6 +847,12 @@ impl Broadcast {
             last_keyframe: Instant::now(),
             request_keyframe,
             preview,
+            low: None,
+            low_gate: LowGate::default(),
+            low_target,
+            low_keyframes,
+            request_low_keyframe,
+            low_failed: None,
         };
         if let Err(error) = broadcast.pipeline.set_state(gst::State::Playing) {
             match broadcast.media_error_with_source() {
@@ -879,6 +928,12 @@ impl Broadcast {
         for message in self.pipeline.bus()?.iter() {
             use gst::MessageView;
             match message.view() {
+                // The low track's encoder failing stops the low track only.
+                MessageView::Error(error) if error.src().is_some_and(in_low_track) => {
+                    let source = error.src().map(|src| src.name()).unwrap_or_default();
+                    self.low_failed
+                        .get_or_insert_with(|| format!("{source} · {}", error.error()));
+                }
                 MessageView::Error(error) => {
                     let gst_error = error.error();
                     let src_name = error.src().map(|src| src.name());
@@ -957,77 +1012,53 @@ impl Broadcast {
 
     pub fn monitor(&mut self, total_viewers: usize) {
         self.metrics.poll(self.preset.fps, &self.log);
+        // The codec first: a swap moves the low track's encoder too.
         self.follow_viewers();
+        let now = Instant::now();
+        let total_viewers = total_viewers.max(self.viewer_count());
+        self.adapt_top(now, total_viewers);
+        self.run_low_track(now);
+        self.adapt_low(now, total_viewers);
+    }
+
+    /// Frames per second out of the top encoder; `None` while the source
+    /// is idle.
+    fn top_encoded_fps(&self) -> Option<u32> {
+        let sample = self.metrics.latest?;
+        let idle_source = sample.capture_fps < 4 && sample.encoded_fps <= sample.capture_fps;
+        (!idle_source).then_some(sample.encoded_fps)
+    }
+
+    /// The top track's controller, fed by the viewers that count for it:
+    /// every viewer, but those on the low track or moving between tracks.
+    fn adapt_top(&mut self, now: Instant, total_viewers: usize) {
         {
-            let adaptive = &mut self.adaptive;
-            let snapshot = self.publisher.peers_snapshot();
-            let mut viewers = 0;
-            let mut connected_peers = 0;
-            let mut congested_peers = 0;
-            let mut losses = Vec::new();
-            let mut rtts = Vec::new();
-            for peer in snapshot.iter().filter(|peer| {
-                matches!(
-                    peer.conn_state(),
-                    moq::ConnState::Connected | moq::ConnState::Connecting
-                )
-            }) {
-                viewers += 1;
-                if peer.conn_state() != moq::ConnState::Connected {
-                    continue;
-                }
-                connected_peers += 1;
-                if let Ok(t) = peer.telemetry.try_lock() {
-                    if t.is_locally_congested() {
-                        congested_peers += 1;
-                    }
-                    let fresh = t
-                        .sampled_at
-                        .is_some_and(|time| time.elapsed() < Duration::from_secs(9));
-                    if fresh {
-                        if let Some(loss) = t.loss_frac {
-                            losses.push(loss);
-                        }
-                        if let Some(rtt) = t.rtt_ms {
-                            rtts.push(rtt);
-                        }
-                    }
-                }
-            }
-            let congested = connected_peers > 0 && congested_peers >= (connected_peers / 2) + 1;
-            let keyframe_interval = if losses.iter().any(|&l| l >= 0.01) {
+            let top = self.publisher.track_viewers(now, Track::Top);
+            let viewers = top.viewers;
+            let congested = top.connected > 0 && top.congested > top.connected / 2;
+            let keyframe_interval = if top.losses.iter().any(|&l| l >= 0.01) {
                 Duration::from_secs(2)
             } else {
                 Duration::from_secs(4)
             };
-            if viewers > 0 && self.last_keyframe.elapsed() >= keyframe_interval {
+            let watched = viewers > 0 || self.publisher.viewers_on(Track::Top) > 0;
+            if watched && self.last_keyframe.elapsed() >= keyframe_interval {
                 (self.request_keyframe)();
                 self.last_keyframe = Instant::now();
             }
-            let loss = janjinha_core::delivery::broadcast_loss(losses);
-            let max_rtt = aggregate_peer_metric(rtts);
-            let idle_source = self
-                .metrics
-                .latest
-                .is_some_and(|sample| sample.capture_fps < 4 && sample.encoded_fps <= sample.capture_fps);
-            let encoded_fps = if idle_source {
-                None
-            } else {
-                self.metrics.latest.map(|sample| sample.encoded_fps)
-            };
+            let loss = top.loss;
+            let max_rtt = aggregate_peer_metric(top.rtts);
+            let encoded_fps = self.top_encoded_fps();
             let target_fps = self.preset.fps;
-            let fps_floor = (target_fps * 2) / 3;
             let slow = self.metrics.latest.is_some_and(|sample| {
-                sample.encoded_fps < fps_floor
-                    && (sample.capture_fps >= fps_floor
-                        || (sample.capture_fps >= 8
-                            && sample.encoded_fps * 5 < sample.capture_fps * 4))
+                below_fps_floor(sample.capture_fps, sample.encoded_fps, target_fps)
             });
+            let adaptive = &mut self.adaptive;
             if let Some(change) = adaptive.adjust_pcc(
                 Instant::now(),
                 quality::Signals {
                     viewers,
-                    total_viewers: total_viewers.max(viewers),
+                    total_viewers,
                     loss_rate: loss,
                     rtt_ms: max_rtt,
                     congested,
@@ -1083,6 +1114,7 @@ impl Broadcast {
                     );
                 }
                 self.preset.kbps = change.kbps;
+                self.publisher.set_top_kbps(change.kbps);
                 self.publisher
                     .update_meta(self.preset.width, self.preset.height, self.preset.fps);
                 self.log.info(
@@ -1098,6 +1130,247 @@ impl Broadcast {
                 );
             }
         }
+    }
+
+    /// Starts the low track's encoder when a viewer needs it and the top
+    /// encoder has frames to spare, and stops it when no viewer has needed
+    /// it for a while (`Allocator::low_encoder`), when it fails, or when the
+    /// top encoder needs the machine (`LowGate`). Only network-adaptive
+    /// quality has a low track: a fixed bitrate is what every viewer gets.
+    fn run_low_track(&mut self, now: Instant) {
+        if let Some(error) = self.low_failed.take() {
+            if self.low.is_some() {
+                self.low_gate.failed(now);
+                self.stop_low_track(now, &format!("falha no codificador · {error}"));
+                self.remove_low_track();
+            }
+            return;
+        }
+        if self.low.as_ref().is_some_and(|low| low.stopping.is_some()) {
+            self.finish_low_stop(now);
+            return;
+        }
+        let top = TopEncoder {
+            nominal: self.nominal,
+            rung: self.adaptive.step(),
+            fps_capped: self.adaptive.fps_capped(),
+            capture_fps: self.metrics.latest.map(|sample| sample.capture_fps),
+            encoded_fps: self.top_encoded_fps(),
+            target_fps: self.preset.fps,
+        };
+        let blocked = self.low_gate.check(now, top, self.low.is_some());
+        let decision = self.publisher.low_encoder(now);
+        let reason = match self.low.as_ref() {
+            None => {
+                if decision == LowEncoder::Start && blocked.is_none() && self.adaptive.network {
+                    self.start_low_track(now);
+                }
+                return;
+            }
+            Some(low)
+                if !low.keyframed.load(Ordering::Relaxed)
+                    && now.saturating_duration_since(low.started) >= LOW_START_TIMEOUT =>
+            {
+                self.low_gate.failed(now);
+                "o codificador não fez o primeiro quadro-chave"
+            }
+            Some(_) => match blocked {
+                Some(blocked) => low_blocked_reason(blocked),
+                None if !self.adaptive.network => "qualidade fixa",
+                None if decision == LowEncoder::Stop => "sem espectadores na trilha baixa",
+                None => return,
+            },
+        };
+        self.stop_low_track(now, reason);
+        self.finish_low_stop(now);
+    }
+
+    fn start_low_track(&mut self, now: Instant) {
+        let start_kbps = self
+            .publisher
+            .low_start_kbps()
+            .unwrap_or(simulcast::LOW_MAX_KBPS);
+        let adaptive = simulcast::low_controller(self.adaptive.upload_kbps, start_kbps, now);
+        let preset = Preset {
+            kbps: adaptive.target_kbps,
+            ..adaptive.profile(self.nominal)
+        };
+        let keyframed = Arc::new(AtomicBool::new(false));
+        let on_frame = {
+            let (publisher, pacer) = (self.publisher.clone(), self.low_keyframes.clone());
+            let (seen, format) = (keyframed.clone(), self.codec.format());
+            move |buffer: &gst::BufferRef| {
+                let pts_ms = buffer.pts().map_or(0, |t| t.mseconds());
+                let keyframe = is_video_keyframe(buffer);
+                if keyframe {
+                    seen.store(true, Ordering::Relaxed);
+                    if let Ok(mut pacer) = pacer.lock() {
+                        pacer.keyframe_produced(Instant::now());
+                    }
+                }
+                if let Ok(map) = buffer.map_readable() {
+                    let payload = map.as_slice().to_vec();
+                    publisher.push_track_video(Track::Low, format, pts_ms, keyframe, payload);
+                }
+            }
+        };
+        // Its first keyframe moves the viewers waiting for it.
+        self.publisher.low_starting();
+        let frame_rate = (self.d3d_capture || preset.fps < self.nominal.fps).then_some(preset.fps);
+        // The top track's codec, which every viewer decodes (`CodecSwitch`).
+        let started = encoder_fragments(self.codec, preset, self.threads).and_then(|encoders| {
+            let mut failure = None;
+            for encoder in encoders {
+                match LowBranch::start(
+                    &self.pipeline,
+                    self.codec,
+                    &encoder_named(&encoder, LOW_ENCODER),
+                    (preset, frame_rate),
+                    self.d3d_capture,
+                    on_frame.clone(),
+                ) {
+                    Ok(branch) => return Ok(branch),
+                    Err(error) => failure = Some(error),
+                }
+            }
+            Err(failure.unwrap_or_else(|| anyhow!("Codificador {} indisponível.", self.codec.label())))
+        });
+        match started {
+            Ok(branch) => {
+                if let Ok(mut target) = self.low_target.lock() {
+                    *target = Some(branch.keyframe_target());
+                }
+                self.log.info(
+                    "pcc",
+                    format_args!(
+                        "trilha baixa iniciada · {}×{} a {} fps · {} kb/s · trilha alta={}×{} a {} fps",
+                        preset.width,
+                        preset.height,
+                        preset.fps,
+                        preset.kbps,
+                        self.preset.width,
+                        self.preset.height,
+                        self.preset.fps,
+                    ),
+                );
+                self.low = Some(LowTrack {
+                    branch,
+                    adaptive,
+                    preset,
+                    started: now,
+                    keyframed,
+                    last_keyframe: now,
+                    stopping: None,
+                });
+            }
+            Err(error) => {
+                self.publisher.low_stopped(now);
+                self.low_gate.failed(now);
+                self.log
+                    .warn("pcc", format_args!("trilha baixa não iniciou · {error:#}"));
+            }
+        }
+    }
+
+    /// Moves the low track's viewers back to the top track, at the top's
+    /// next keyframe; the low encoder keeps running until they are there
+    /// ([`Self::finish_low_stop`]), so they see no gap.
+    fn stop_low_track(&mut self, now: Instant, reason: &str) {
+        let Some(low) = self.low.as_mut().filter(|low| low.stopping.is_none()) else {
+            return;
+        };
+        low.stopping = Some(now);
+        self.publisher.low_stopped(now);
+        self.log
+            .info("pcc", format_args!("trilha baixa parada · motivo={reason}"));
+    }
+
+    /// Removes a stopping low track's encoder once no viewer receives it.
+    fn finish_low_stop(&mut self, now: Instant) {
+        let drained = self
+            .low
+            .as_ref()
+            .and_then(|low| low.stopping)
+            .is_some_and(|since| {
+                self.publisher.viewers_on(Track::Low) == 0
+                    || now.saturating_duration_since(since) >= LOW_DRAIN
+            });
+        if drained {
+            self.remove_low_track();
+        }
+    }
+
+    fn remove_low_track(&mut self) {
+        if let Some(low) = self.low.take() {
+            if let Ok(mut target) = self.low_target.lock() {
+                *target = None;
+            }
+            low.branch.stop(&self.pipeline);
+        }
+    }
+
+    /// The low track's controller, fed by the viewers that count for it
+    /// (worst viewer, invariant 15); its profile is capped at 540p60.
+    fn adapt_low(&mut self, now: Instant, total_viewers: usize) {
+        let capture_fps = self.metrics.latest.map(|sample| sample.capture_fps);
+        let Some(low) = self.low.as_mut().filter(|low| low.stopping.is_none()) else {
+            return;
+        };
+        let viewers = self.publisher.track_viewers(now, Track::Low);
+        let encoded = low.branch.encoded_fps();
+        let idle_source = capture_fps.is_some_and(|capture| capture < 4 && encoded <= capture);
+        let encoded_fps = (!idle_source).then_some(encoded);
+        let keyframe_interval = if viewers.losses.iter().any(|&loss| loss >= 0.01) {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(4)
+        };
+        if self.publisher.viewers_on(Track::Low) > 0
+            && now.saturating_duration_since(low.last_keyframe) >= keyframe_interval
+        {
+            (self.request_low_keyframe)();
+            low.last_keyframe = now;
+        }
+        let congested = viewers.connected > 0 && viewers.congested > viewers.connected / 2;
+        let target_fps = low.preset.fps;
+        let slow = capture_fps.is_some_and(|capture| below_fps_floor(capture, encoded, target_fps));
+        let Some(change) = low.adaptive.adjust_pcc(
+            now,
+            quality::Signals {
+                viewers: viewers.viewers,
+                total_viewers,
+                loss_rate: viewers.loss,
+                rtt_ms: aggregate_peer_metric(viewers.rtts),
+                congested,
+                below_fps_floor: slow,
+                capture_fps,
+                encoded_fps,
+                target_fps,
+            },
+        ) else {
+            return;
+        };
+        low.branch.set_bitrate(self.codec, change.kbps);
+        let profile = low.adaptive.profile(self.nominal);
+        low.branch.resize(low.preset, profile);
+        let previous = low.preset;
+        low.preset = Preset {
+            kbps: change.kbps,
+            ..profile
+        };
+        self.log.info(
+            "pcc",
+            format_args!(
+                "trilha baixa · alvo: {}->{} kb/s · {}×{} a {} fps · motivo={} · sinais={{loss={:?}, congested={congested}, fps={encoded_fps:?}/{target_fps}}}",
+                previous.kbps,
+                change.kbps,
+                profile.width,
+                profile.height,
+                profile.fps,
+                change.reason,
+                viewers.loss,
+            ),
+        );
     }
 
     /// Moves the broadcast to the most efficient codec every connected
@@ -1120,6 +1393,10 @@ impl Broadcast {
         match self.swap_to(codec) {
             Ok(()) => {
                 self.switch.switched(codec);
+                // A running low track still makes the old codec: it stops,
+                // its viewers move to the top track at the new codec's first
+                // keyframe, and it starts again in the new one if needed.
+                self.low_gate.codec_changed();
                 self.log.info(
                     "vídeo",
                     format_args!(
@@ -1144,13 +1421,8 @@ impl Broadcast {
     /// Replaces the running encoder with one for `codec`, at the current
     /// resolution, frame rate and bitrate.
     fn swap_to(&mut self, codec: Codec) -> Result<()> {
-        let encoders = if codec.is_gpu() {
-            hardware_encoders(codec.format(), self.preset)
-        } else {
-            vec![encoder_pipeline(codec, self.preset, self.threads)?]
-        };
         let mut failure = None;
-        for encoder in encoders {
+        for encoder in encoder_fragments(codec, self.preset, self.threads)? {
             match swap_encoder(&self.pipeline, codec, self.d3d_capture, &encoder) {
                 Ok(()) => {
                     self.codec = codec;
@@ -1244,6 +1516,7 @@ impl Broadcast {
             .by_name("video_encoder")
             .context("Codificador indisponível.")?;
         self.codec.set_bitrate(&encoder, requested.kbps);
+        self.publisher.set_top_kbps(requested.kbps);
         self.requested = requested;
         self.preset.kbps = requested.kbps;
         self.nominal.kbps = requested.kbps;
@@ -1343,16 +1616,262 @@ fn fit(mut preset: Preset, width: u32, height: u32) -> Preset {
 /// Scaling and encoding of the captured frames, up to the encoded stream:
 /// the `main_size` capsfilter the ladder resizes, then `encoder`.
 fn encode_branch(codec: Codec, preset: Preset, d3d_capture: bool, encoder: &str) -> String {
+    scaled_encode(codec, preset, d3d_capture, encoder, "main_size")
+}
+
+/// [`encode_branch`] with its capsfilter named `size`. A D3D11 capture is
+/// scaled on the GPU (`d3d11convert`) and reaches a hardware encoder in GPU
+/// memory (invariant 17).
+fn scaled_encode(
+    codec: Codec,
+    preset: Preset,
+    d3d_capture: bool,
+    encoder: &str,
+    size: &str,
+) -> String {
     let scaler = if d3d_capture {
         "d3d11convert"
     } else {
         "videoconvertscale"
     };
     format!(
-        "{scaler} ! capsfilter name=main_size caps={} ! {}{encoder}",
+        "{scaler} ! capsfilter name={size} caps={} ! {}{encoder}",
         main_caps(preset, d3d_capture),
         encoder_input(codec, d3d_capture),
     )
+}
+
+/// Name of the bin of the low track's encoder.
+const LOW_TRACK: &str = "low_track";
+/// Name of the low track's encoder element.
+const LOW_ENCODER: &str = "low_encoder";
+/// Name of the low track's capsfilter that its ladder resizes.
+const LOW_SIZE: &str = "low_size";
+/// Name of the appsink of the low track's encoded frames.
+const LOW_SINK: &str = "low_moq";
+
+/// Whether `object` belongs to the low track's encoder, running or
+/// removed (its elements keep their bin).
+fn in_low_track(object: &gst::Object) -> bool {
+    std::iter::successors(Some(object.clone()), |object| object.parent())
+        .any(|object| object.name() == LOW_TRACK)
+}
+
+/// `encoder` (a fragment whose encoder is named `video_encoder`, as
+/// `encoder_pipeline` and `hardware_encoders` make them) with its encoder
+/// named `name`: a bin's `by_name` searches child bins too.
+fn encoder_named(encoder: &str, name: &str) -> String {
+    encoder.replacen("name=video_encoder", &format!("name={name}"), 1)
+}
+
+/// Asks an encoder for a keyframe with the stream headers, both directly
+/// and upstream from `downstream`, a pad its output reaches.
+fn force_keyframe(encoder: Option<&gst::Element>, downstream: Option<&gst::Pad>) {
+    let event = gst_video::UpstreamForceKeyUnitEvent::builder()
+        .all_headers(true)
+        .build();
+    if let Some(encoder) = encoder {
+        let _ = encoder.send_event(event.clone());
+    }
+    if let Some(pad) = downstream {
+        let _ = pad.push_event(event);
+    }
+}
+
+/// The low track's encoder: a second encode branch off the captured frames
+/// (the `raw_video` tee), added to the running pipeline when a viewer
+/// needs the low track and removed when none does.
+struct LowBranch {
+    bin: gst::Bin,
+    /// The tee's request pad feeding the branch.
+    tee_pad: gst::Pad,
+    encoder: gst::Element,
+    /// Pad the encoded frames reach, for keyframe requests.
+    output: gst::Pad,
+    size: gst::Element,
+    rate_limit: RateLimit,
+    /// Frames encoded since the last [`LowBranch::encoded_fps`].
+    encoded: Arc<AtomicU64>,
+    sampled_at: Instant,
+}
+
+impl LowBranch {
+    /// Adds the branch to `pipeline`, encoding `preset` with `encoder` (a
+    /// fragment named [`LOW_ENCODER`]) at most `frame_rate` frames a second;
+    /// each encoded frame goes to `on_frame`.
+    fn start(
+        pipeline: &gst::Pipeline,
+        codec: Codec,
+        encoder: &str,
+        (preset, frame_rate): (Preset, Option<u32>),
+        d3d_capture: bool,
+        on_frame: impl Fn(&gst::BufferRef) + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let encode = scaled_encode(codec, preset, d3d_capture, encoder, LOW_SIZE);
+        let bin = gst::parse::bin_from_description(
+            &format!(
+                "queue name=low_queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+                 {encode} ! queue max-size-buffers=4 leaky=downstream ! \
+                 appsink name={LOW_SINK} max-buffers=4 drop=true sync=false async=false enable-last-sample=false wait-on-eos=false"
+            ),
+            false,
+        )
+        .context("Falha ao montar a trilha baixa.")?;
+        bin.set_property("name", LOW_TRACK);
+        let find = |name: &str| {
+            bin.by_name(name)
+                .with_context(|| format!("{name} indisponível na trilha baixa."))
+        };
+        let (encoder, size) = (find(LOW_ENCODER)?, find(LOW_SIZE)?);
+        codec.set_bitrate(&encoder, preset.kbps);
+        let sink = find(LOW_SINK)?
+            .downcast::<gst_app::AppSink>()
+            .map_err(|_| anyhow!("Saída da trilha baixa indisponível."))?;
+        let output = sink
+            .static_pad("sink")
+            .context("Saída da trilha baixa indisponível.")?;
+        let rate_limit = limit_frame_rate(
+            &find("low_queue")?
+                .static_pad("src")
+                .context("Fila da trilha baixa indisponível.")?,
+            frame_rate,
+        )?;
+        let encoded = Arc::new(AtomicU64::new(0));
+        let counter = encoded.clone();
+        sink.set_callbacks(
+            gst_app::AppSinkCallbacks::builder()
+                .new_sample(move |sink| {
+                    let Ok(sample) = sink.pull_sample() else {
+                        return Err(gst::FlowError::Error);
+                    };
+                    if let Some(buffer) = sample.buffer() {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        on_frame(buffer);
+                    }
+                    Ok(gst::FlowSuccess::Ok)
+                })
+                .build(),
+        );
+        let tee = pipeline
+            .by_name("raw_video")
+            .context("Saída da captura indisponível.")?;
+        // The tee stops on an error from any branch, and a live source then
+        // pauses for good: whatever happens to the low track's encoder, its
+        // input takes every frame.
+        let input = gst::GhostPad::builder_with_target(
+            &find("low_queue")?
+                .static_pad("sink")
+                .context("Fila da trilha baixa indisponível.")?,
+        )?
+        .name("sink")
+        .chain_function(|pad, parent, buffer| {
+            let _ = gst::ProxyPad::chain_default(pad, parent, buffer);
+            Ok(gst::FlowSuccess::Ok)
+        })
+        .build();
+        bin.add_pad(&input)?;
+        pipeline.add(&bin)?;
+        // Playing before it is linked: a tee pad that returns "flushing"
+        // would stop the capture for every track.
+        let tee_pad = bin
+            .sync_state_with_parent()
+            .map_err(anyhow::Error::from)
+            .and_then(|()| {
+                tee.request_pad_simple("src_%u")
+                    .context("Saída da captura indisponível.")
+            });
+        let tee_pad = match tee_pad.and_then(|pad| {
+            pad.link(&input)
+                .map(|_| pad.clone())
+                .map_err(|error| {
+                    tee.release_request_pad(&pad);
+                    anyhow!("Falha ao ligar a trilha baixa · {error:?}")
+                })
+        }) {
+            Ok(pad) => pad,
+            Err(error) => {
+                let _ = bin.set_state(gst::State::Null);
+                let _ = pipeline.remove(&bin);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            bin,
+            tee_pad,
+            encoder,
+            output,
+            size,
+            rate_limit,
+            encoded,
+            sampled_at: Instant::now(),
+        })
+    }
+
+    /// Frames per second encoded since the last call.
+    fn encoded_fps(&mut self) -> u32 {
+        let elapsed = self.sampled_at.elapsed().as_secs_f64().max(0.001);
+        self.sampled_at = Instant::now();
+        (self.encoded.swap(0, Ordering::Relaxed) as f64 / elapsed).round() as u32
+    }
+
+    fn set_bitrate(&self, codec: Codec, kbps: u32) {
+        codec.set_bitrate(&self.encoder, kbps);
+    }
+
+    /// Encodes `profile`'s size and frame rate from now on.
+    fn resize(&self, from: Preset, profile: Preset) {
+        if (from.width, from.height) != (profile.width, profile.height) {
+            let mut caps = self.size.property::<gst::Caps>("caps");
+            if let Some(raw) = caps.make_mut().structure_mut(0) {
+                raw.set("width", profile.width as i32);
+                raw.set("height", profile.height as i32);
+            }
+            self.size.set_property("caps", caps);
+        }
+        if from.fps != profile.fps
+            && let Ok(mut limiter) = self.rate_limit.lock()
+        {
+            *limiter = Some(FrameRate::new(profile.fps));
+        }
+    }
+
+    /// Where keyframe requests for this branch go.
+    fn keyframe_target(&self) -> (gst::Element, gst::Pad) {
+        (self.encoder.clone(), self.output.clone())
+    }
+
+    /// Takes the branch out of the running pipeline once the tee is not
+    /// pushing into it, and releases its encoder.
+    fn stop(self, pipeline: &gst::Pipeline) {
+        let (unlinked, wait) = std::sync::mpsc::channel();
+        if let Some(input) = self.bin.static_pad("sink") {
+            self.tee_pad.add_probe(gst::PadProbeType::IDLE, move |pad, _| {
+                let _ = pad.unlink(&input);
+                let _ = unlinked.send(());
+                gst::PadProbeReturn::Remove
+            });
+        }
+        if wait.recv_timeout(Duration::from_secs(2)).is_err()
+            && let Some(input) = self.bin.static_pad("sink")
+        {
+            let _ = self.tee_pad.unlink(&input);
+        }
+        let _ = self.bin.set_state(gst::State::Null);
+        let _ = pipeline.remove(&self.bin);
+        if let Some(tee) = self.tee_pad.parent_element() {
+            tee.release_request_pad(&self.tee_pad);
+        }
+    }
+}
+
+/// The encoders that can encode `codec` at `preset`, in the order to try
+/// them: this machine's hardware encoders for a GPU codec.
+fn encoder_fragments(codec: Codec, preset: Preset, threads: usize) -> Result<Vec<String>> {
+    Ok(if codec.is_gpu() {
+        hardware_encoders(codec.format(), preset)
+    } else {
+        vec![encoder_pipeline(codec, preset, threads)?]
+    })
 }
 
 /// What the scaled frames go through before the encoder of `codec`: a
@@ -2368,6 +2887,294 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    /// `encoder` with a keyframe every 20 s at most: the keyframes a test
+    /// sees are the first one and the ones it asks for.
+    fn with_rare_keyframes(encoder: &str, preset: Preset) -> String {
+        let fps = preset.fps;
+        ["gop-size", "keyframe-max-dist", "key-int-max"]
+            .iter()
+            .fold(encoder.to_owned(), |encoder, property| {
+                encoder.replace(
+                    &format!("{property}={fps} "),
+                    &format!("{property}={} ", fps * 20),
+                )
+            })
+    }
+
+    /// Polls `done` for up to 10 s; fails early on a pipeline error.
+    fn wait_until(pipeline: &gst::Pipeline, what: &str, done: impl Fn() -> bool) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let bus = pipeline.bus().context("bus")?;
+        while !done() {
+            if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error])
+                && let gst::MessageView::Error(error) = message.view()
+            {
+                bail!("{what}: {} {:?}", error.error(), error.debug());
+            }
+            ensure!(Instant::now() < deadline, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+
+    /// Frames and keyframes out of an encoder.
+    #[derive(Clone, Default)]
+    struct Produced(Arc<(AtomicU32, AtomicU32)>);
+
+    impl Produced {
+        fn record(&self, buffer: &gst::BufferRef) {
+            self.0.0.fetch_add(1, Ordering::Relaxed);
+            if is_video_keyframe(buffer) {
+                self.0.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn frames(&self) -> u32 {
+            self.0.0.load(Ordering::Relaxed)
+        }
+
+        fn keyframes(&self) -> u32 {
+            self.0.1.load(Ordering::Relaxed)
+        }
+    }
+
+    /// The low track's encoder joins a running broadcast, fed from the same
+    /// captured frames as the top one: it encodes at its own size (in GPU
+    /// memory from a D3D11 capture to an encoder that takes it), starts
+    /// with a keyframe and makes one when asked, and leaves again (and comes
+    /// back) while the top track keeps encoding.
+    fn a_low_track_encoder_joins_and_leaves(
+        top: &TestEncoder,
+        low: &TestEncoder,
+        (top_preset, low_preset): (Preset, Preset),
+    ) -> Result<()> {
+        let Preset {
+            width, height, fps, ..
+        } = top_preset;
+        let source = if top.d3d {
+            format!(
+                "d3d11testsrc is-live=true pattern=ball ! \
+                 video/x-raw(memory:D3D11Memory),format=BGRA,width={width},height={height},framerate={fps}/1"
+            )
+        } else {
+            format!(
+                "videotestsrc is-live=true pattern=ball ! \
+                 video/x-raw,format=I420,width={width},height={height},framerate={fps}/1"
+            )
+        };
+        let pipeline = gst::parse::launch(&format!(
+            "{source} ! tee name=raw_video ! \
+             queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+             {} ! appsink name=top_frames sync=false async=false",
+            encode_branch(
+                top.codec,
+                top_preset,
+                top.d3d,
+                &with_rare_keyframes(&top.pipeline, top_preset),
+            ),
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+        let top_frames = Produced::default();
+        let counter = top_frames.clone();
+        pipeline
+            .by_name("top_frames")
+            .and_downcast::<gst_app::AppSink>()
+            .context("top appsink")?
+            .set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |sink| {
+                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Error)?;
+                        if let Some(buffer) = sample.buffer() {
+                            counter.record(buffer);
+                        }
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+        pipeline.set_state(gst::State::Playing)?;
+        let result = (|| {
+            wait_until(&pipeline, "the top track", || top_frames.frames() >= 10)?;
+            let low_encoder =
+                encoder_named(&with_rare_keyframes(&low.pipeline, low_preset), LOW_ENCODER);
+            for run in 0..2 {
+                let low_frames = Produced::default();
+                let counter = low_frames.clone();
+                let branch = LowBranch::start(
+                    &pipeline,
+                    low.codec,
+                    &low_encoder,
+                    (low_preset, low.d3d.then_some(low_preset.fps)),
+                    low.d3d,
+                    move |buffer| counter.record(buffer),
+                )?;
+                wait_until(&pipeline, "the low track", || low_frames.frames() >= 10)?;
+                ensure!(
+                    low_frames.keyframes() == 1,
+                    "run {run}: {} keyframes before any was asked for",
+                    low_frames.keyframes()
+                );
+                let input = pipeline
+                    .by_name(LOW_ENCODER)
+                    .and_then(|encoder| encoder.static_pad("sink"))
+                    .and_then(|pad| pad.current_caps())
+                    .context("low encoder input caps")?;
+                let size = input.structure(0).context("caps")?;
+                ensure!(
+                    (size.get::<i32>("width")?, size.get::<i32>("height")?)
+                        == (low_preset.width as i32, low_preset.height as i32),
+                    "the low encoder got {input}"
+                );
+                #[cfg(windows)]
+                ensure!(
+                    !low.d3d
+                        || !encoder_takes_d3d11_memory(&low.pipeline)
+                        || input
+                            .features(0)
+                            .is_some_and(|features| features.contains("memory:D3D11Memory")),
+                    "the low encoder's input left the GPU: {input}"
+                );
+                let top_keyframes = top_frames.keyframes();
+                let (encoder, output) = branch.keyframe_target();
+                force_keyframe(Some(&encoder), Some(&output));
+                wait_until(&pipeline, "the keyframe asked for", || {
+                    low_frames.keyframes() >= 2
+                })?;
+                branch.stop(&pipeline);
+                ensure!(
+                    pipeline.by_name(LOW_ENCODER).is_none(),
+                    "the low encoder is still in the pipeline"
+                );
+                // A message it posted before it left still names the low track.
+                ensure!(in_low_track(encoder.upcast_ref()), "a removed low encoder lost its track");
+                let tee = pipeline.by_name("raw_video").context("tee")?;
+                ensure!(tee.src_pads().len() == 1, "the low branch kept its tee pad");
+                let frames = top_frames.frames();
+                wait_until(&pipeline, "the top track after the low one left", || {
+                    top_frames.frames() >= frames + 10
+                })?;
+                ensure!(
+                    top_frames.keyframes() == top_keyframes,
+                    "the low track's keyframe went to the top encoder"
+                );
+            }
+            Ok(())
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        result
+    }
+
+    /// A low track whose encoder fails mid-stream (a GPU out of sessions, a
+    /// driver error) must cost the broadcast only the low track: the tee
+    /// feeding both encoders stops on an error from either branch, and a
+    /// live source then pauses for good. Its error is told apart from the
+    /// broadcast's.
+    #[test]
+    fn a_failing_low_track_encoder_does_not_stop_the_top_one() -> Result<()> {
+        gst::init()?;
+        if gst::ElementFactory::find("vp8enc").is_none() {
+            eprintln!("skipping: no vp8enc");
+            return Ok(());
+        }
+        let (top, low) = (PRESETS[0], quality::smaller_profile(PRESETS[0], 2));
+        let Preset {
+            width, height, fps, ..
+        } = top;
+        let pipeline = gst::parse::launch(&format!(
+            "videotestsrc is-live=true pattern=ball ! \
+             video/x-raw,format=I420,width={width},height={height},framerate={fps}/1 ! \
+             tee name=raw_video ! \
+             queue max-size-buffers=1 max-size-bytes=0 max-size-time=0 leaky=downstream ! \
+             {} ! appsink name=top_frames sync=false async=false",
+            encode_branch(Codec::Vp8, top, false, &vp8_encoder(top, 2)),
+        ))?
+        .downcast::<gst::Pipeline>()
+        .map_err(|_| anyhow!("not a pipeline"))?;
+        let top_frames = Produced::default();
+        let counter = top_frames.clone();
+        pipeline
+            .by_name("top_frames")
+            .and_downcast::<gst_app::AppSink>()
+            .context("top appsink")?
+            .set_callbacks(
+                gst_app::AppSinkCallbacks::builder()
+                    .new_sample(move |sink| {
+                        let sample = sink.pull_sample().map_err(|_| gst::FlowError::Error)?;
+                        if let Some(buffer) = sample.buffer() {
+                            counter.record(buffer);
+                        }
+                        Ok(gst::FlowSuccess::Ok)
+                    })
+                    .build(),
+            );
+        pipeline.set_state(gst::State::Playing)?;
+        let result = (|| {
+            wait_until(&pipeline, "the top track", || top_frames.frames() >= 10)?;
+            // Fails after 10 frames, as an encoder that loses its device.
+            let failing = encoder_named(
+                &format!("identity error-after=10 ! {}", vp8_encoder(low, 2)),
+                LOW_ENCODER,
+            );
+            let branch =
+                LowBranch::start(&pipeline, Codec::Vp8, &failing, (low, None), false, |_| {})?;
+            let bus = pipeline.bus().context("bus")?;
+            let failure = bus
+                .timed_pop_filtered(gst::ClockTime::from_seconds(10), &[gst::MessageType::Error])
+                .context("the low track's encoder did not fail")?;
+            let gst::MessageView::Error(error) = failure.view() else {
+                bail!("not an error");
+            };
+            ensure!(
+                error.src().is_some_and(in_low_track),
+                "the error does not name the low track: {:?}",
+                error.src().map(|src| src.path_string())
+            );
+            let frames = top_frames.frames();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while top_frames.frames() < frames + 30 {
+                if let Some(message) = bus.pop_filtered(&[gst::MessageType::Error])
+                    && let gst::MessageView::Error(error) = message.view()
+                    && !error.src().is_some_and(in_low_track)
+                {
+                    bail!("the broadcast failed: {}", error.error());
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "the top track stopped after the low one failed: {} frames",
+                    top_frames.frames() - frames
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            branch.stop(&pipeline);
+            let frames = top_frames.frames();
+            wait_until(&pipeline, "the top track after the low one left", || {
+                top_frames.frames() >= frames + 10
+            })
+        })();
+        pipeline.set_state(gst::State::Null)?;
+        result
+    }
+
+    #[test]
+    fn a_low_track_encoder_joins_and_leaves_a_running_broadcast() -> Result<()> {
+        gst::init()?;
+        let (top, low) = (PRESETS[0], quality::smaller_profile(PRESETS[0], 2));
+        for format in [VideoFormat::H264, VideoFormat::Vp8] {
+            let encoders: Vec<_> = test_encoders(format, top)
+                .into_iter()
+                .zip(test_encoders(format, low))
+                .collect();
+            if encoders.is_empty() {
+                eprintln!("skipping: no {} encoder", format.name());
+            }
+            for (top_encoder, low_encoder) in encoders {
+                a_low_track_encoder_joins_and_leaves(&top_encoder, &low_encoder, (top, low))
+                    .with_context(|| low_encoder.pipeline.clone())?;
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_viewer_joining_mid_stream_decodes_hevc_from_every_encoder() -> Result<()> {
         every_encoder_lets_a_viewer_join_mid_stream(VideoFormat::H265)
@@ -2517,6 +3324,26 @@ pub(crate) mod tests {
         assert_eq!(aggregate_peer_metric(vec![120.0]), Some(120.0));
         assert_eq!(aggregate_peer_metric(vec![80.0, 9000.0]), Some(80.0));
         assert_eq!(aggregate_peer_metric(vec![70.0, 90.0, 12_000.0]), Some(90.0));
+    }
+}
+
+/// Whether an encoder makes fewer than 2/3 of `target_fps` frames while
+/// its source delivers them (a source that slows down is not a slow
+/// encoder).
+fn below_fps_floor(capture_fps: u32, encoded_fps: u32, target_fps: u32) -> bool {
+    let floor = (target_fps * 2) / 3;
+    encoded_fps < floor
+        && (capture_fps >= floor || (capture_fps >= 8 && encoded_fps * 5 < capture_fps * 4))
+}
+
+/// Why the low track stopped, for the log.
+fn low_blocked_reason(blocked: LowBlocked) -> &'static str {
+    match blocked {
+        LowBlocked::TopTooSmall => "trilha alta em 540p60 ou menos",
+        LowBlocked::TopCapped => "trilha alta limitada a 30 fps",
+        LowBlocked::TopBehind => "codificador da trilha alta atrasado",
+        LowBlocked::Waiting => "aguardando nova tentativa",
+        LowBlocked::CodecChanged => "codec da transmissão mudou",
     }
 }
 

@@ -118,6 +118,9 @@ pub struct Preferences {
     pub performance: Option<Performance>,
     pub auto_watch: bool,
     pub room_sounds: bool,
+    /// Forward a friend's broadcast to another friend who cannot reach the
+    /// broadcaster directly (one copy, from this app's upload).
+    pub forward_streams: bool,
     pub log_directory: Option<PathBuf>,
 }
 
@@ -144,6 +147,7 @@ impl Default for Preferences {
             performance: None,
             auto_watch: true,
             room_sounds: true,
+            forward_streams: true,
             log_directory: None,
         }
     }

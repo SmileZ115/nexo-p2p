@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::{
     diagnostics::Diagnostics,
+    network::NetworkReport,
     profile::{ProfileImages, RoomProfile},
     signal,
 };
@@ -65,6 +66,10 @@ pub struct Member {
     pub streams: Vec<LiveStream>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_contact: Option<FileContact>,
+    /// The member's network verdict and media routes; older versions
+    /// neither send nor read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkReport>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -171,6 +176,9 @@ enum Command {
     },
     FileContact {
         contact: FileContact,
+    },
+    Network {
+        report: NetworkReport,
     },
     #[serde(other)]
     Ignored,
@@ -340,6 +348,7 @@ impl Room {
             profile: RoomProfile::default(),
             streams: Vec::new(),
             file_contact: None,
+            network: None,
         };
         let (tx, inbox) = mpsc::channel(QUEUE);
         let (outbox, rx) = mpsc::channel(QUEUE);
@@ -623,6 +632,12 @@ impl Room {
             .map_or([false; 2], |proof| {
                 proof.verify(self.invite.host.id, self.invite.access, member.id)
             })
+    }
+
+    /// Tells the room this app's network report; `false` if the room's queue
+    /// is full, to retry later.
+    pub fn publish_network(&self, report: NetworkReport) -> bool {
+        self.tx.try_send(Command::Network { report }).is_ok()
     }
 
     pub fn request_profile(&self, member: Uuid) -> bool {
@@ -1010,6 +1025,69 @@ pub(crate) fn hybrid_dns_resolver() -> iroh::dns::DnsResolver {
     iroh::dns::DnsResolver::custom(HybridDnsResolver::new())
 }
 
+/// Extra relays, comma-separated, from `JANJINHA_RELAYS` when the app was
+/// built (baked into a release for every friend) and when it runs.
+const RELAYS_VAR: &str = "JANJINHA_RELAYS";
+
+/// The relays for Internet mode: n0's public ones plus the extra ones, such
+/// as a self-hosted iroh-relay in São Paulo (n0's are in the US, Europe and
+/// Asia). Each app makes the relay with the lowest latency its home relay,
+/// and friends send to each other through their home relays, so a nearby
+/// relay helps most when everyone has it.
+pub(crate) fn internet_relays() -> RelayMode {
+    let extra = extra_relays();
+    if extra.is_empty() {
+        return RelayMode::Default;
+    }
+    let map = iroh::defaults::prod::default_relay_map();
+    for url in extra {
+        let config = iroh::RelayConfig::new(url.clone(), None);
+        map.insert(url, std::sync::Arc::new(config));
+    }
+    RelayMode::Custom(map)
+}
+
+/// The valid extra relays; invalid entries are left out (see
+/// [`invalid_extra_relays`]).
+pub(crate) fn extra_relays() -> Vec<iroh::RelayUrl> {
+    configured_relays().0
+}
+
+/// Extra relay entries that are not https URLs, to warn about.
+pub(crate) fn invalid_extra_relays() -> Vec<String> {
+    configured_relays().1
+}
+
+fn configured_relays() -> (Vec<iroh::RelayUrl>, Vec<String>) {
+    let runtime = std::env::var(RELAYS_VAR).ok();
+    parse_relays(option_env!("JANJINHA_RELAYS"), runtime.as_deref())
+}
+
+fn parse_relays(
+    built_in: Option<&str>,
+    runtime: Option<&str>,
+) -> (Vec<iroh::RelayUrl>, Vec<String>) {
+    let mut valid: Vec<iroh::RelayUrl> = Vec::new();
+    let mut invalid = Vec::new();
+    for entry in [built_in, runtime]
+        .into_iter()
+        .flatten()
+        .flat_map(|list| list.split([',', ';', ' ', '\n']))
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        match entry.parse::<iroh::RelayUrl>() {
+            Ok(url) if entry.starts_with("https://") => {
+                if !valid.contains(&url) {
+                    valid.push(url);
+                }
+            }
+            _ => invalid.push(entry.to_owned()),
+        }
+    }
+    (valid, invalid)
+}
+
 async fn dial(
     endpoint: &Endpoint,
     address: &mut EndpointAddr,
@@ -1082,7 +1160,7 @@ async fn bind(lan: bool, owner: Option<&RoomOwner>, log: &Diagnostics) -> Result
             .relay_mode(if lan {
                 RelayMode::Disabled
             } else {
-                RelayMode::Default
+                internet_relays()
             });
         if lan {
             // A LAN-only room has no use for a router port open to the Internet.
@@ -1207,7 +1285,7 @@ async fn serve(
                 match event {
                     Some(Remote::Join { id, nick, outbox }) => {
                         if outbox.try_send(RoomEvent::Welcome { id, title: title.clone() }).is_ok() {
-                            people.insert(id, Participant { images: ProfileImages::default(), member: Member { id, nick, owner: false, profile: RoomProfile::default(), streams: Vec::new(), file_contact: None }, outbox });
+                            people.insert(id, Participant { images: ProfileImages::default(), member: Member { id, nick, owner: false, profile: RoomProfile::default(), streams: Vec::new(), file_contact: None, network: None }, outbox });
                             log.info("sala", "Um participante entrou.");
                             true
                         } else { false }
@@ -1251,6 +1329,17 @@ fn apply(
                 return false;
             }
             peer.member.file_contact = Some(contact);
+            true
+        }
+        Command::Network { mut report } => {
+            report.paths.truncate(MAX_MEMBERS);
+            let Some(peer) = people.get_mut(&sender) else {
+                return false;
+            };
+            if peer.member.network.as_ref() == Some(&report) {
+                return false;
+            }
+            peer.member.network = Some(report);
             true
         }
         Command::ViewProfile { member } => {
@@ -1471,6 +1560,30 @@ mod tests {
     }
 
     #[test]
+    fn extra_relays_add_built_in_and_runtime_urls_once() -> Result<()> {
+        let runtime = " https://sp.relay.example.com, https://rj.relay.example.com ;relay.example";
+        let (valid, invalid) = parse_relays(Some("https://sp.relay.example.com"), Some(runtime));
+        let expected: Vec<iroh::RelayUrl> = vec![
+            "https://sp.relay.example.com".parse()?,
+            "https://rj.relay.example.com".parse()?,
+        ];
+        assert_eq!(valid, expected);
+        assert_eq!(invalid, vec!["relay.example".to_owned()]);
+        assert_eq!(parse_relays(None, None), (Vec::new(), Vec::new()));
+        Ok(())
+    }
+
+    #[test]
+    fn extra_relays_join_n0s_relays() {
+        let map = iroh::defaults::prod::default_relay_map();
+        let url: iroh::RelayUrl = "https://sp.relay.example.com".parse().unwrap();
+        let config = iroh::RelayConfig::new(url.clone(), None);
+        map.insert(url.clone(), std::sync::Arc::new(config));
+        assert!(map.contains(&url));
+        assert_eq!(map.len(), iroh::defaults::prod::default_relay_map().len() + 1);
+    }
+
+    #[test]
     fn hd_profile_images_stay_within_existing_room_message_limit() -> Result<()> {
         use crate::profile::{FULL_AVATAR_BYTES, PROFILE_IMAGE_BYTES};
         let images = ProfileImages::new(
@@ -1537,6 +1650,56 @@ mod tests {
         guest.close().await;
         host.close().await;
         endpoint.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn members_see_each_others_network_reports() -> Result<()> {
+        use janjinha_core::{
+            network::{Ipv6Access, NatKind},
+            route::Route,
+        };
+
+        use crate::network::{PathReport, Verdict};
+
+        let log = Diagnostics::default();
+        let mut host = Room::create("Sala".into(), "Bia".into(), true, log.clone()).await?;
+        let guest = Room::join(host.invite_link()?, "Gabi".into(), true, log).await?;
+        let media = SecretKey::generate().public();
+        let friend = SecretKey::generate().public();
+        let report = NetworkReport {
+            media: Some(media),
+            verdict: Some(Verdict {
+                udp: true,
+                ipv6: Ipv6Access::TunnelOnly,
+                nat: NatKind::Hard,
+            }),
+            paths: vec![PathReport {
+                to: friend,
+                route: Route::Relay,
+                rtt_ms: Some(3_100),
+                age_s: Some(12),
+                goodput_kbps: Some(450),
+            }],
+            ..Default::default()
+        };
+        assert!(guest.publish_network(report.clone()));
+        let id = guest.id;
+        let event = next(&mut host, |event| {
+            matches!(event, RoomEvent::State { members }
+            if members.iter().any(|member| member.id == id && member.network.is_some()))
+        })
+        .await;
+        let RoomEvent::State { members } = event else {
+            bail!("Lista de participantes ausente.");
+        };
+        let member = members
+            .iter()
+            .find(|member| member.id == id)
+            .context("Participante ausente")?;
+        assert_eq!(member.network.as_ref(), Some(&report));
+        guest.close().await;
+        host.close().await;
         Ok(())
     }
 

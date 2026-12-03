@@ -792,6 +792,24 @@ impl WatchGrid {
         stream.texture = None;
     }
 
+    /// The subscription playing in tile `tile`, if it plays.
+    pub fn subscriber(&self, tile: Uuid) -> Option<std::sync::Arc<crate::moq::SubscriberState>> {
+        let stream = self
+            .streams
+            .iter()
+            .find(|stream| stream.request() == Some(tile))?;
+        Some(stream.viewer()?.subscriber().clone())
+    }
+
+    /// What arrives for the remote broadcast in tile `tile`, if it plays.
+    pub fn received_kbps(&self, tile: Uuid) -> Option<u32> {
+        let stream = self
+            .streams
+            .iter()
+            .find(|stream| stream.request() == Some(tile))?;
+        stream.viewer()?.network.lock().ok()?.kbps
+    }
+
     pub fn accept_offer(
         &mut self,
         ctx: &egui::Context,
