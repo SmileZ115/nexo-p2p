@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use janjinha_core::{
     codec::{OLDER_VIEWER_DECODES, VideoFormat},
     delivery::FrameDelivery,
+    lag::{LagCap, LagChange, VideoFrame},
     route::{Route, RouteLog, RouteReport},
 };
 use iroh::{
@@ -690,6 +691,10 @@ pub struct PeerInvite {
     pub decoders: Mutex<Option<Vec<VideoFormat>>>,
     /// The iroh endpoint the viewer dialed from, once it subscribed.
     pub remote: Mutex<Option<EndpointId>>,
+    /// How far this viewer's video may queue up. Set when a viewer that
+    /// says what it decodes subscribes: those always report the newest
+    /// frame they received, which the cap needs.
+    pub lag: Mutex<Option<LagCap>>,
     pub stop: watch::Sender<bool>,
 }
 
@@ -724,6 +729,35 @@ impl PeerInvite {
 
     pub fn conn_state(&self) -> ConnState {
         ConnState::from_u8(self.state.load(Relaxed))
+    }
+
+    /// Whether the lag cap lets `frame` go out to this viewer now.
+    fn admits_video(&self, frame: &MediaFrame) -> bool {
+        let mut lag = self.lag.lock().unwrap();
+        let Some(lag) = lag.as_mut() else {
+            return true;
+        };
+        lag.admit(
+            Instant::now(),
+            VideoFrame {
+                group: frame.group_id,
+                pts_ms: frame.pts_ms,
+                keyframe: frame.keyframe,
+                bytes: frame.payload.len(),
+            },
+        )
+    }
+
+    /// The video sender reset `group`'s stream, or never wrote it.
+    fn abandoned_video(&self, group: u64) {
+        if let Some(lag) = self.lag.lock().unwrap().as_mut() {
+            lag.abandon(group);
+        }
+    }
+
+    /// Rate this viewer's video is limited to, if the lag cap is engaged.
+    fn capped_kbps(&self) -> Option<u32> {
+        self.lag.lock().unwrap().as_ref()?.allowance_kbps()
     }
 }
 
@@ -852,6 +886,7 @@ impl Publisher {
             audio_tx: Mutex::new(None),
             decoders: Mutex::new(None),
             remote: Mutex::new(None),
+            lag: Mutex::new(None),
             stop,
         });
         let token = peer.token;
@@ -996,6 +1031,7 @@ impl Publisher {
                 .filter_map(|name| VideoFormat::from_name(name))
                 .collect()
         });
+        *peer.lag.lock().unwrap() = peer.reads_tagged_video().then(LagCap::new);
         {
             let mut peers = self.peers.lock().unwrap();
             peers.retain(|p| {
@@ -1102,11 +1138,39 @@ impl Publisher {
                                 );
                                 frame_loss = t.frame_loss;
                             }
+                            let rtt = rtt_ms.map(|ms| Duration::from_secs_f64(ms / 1000.0));
+                            let lag_change = peer
+                                .lag
+                                .lock()
+                                .unwrap()
+                                .as_mut()
+                                .and_then(|lag| lag.report(Instant::now(), newest_pts_ms, rtt));
+                            match lag_change {
+                                Some(LagChange::Engaged { excess, allowance_kbps }) => log.info(
+                                    "moq",
+                                    format_args!(
+                                        "amigo={} · limite de atraso ativado: fila de {} ms além do atraso da rota · vídeo limitado a {allowance_kbps} kb/s",
+                                        peer.label(),
+                                        excess.as_millis(),
+                                    ),
+                                ),
+                                Some(LagChange::Released) => log.info(
+                                    "moq",
+                                    format_args!(
+                                        "amigo={} · limite de atraso desativado: a rota dá conta da transmissão inteira",
+                                        peer.label(),
+                                    ),
+                                ),
+                                None => {}
+                            }
                             if let Some(report) = route_log.observe(Instant::now(), selected_route(&conn)) {
+                                let capped = peer
+                                    .capped_kbps()
+                                    .map_or_else(String::new, |kbps| format!(" · vídeo limitado a {kbps} kb/s"));
                                 log.info(
                                     "moq",
                                     format_args!(
-                                        "amigo={} · {} · perda de quadros={} · fps decodificado={decoded_fps}",
+                                        "amigo={} · {} · perda de quadros={} · fps decodificado={decoded_fps}{capped}",
                                         peer.label(),
                                         describe_route(report, rtt_ms),
                                         percent(frame_loss),
@@ -1138,9 +1202,20 @@ impl Publisher {
         kf_trigger: Arc<dyn Fn() + Send + Sync>,
         stop: &mut watch::Receiver<bool>,
     ) {
-        let mut current: Option<(u64, iroh::endpoint::SendStream)> = None;
-        let mut prev_stream: Option<iroh::endpoint::SendStream> = None;
+        type Group = (u64, iroh::endpoint::SendStream);
+        /// Resets a group's stream: what the viewer has not received of it is lost.
+        fn reset(peer: &PeerInvite, group: Option<Group>) {
+            if let Some((group_id, mut stream)) = group {
+                let _ = stream.reset(1u32.into());
+                peer.abandoned_video(group_id);
+            }
+        }
+
+        let mut current: Option<Group> = None;
+        let mut prev_stream: Option<Group> = None;
         let mut skip_until_keyframe = true;
+        // Whether the lag cap ended the current group early (its stream is finished).
+        let mut cut_short = false;
         let tagged = peer.reads_tagged_video();
         loop {
             let frame = tokio::select! {
@@ -1156,24 +1231,29 @@ impl Publisher {
             if !frame.keyframe && current.is_some() && rx.len() > 30 {
                 // Severe congestion backlog (>500ms at 60fps): drop delta frames so audio
                 // keeps QUIC priority and jump cleanly to the next keyframe.
-                if let Some(mut older) = prev_stream.take() {
-                    let _ = older.reset(1u32.into());
-                }
-                if let Some((_, mut old)) = current.take() {
-                    let _ = old.reset(1u32.into());
-                }
+                reset(&peer, prev_stream.take());
+                reset(&peer, current.take());
                 skip_until_keyframe = true;
                 (kf_trigger)();
                 continue;
             }
+            if !peer.admits_video(&frame) {
+                // The viewer trails too far behind: the rest of this GOP (or
+                // the whole GOP, from its keyframe) stays here. What already
+                // went out of the current group still arrives, ended cleanly.
+                if !cut_short && let Some((_, stream)) = current.as_mut() {
+                    let _ = stream.finish();
+                    cut_short = true;
+                }
+                continue;
+            }
             if frame.keyframe {
                 skip_until_keyframe = false;
-                if let Some(mut older) = prev_stream.take() {
-                    let _ = older.reset(1u32.into());
-                }
-                if let Some((_, mut prev)) = current.take() {
+                cut_short = false;
+                reset(&peer, prev_stream.take());
+                if let Some((group_id, mut prev)) = current.take() {
                     let _ = prev.finish();
-                    prev_stream = Some(prev);
+                    prev_stream = Some((group_id, prev));
                 }
                 if let Ok(mut t) = peer.telemetry.try_lock() {
                     t.sent_groups_local += 1;
@@ -1188,6 +1268,7 @@ impl Publisher {
                         {
                             current = Some((frame.group_id, stream));
                         } else {
+                            peer.abandoned_video(frame.group_id);
                             skip_until_keyframe = true;
                             continue;
                         }
@@ -1197,6 +1278,7 @@ impl Publisher {
                         // No stream credit: the viewer's backlog is not draining.
                         // Drop this GOP like a write timeout instead of blocking
                         // every later frame behind it.
+                        peer.abandoned_video(frame.group_id);
                         if let Ok(mut t) = peer.telemetry.try_lock() {
                             t.lost_groups_local += 1;
                         }
@@ -1207,10 +1289,12 @@ impl Publisher {
                 }
             }
             let Some((group_id, stream)) = current.as_mut() else {
+                peer.abandoned_video(frame.group_id);
                 skip_until_keyframe = true;
                 continue;
             };
-            if *group_id != frame.group_id {
+            if *group_id != frame.group_id || cut_short {
+                peer.abandoned_video(frame.group_id);
                 skip_until_keyframe = true;
                 continue;
             }
@@ -1226,12 +1310,8 @@ impl Publisher {
             )
             .await;
             if !matches!(res, Ok(Ok(()))) {
-                if let Some(mut older) = prev_stream.take() {
-                    let _ = older.reset(1u32.into());
-                }
-                if let Some((_, mut old)) = current.take() {
-                    let _ = old.reset(1u32.into());
-                }
+                reset(&peer, prev_stream.take());
+                reset(&peer, current.take());
                 if let Ok(mut t) = peer.telemetry.try_lock() {
                     t.lost_groups_local += 1;
                 }
@@ -1239,7 +1319,7 @@ impl Publisher {
                 (kf_trigger)();
             }
         }
-        if let Some(mut older) = prev_stream.take() {
+        if let Some((_, mut older)) = prev_stream.take() {
             let _ = older.reset(1u32.into());
         }
         if let Some((_, mut prev)) = current.take() {
@@ -1806,6 +1886,7 @@ mod tests {
             audio_tx: Mutex::new(None),
             decoders: Mutex::new(None),
             remote: Mutex::new(None),
+            lag: Mutex::new(None),
             stop,
         })
     }
@@ -2485,6 +2566,246 @@ mod tests {
             serde_json::from_str::<OlderControlMsg>(&newer_viewer)?,
             OlderControlMsg::Telemetry { .. }
         ));
+        Ok(())
+    }
+
+    /// A video frame the viewer got: when, its pts and whether it is a keyframe.
+    type Arrival = (Instant, u64, bool);
+
+    /// Subscribes to `offer` as a current viewer that gets video at once but
+    /// reports each frame only `delay_ms` after it arrived: what the
+    /// publisher sees of a viewer behind a queue that long.
+    async fn watch_with_delayed_reports(
+        offer: MoqOffer,
+        delay_ms: Arc<AtomicU64>,
+        arrivals: Arc<Mutex<Vec<Arrival>>>,
+    ) -> Result<()> {
+        let endpoint = bind_endpoint(true, false).await?;
+        let conn = endpoint.connect(offer.addr.clone(), ALPN).await?;
+        let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await?;
+        let subscribe = ControlMsg::Subscribe {
+            stream_id: offer.stream_id,
+            token: offer.token,
+            nick: "Atrasado".into(),
+            decoders: Some(vec![VideoFormat::H264.name().into()]),
+        };
+        write_control(&mut ctrl_send, &subscribe).await?;
+        ensure!(matches!(
+            read_control(&mut ctrl_recv).await?,
+            ControlMsg::SubscribeOk { .. }
+        ));
+        let reader = tokio::spawn({
+            let (conn, arrivals) = (conn.clone(), arrivals.clone());
+            async move {
+                while let Ok(mut recv) = conn.accept_uni().await {
+                    let arrivals = arrivals.clone();
+                    tokio::spawn(async move {
+                        let mut header = [0u8; 10];
+                        if recv.read_exact(&mut header).await.is_err()
+                            || header[0] != TRACK_VIDEO_TAGGED
+                        {
+                            return;
+                        }
+                        while let Ok(Some((_, pts_ms, keyframe, _))) = read_object(&mut recv).await
+                        {
+                            arrivals
+                                .lock()
+                                .unwrap()
+                                .push((Instant::now(), pts_ms, keyframe));
+                        }
+                    });
+                }
+            }
+        });
+        loop {
+            let delay = Duration::from_millis(delay_ms.load(Relaxed));
+            let (newest, frames, bytes) = Instant::now()
+                .checked_sub(delay)
+                .map(|until| {
+                    let arrivals = arrivals.lock().unwrap();
+                    let reported = arrivals.iter().filter(|(at, ..)| *at <= until);
+                    let newest = reported.clone().map(|(_, pts, _)| *pts).max();
+                    let frames = reported.count() as u64;
+                    (newest, frames, frames * 1_000)
+                })
+                .unwrap_or_default();
+            let telemetry = ControlMsg::Telemetry {
+                decoded_fps: 60,
+                buffer_ms: 50,
+                acked_bytes: bytes,
+                acked_frames: frames,
+                dropped_groups: 0,
+                request_keyframe: false,
+                newest_pts_ms: newest,
+            };
+            if write_control(&mut ctrl_send, &telemetry).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        reader.abort();
+        Ok(())
+    }
+
+    /// Pushes 60 fps video with a keyframe every second, from frame `*next`
+    /// until `until`.
+    async fn push_until(publisher: &Publisher, t0: Instant, next: &mut u64, until: Instant) {
+        while t0 + Duration::from_micros(*next * 16_666) < until {
+            let keyframe = next.is_multiple_of(60);
+            let size = if keyframe { 6_000 } else { 600 };
+            publisher.push_video(
+                VideoFormat::H264,
+                *next * 1000 / 60,
+                keyframe,
+                vec![0x5A; size],
+            );
+            *next += 1;
+            tokio::time::sleep_until(tokio::time::Instant::from_std(
+                t0 + Duration::from_micros(*next * 16_666),
+            ))
+            .await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_viewer_whose_video_queues_up_is_capped_then_released() -> Result<()> {
+        let temp_dir = std::env::temp_dir().join(format!("janjinha-lag-{}", Uuid::new_v4()));
+        let log = Diagnostics::open(Some(&temp_dir));
+        init_runtime(Handle::current());
+        let pub_log = log.clone();
+        let publisher = tokio::task::spawn_blocking(move || {
+            Publisher::start(
+                Uuid::new_v4(),
+                true,
+                "H264".into(),
+                1280,
+                720,
+                60,
+                false,
+                pub_log,
+                Arc::new(|| {}),
+            )
+        })
+        .await??;
+        let offer = publisher.create_invite(4)?;
+        let delay_ms = Arc::new(AtomicU64::new(0));
+        let arrivals = Arc::new(Mutex::new(Vec::<Arrival>::new()));
+        let viewer = tokio::spawn(watch_with_delayed_reports(
+            offer,
+            delay_ms.clone(),
+            arrivals.clone(),
+        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let peer = loop {
+            if let Some(peer) = publisher.peers_snapshot().into_iter().next()
+                && peer.lag.lock().unwrap().is_some()
+            {
+                break peer;
+            }
+            ensure!(Instant::now() < deadline, "the viewer did not subscribe");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let capped = || {
+            peer.lag
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(LagCap::is_capped)
+        };
+        // Frames the cap holds back show up as lost once the viewer reports
+        // a newer frame: by then the reports may already have caught up.
+        let mut worst_loss = 0.0f64;
+        let mut note_loss = || {
+            let loss = peer.telemetry.lock().unwrap().frame_loss.unwrap_or(0.0);
+            worst_loss = worst_loss.max(loss);
+        };
+        let pts_now = |t0: Instant| t0.elapsed().as_millis() as u64;
+        let (t0, mut next) = (Instant::now(), 0);
+
+        // A viewer that keeps up is never capped.
+        push_until(&publisher, t0, &mut next, t0 + Duration::from_secs(3)).await;
+        ensure!(!capped(), "capped a viewer that keeps up");
+
+        // Its reports fall 1.5 s behind: the cap engages and holds video back,
+        // yet a keyframe still gets through every few seconds.
+        delay_ms.store(1_500, Relaxed);
+        let mut engaged = None;
+        for second in 4..=9 {
+            push_until(&publisher, t0, &mut next, t0 + Duration::from_secs(second)).await;
+            note_loss();
+            if engaged.is_none() && capped() {
+                engaged = Some((Instant::now(), pts_now(t0)));
+            }
+        }
+        let (engaged_at, engaged_pts) = engaged.context("the cap never engaged")?;
+        let held_back = {
+            let arrivals = arrivals.lock().unwrap();
+            let pushed = (pts_now(t0) - engaged_pts) * 60 / 1000;
+            let got = arrivals
+                .iter()
+                .filter(|(_, pts, _)| *pts >= engaged_pts)
+                .count() as u64;
+            let keyframes = arrivals
+                .iter()
+                .filter(|(at, _, keyframe)| *keyframe && *at > engaged_at)
+                .count();
+            ensure!(keyframes >= 1, "no keyframe reached the capped viewer");
+            pushed.saturating_sub(got)
+        };
+        ensure!(held_back > 60, "the cap held back only {held_back} frames");
+
+        // Its reports catch up: the cap lets go and every frame flows again.
+        delay_ms.store(0, Relaxed);
+        let mut second = 9;
+        while capped() {
+            second += 1;
+            ensure!(
+                second <= 18,
+                "the cap was still on 9 s after the reports caught up"
+            );
+            push_until(&publisher, t0, &mut next, t0 + Duration::from_secs(second)).await;
+            note_loss();
+        }
+        ensure!(
+            worst_loss > 0.5,
+            "frames the cap held back did not count as lost: {worst_loss}"
+        );
+        // From the first keyframe after the release on, every frame arrives.
+        let from_pts = pts_now(t0) + 1_000;
+        push_until(
+            &publisher,
+            t0,
+            &mut next,
+            t0 + Duration::from_secs(second + 3),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let pushed = (0..next).filter(|i| i * 1000 / 60 >= from_pts).count();
+        let got = arrivals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, pts, _)| *pts >= from_pts)
+            .count();
+        ensure!(
+            pushed >= 60 && got == pushed,
+            "after the release {got} of {pushed} frames arrived"
+        );
+
+        let text = log.export();
+        viewer.abort();
+        drop(publisher);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        assert_eq!(
+            text.matches("limite de atraso ativado").count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(
+            text.matches("limite de atraso desativado").count(),
+            1,
+            "{text}"
+        );
         Ok(())
     }
 }
