@@ -8,8 +8,17 @@
 //! to IPv4 only. On IPv4, a router that gives every destination a different
 //! public port (a "hard" NAT) defeats hole punching towards friends behind
 //! similar routers; a forwarded port gives friends an address that works.
+//!
+//! A forwarded port is also what makes a machine reachable by every friend:
+//! two routers that both filter what comes in can still punch through each
+//! other, but a friend whose router lets nothing in only connects to friends
+//! whose port is open. Iroh asks the router to open the media port over UPnP
+//! (and PCP/NAT-PMP), which only works when UPnP is on. A router whose own
+//! Internet address is private sits behind another router, and one in the
+//! shared range 100.64.0.0/10 behind the provider's CGNAT: a forward on that
+//! router does not reach the Internet.
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +36,55 @@ pub struct NetFacts {
     pub local_v6: Vec<Ipv6Addr>,
     /// The media endpoint's IPv4 UDP port, the one a user could forward.
     pub port_v4: Option<u16>,
+    /// The public IPv4 address the relays see this machine at.
+    pub public_v4: Option<Ipv4Addr>,
+    /// What the router answered over UPnP; `None` until asked.
+    pub router: Option<Router>,
+}
+
+/// What the router in front of this machine says about itself over UPnP.
+/// `Router::default()` is a router that does not answer UPnP.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Router {
+    /// It answers UPnP, so iroh can ask it to open the media port.
+    pub upnp: bool,
+    /// Its own Internet-side (WAN) address, as it reports it.
+    pub wan_v4: Option<Ipv4Addr>,
+    /// It lists a UDP forward of the media port to this machine.
+    pub media_port_open: bool,
+}
+
+/// Whether friends can reach the media port without this machine sending
+/// to them first. Friends tell each other these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortMapping {
+    /// The router forwards the media port to this machine.
+    Open,
+    /// The router answers UPnP but has not opened the media port.
+    Refused,
+    /// The router does not answer UPnP.
+    Off,
+    /// Not asked yet, or a value this version does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What stands between the router and the Internet. Friends tell each
+/// other these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Upstream {
+    /// Nothing: the router holds the public address the relays see.
+    Public,
+    /// The provider's carrier-grade NAT.
+    Cgnat,
+    /// Another router, usually the provider's modem in router mode.
+    DoubleNat,
+    /// Not asked yet, the router did not say, or a value this version does
+    /// not know.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Friends tell each other these, so a value this version does not know
@@ -63,7 +121,17 @@ pub enum Advice {
     TurnOnRouterIpv6,
     /// No IPv6 at all: turn it on in the router, or ask the provider.
     AskForIpv6,
-    /// A hard NAT without native IPv6: forward this UDP port to this machine.
+    /// The provider's CGNAT is in front of the router: only a public IPv4
+    /// address (or IPv6) from the provider opens a port to friends.
+    AskForPublicIpv4,
+    /// Another router is in front of this one: put the provider's modem in
+    /// bridge mode, so a single router holds the public address.
+    BridgeModem,
+    /// The router does not answer UPnP: turn it on (Janjinha then opens the
+    /// port itself) or forward this UDP port to this machine.
+    TurnOnUpnp(u16),
+    /// A hard NAT without native IPv6, or UPnP that did not open the port:
+    /// forward this UDP port to this machine.
     ForwardPort(u16),
 }
 
@@ -85,6 +153,32 @@ impl NetFacts {
             None => NatKind::Unknown,
         }
     }
+
+    pub fn port_mapping(&self) -> PortMapping {
+        match &self.router {
+            None => PortMapping::Unknown,
+            Some(router) if !router.upnp => PortMapping::Off,
+            Some(router) if router.media_port_open => PortMapping::Open,
+            Some(_) => PortMapping::Refused,
+        }
+    }
+
+    pub fn upstream(&self) -> Upstream {
+        let Some(wan) = self.router.as_ref().and_then(|router| router.wan_v4) else {
+            return Upstream::Unknown;
+        };
+        if shared(wan) {
+            Upstream::Cgnat
+        } else if wan.is_private() {
+            Upstream::DoubleNat
+        } else if Some(wan) == self.public_v4 {
+            Upstream::Public
+        } else {
+            // A VPN on this machine, a router with two connections, or a
+            // router that did not get an address yet.
+            Upstream::Unknown
+        }
+    }
 }
 
 /// What to tell the user, most useful first.
@@ -99,12 +193,35 @@ pub fn advice(facts: &NetFacts) -> Vec<Advice> {
         Ipv6Access::TunnelOnly => advice.push(Advice::TurnOnRouterIpv6),
         Ipv6Access::None => advice.push(Advice::AskForIpv6),
     }
-    if facts.nat() == NatKind::Hard && ipv6 != Ipv6Access::Native {
-        if let Some(port) = facts.port_v4 {
-            advice.push(Advice::ForwardPort(port));
+    // A forward on this router does not get past a NAT in front of it.
+    match facts.upstream() {
+        Upstream::Cgnat => advice.push(Advice::AskForPublicIpv4),
+        Upstream::DoubleNat => advice.push(Advice::BridgeModem),
+        Upstream::Public | Upstream::Unknown => {
+            if let Some(port) = port_advice(facts, ipv6) {
+                advice.push(port);
+            }
         }
     }
     advice
+}
+
+fn port_advice(facts: &NetFacts, ipv6: Ipv6Access) -> Option<Advice> {
+    let port = facts.port_v4?;
+    match facts.port_mapping() {
+        PortMapping::Open => None,
+        // Friends without IPv6 need the port even when this machine has it.
+        PortMapping::Off => Some(Advice::TurnOnUpnp(port)),
+        PortMapping::Refused => Some(Advice::ForwardPort(port)),
+        PortMapping::Unknown => (facts.nat() == NatKind::Hard && ipv6 != Ipv6Access::Native)
+            .then_some(Advice::ForwardPort(port)),
+    }
+}
+
+/// The shared address space 100.64.0.0/10, for carrier-grade NAT (RFC 6598).
+fn shared(addr: Ipv4Addr) -> bool {
+    let [first, second, ..] = addr.octets();
+    first == 100 && second & 0xc0 == 64
 }
 
 /// Teredo (2001::/32) and 6to4 (2002::/16) tunnel IPv6 over IPv4.
