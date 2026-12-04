@@ -69,7 +69,7 @@ struct GithubRelease {
     assets: Vec<GithubAsset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct GithubAsset {
     name: String,
     browser_download_url: String,
@@ -144,21 +144,11 @@ pub fn check() -> Result<Option<UpdateInfo>> {
     let release: GithubRelease =
         serde_json::from_str(&body).context("JSON inválido da release do GitHub")?;
 
-    let remote = parse_semver(&release.tag_name)
-        .ok_or_else(|| anyhow!("Versão remota inválida: {}", release.tag_name))?;
-    let current = parse_semver(env!("CARGO_PKG_VERSION"))
-        .ok_or_else(|| anyhow!("Versão local inválida"))?;
-    if remote <= current {
+    let Some((remote, asset)) =
+        offered_update(&release, env!("CARGO_PKG_VERSION"), platform_asset_suffix())?
+    else {
         return Ok(None);
-    }
-
-    let suffix = platform_asset_suffix();
-    let asset = suffix.and_then(|end| {
-        release
-            .assets
-            .iter()
-            .find(|item| item.name.ends_with(end))
-    });
+    };
 
     let expected_sha256 = if let Some(asset) = asset {
         fetch_expected_sha256(&agent, &release.assets, &asset.name).ok().flatten()
@@ -169,12 +159,45 @@ pub fn check() -> Result<Option<UpdateInfo>> {
     let can_self_update = asset.is_some() && self_update_supported();
     Ok(Some(UpdateInfo {
         version: format!("{}.{}.{}", remote.0, remote.1, remote.2),
-        html_url: release.html_url,
+        html_url: release.html_url.clone(),
         download_url: asset.map(|item| item.browser_download_url.clone()),
         expected_sha256,
         size_bytes: asset.map(|item| item.size).filter(|&size| size > 0),
         can_self_update,
     }))
+}
+
+/// The newer version a release offers and its installer for this system
+/// (`suffix`), or `None` when the release is not newer than `current`.
+fn offered_update<'a>(
+    release: &'a GithubRelease,
+    current: &str,
+    suffix: Option<&str>,
+) -> Result<Option<((u32, u32, u32), Option<&'a GithubAsset>)>> {
+    let remote = parse_semver(&release.tag_name)
+        .ok_or_else(|| anyhow!("Versão remota inválida: {}", release.tag_name))?;
+    let current = parse_semver(current).ok_or_else(|| anyhow!("Versão local inválida"))?;
+    if remote <= current {
+        return Ok(None);
+    }
+    let Some(suffix) = suffix else {
+        return Ok(Some((remote, None)));
+    };
+    let (major, minor, patch) = remote;
+    let expected = format!("Janjinha-{major}.{minor}.{patch}{suffix}");
+    if let Some(asset) = release.assets.iter().find(|item| item.name == expected) {
+        return Ok(Some((remote, Some(asset))));
+    }
+    // A release tagged on an older commit carries an older build: installing
+    // it brings this version back, which offers the same update forever.
+    if let Some(other) = release.assets.iter().find(|item| item.name.ends_with(suffix)) {
+        bail!(
+            "a release {} traz {}, não a versão {major}.{minor}.{patch}",
+            release.tag_name,
+            other.name
+        );
+    }
+    Ok(Some((remote, None)))
 }
 
 fn fetch_expected_sha256(
@@ -503,5 +526,76 @@ mod tests {
             Some(hash_linux)
         );
         assert_eq!(parse_sha256sums(&text, "outro.exe"), None);
+    }
+
+    fn release(tag: &str, assets: &[&str]) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag.into(),
+            html_url: format!("https://github.com/SmileZ115/nexo-p2p/releases/tag/{tag}"),
+            assets: assets
+                .iter()
+                .map(|name| GithubAsset {
+                    name: (*name).into(),
+                    browser_download_url: format!("https://github.com/download/{name}"),
+                    size: 1,
+                })
+                .collect(),
+        }
+    }
+
+    const WINDOWS: Option<&str> = Some("-Windows-x64-Setup.exe");
+
+    #[test]
+    fn a_newer_release_offers_the_installer_built_for_its_version() {
+        let release = release(
+            "v0.22.17",
+            &[
+                "Janjinha-0.22.17-linux-x86_64.AppImage",
+                "Janjinha-0.22.17-Windows-x64-Setup.exe",
+                "SHA256SUMS.txt",
+            ],
+        );
+        let (version, asset) = offered_update(&release, "0.22.16", WINDOWS)
+            .unwrap()
+            .expect("a newer release is offered");
+        assert_eq!(version, (0, 22, 17));
+        assert_eq!(asset.unwrap().name, "Janjinha-0.22.17-Windows-x64-Setup.exe");
+    }
+
+    #[test]
+    fn a_release_that_is_not_newer_is_not_offered() {
+        let release = release("v0.22.16", &["Janjinha-0.22.16-Windows-x64-Setup.exe"]);
+        assert!(offered_update(&release, "0.22.16", WINDOWS).unwrap().is_none());
+        assert!(offered_update(&release, "0.22.17", WINDOWS).unwrap().is_none());
+    }
+
+    // v0.22.16 was tagged on the 0.22.14 commit: its Setup.exe installed
+    // 0.22.14 again, which saw v0.22.16 and offered it again, forever.
+    #[test]
+    fn a_release_carrying_another_versions_installer_is_refused() {
+        let release = release(
+            "v0.22.16",
+            &[
+                "Janjinha-0.22.14-linux-x86_64.AppImage",
+                "Janjinha-0.22.14-Windows-x64-Setup.exe",
+                "SHA256SUMS.txt",
+            ],
+        );
+        let error = offered_update(&release, "0.22.14", WINDOWS).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("v0.22.16"), "{message}");
+        assert!(message.contains("Janjinha-0.22.14-Windows-x64-Setup.exe"), "{message}");
+    }
+
+    #[test]
+    fn a_release_without_an_installer_for_this_system_is_offered_as_a_page() {
+        let release = release("v0.22.17", &["Janjinha-0.22.17-linux-x86_64.AppImage"]);
+        let (version, asset) = offered_update(&release, "0.22.16", WINDOWS)
+            .unwrap()
+            .expect("a newer release is offered");
+        assert_eq!(version, (0, 22, 17));
+        assert!(asset.is_none());
+        let (_, asset) = offered_update(&release, "0.22.16", None).unwrap().unwrap();
+        assert!(asset.is_none());
     }
 }
