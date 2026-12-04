@@ -6,6 +6,7 @@ SetCompressorDictSize 32
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include /CHARSET=UTF8 "running.nsh"
+!include /CHARSET=UTF8 "firewall.nsh"
 
 !ifndef VERSION
   !error "VERSION is required"
@@ -59,6 +60,7 @@ Section "Janjinha" Main
   AllowSkipFiles off
   SetOutPath "$INSTDIR"
   File /r "${STAGE}\*"
+  Call AllowJanjinhaThroughFirewall
 
   WriteUninstaller "$INSTDIR\Desinstalar.exe"
   CreateDirectory "$SMPROGRAMS\Janjinha"
@@ -83,5 +85,6 @@ Section "Uninstall"
   RMDir /r "$SMPROGRAMS\Janjinha"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Janjinha"
   DeleteRegKey HKLM "Software\Janjinha"
+  Call un.RemoveJanjinhaFromFirewall
   RMDir /r "$INSTDIR"
 SectionEnd
