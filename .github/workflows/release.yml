@@ -81,6 +81,12 @@ jobs:
         id: meta
         run: |
           VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')"
+          # A tag on another commit publishes another version under its name:
+          # the app installs it, is still older than the tag and loops.
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::A tag $GITHUB_REF_NAME aponta para um commit com version = \"$VERSION\" no Cargo.toml."
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
       - name: Compilar Janjinha (release)
@@ -134,6 +140,10 @@ jobs:
         id: meta
         run: |
           $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            Write-Output "::error::A tag $env:GITHUB_REF_NAME aponta para um commit com version = `"$version`" no Cargo.toml."
+            exit 1
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Restaurar GStreamer do cache

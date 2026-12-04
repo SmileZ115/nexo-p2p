@@ -1,6 +1,6 @@
 [package]
 name = "janjinha"
-version = "0.22.16"
+version = "0.22.17"
 edition = "2024"
 rust-version = "1.91"
 publish = false
