@@ -5,6 +5,7 @@ SetCompressorDictSize 32
 
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include /CHARSET=UTF8 "running.nsh"
 
 !ifndef VERSION
   !error "VERSION is required"
@@ -52,6 +53,10 @@ VIAddVersionKey /LANG=1046 "LegalCopyright" "Licença MIT"
 
 Section "Janjinha" Main
   SetShellVarContext all
+  Call CloseRunningJanjinha
+  ; A file in use fails the install: skipped, it would keep the old version
+  ; while the installer still reports success.
+  AllowSkipFiles off
   SetOutPath "$INSTDIR"
   File /r "${STAGE}\*"
 
