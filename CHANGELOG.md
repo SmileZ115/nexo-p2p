@@ -1,5 +1,16 @@
 # Changelog
 
+## Janjinha 0.22.18
+
+- **A verificação de rede diz se amigos conseguem chegar até você (`janjinha-core::network`, `src/network.rs`):** numa chamada a quatro todos apareciam com "NAT comum", mas um amigo conectava direto com todos e outro ficava no relay com todos menos esse. "NAT comum" só diz que o roteador mantém a mesma porta para cada destino; não diz se ele deixa entrar quem não foi chamado. Quem tem a porta aberta conecta direto com qualquer um, e quem não deixa entrar nada só conecta direto com quem tem a porta aberta. Agora o Janjinha pergunta ao roteador por UPnP, sem mudar nada nele:
+  - **Porta aberta para amigos:** se o roteador abriu a porta de mídia para este PC (o Janjinha já pede isso sozinho por UPnP), se o UPnP dele não abriu, ou se ele não tem UPnP ligado. Conselho: ativar o UPnP no roteador ou encaminhar a porta UDP de mídia.
+  - **Na frente do roteador:** se o endereço de Internet do roteador está na faixa de CGNAT da operadora (`100.64.0.0/10`), nenhuma porta aberta no roteador chega até você (conselho: pedir IP público à operadora ou IPv6); se é um endereço privado, há outro roteador na frente, em geral o modem da operadora (conselho: modo bridge).
+  - Aparece em Configurações → Geral → Conexão direta, na linha `[rede]` `Conexão direta · … · porta aberta=… · na frente do roteador=…` e no mapa de rotas da sala (`caiozera: IPv6 só túnel · NAT comum · sem UPnP · CGNAT`), sem nenhum endereço IP. Versões anteriores ignoram os campos novos.
+  - A procura pelo roteador sai de cada placa de rede ao mesmo tempo: com Radmin VPN, Hamachi, ZeroTier ou o adaptador do WSL, o Windows podia mandar a procura para a placa errada e o roteador nunca respondia.
+- **O instalador libera o Janjinha no firewall do Windows:** o aviso do Windows, no "Permitir", só libera redes privadas (e muitas redes de casa ficam marcadas como públicas), e o "Cancelar" cria regras que bloqueiam o Janjinha para sempre. Com isso, mesmo com a porta aberta no roteador, o pacote de um amigo era descartado pelo Windows. Agora o instalador troca as regras do Janjinha por uma que libera UDP em qualquer rede; o desinstalador a remove.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.17
 
 - **A atualização automática volta a funcionar.** A release 0.22.16 saiu com os arquivos da 0.22.14 (a tag foi criada no commit errado): o Janjinha baixava, instalava, reabria na 0.22.14 e oferecia a mesma atualização de novo, para sempre (e quem estava na 0.22.15 voltava para a 0.22.14). A 0.22.17 traz tudo o que a 0.22.16 deveria trazer (sondas de rota para o repasse por amigos).

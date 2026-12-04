@@ -1673,6 +1673,8 @@ mod tests {
                 udp: true,
                 ipv6: Ipv6Access::TunnelOnly,
                 nat: NatKind::Hard,
+                port: None,
+                upstream: None,
             }),
             paths: vec![PathReport {
                 to: friend,
