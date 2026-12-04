@@ -389,6 +389,14 @@ fn direct_connection(ui: &mut egui::Ui, lan: bool) {
         if let Some(port) = facts.port_v4 {
             ui.label(format!("Porta UDP de mídia: {port}"));
         }
+        ui.label(format!(
+            "Porta aberta para amigos: {}",
+            network::port_label(facts.port_mapping())
+        ));
+        ui.label(format!(
+            "Na frente do roteador: {}",
+            network::upstream_label(facts.upstream())
+        ));
         let tips = advice(&facts);
         if tips.is_empty() {
             ui.weak("Nada a mudar: com IPv6 nativo, amigos que também têm IPv6 conectam direto.");

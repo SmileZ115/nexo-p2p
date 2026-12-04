@@ -1,8 +1,11 @@
 //! Checks what this machine's network means for direct connections to
-//! friends (IPv6, how the router maps ports, whether UDP gets out) and keeps
-//! the answer for the settings screen. The decisions live in
+//! friends (IPv6, how the router maps ports, whether UDP gets out, whether
+//! the router forwards the media port and what stands in front of it) and
+//! keeps the answer for the settings screen. The decisions live in
 //! `janjinha_core::network`; this module gathers the facts from iroh's probe
-//! of the media endpoint and from the network interfaces.
+//! of the media endpoint, from the network interfaces and from the router,
+//! asked over UPnP without changing anything on it (iroh's port mapper is
+//! what asks it to open the port).
 //!
 //! Each member also tells the room its verdict and the route its media takes
 //! to every friend it is connected with, so everyone holds the room's map of
@@ -11,20 +14,26 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    net::Ipv6Addr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use igd_next::{PortMappingEntry, PortMappingProtocol};
 use iroh::{EndpointAddr, EndpointId, RelayUrl, Watcher as _, unstable_net_report::NetReport};
 use janjinha_core::{
     forwarding,
-    network::{Advice, Ipv6Access, NatKind, NetFacts, advice},
+    network::{
+        Advice, Ipv6Access, NatKind, NetFacts, PortMapping, Router, Upstream, advice,
+    },
     probe::Prober,
     route::Route,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{runtime::Handle, sync::oneshot};
+use tokio::{
+    runtime::Handle,
+    sync::{Notify, oneshot, watch as latest},
+};
 
 use crate::{diagnostics::Diagnostics, moq::MediaEndpoint, room::Member};
 
@@ -59,11 +68,22 @@ pub async fn watch(log: Diagnostics) {
             return;
         }
     };
+    let port = media.ports().ipv4;
+    let (router_tx, mut router) = latest::channel(None);
+    let recheck = Arc::new(Notify::new());
+    tokio::spawn(follow_router(port, router_tx, recheck.clone()));
     let mut reports = media.net_report();
     let mut logged = None;
+    let mut public_v4 = None;
+    let mut router_alive = true;
     loop {
         if let Some(report) = reports.get() {
-            let facts = gather(&report, media.ports().ipv4);
+            let facts = gather(&report, port, router.borrow().clone());
+            // Another network: its router has to be asked again.
+            if public_v4.is_some() && facts.public_v4 != public_v4 {
+                recheck.notify_one();
+            }
+            public_v4 = facts.public_v4;
             let summary = describe(&facts);
             if logged.as_ref() != Some(&summary) {
                 log.info("rede", &summary);
@@ -71,19 +91,25 @@ pub async fn watch(log: Diagnostics) {
             }
             *FACTS.lock().unwrap() = Some(facts);
         }
-        if reports.updated().await.is_err() {
-            return;
+        tokio::select! {
+            updated = reports.updated() => if updated.is_err() {
+                return;
+            },
+            // The router task runs as long as `router` lives, unless it panicked.
+            changed = router.changed(), if router_alive => router_alive = changed.is_ok(),
         }
     }
 }
 
-fn gather(report: &NetReport, port_v4: Option<u16>) -> NetFacts {
+fn gather(report: &NetReport, port_v4: Option<u16>, router: Option<Router>) -> NetFacts {
     NetFacts {
         udp_v4: report.udp_v4,
         udp_v6: report.udp_v6,
         mapping_varies_v4: report.mapping_varies_by_dest_ipv4,
         local_v6: local_ipv6(),
         port_v4,
+        public_v4: report.global_v4.map(|addr| *addr.ip()),
+        router,
     }
 }
 
@@ -95,12 +121,143 @@ fn local_ipv6() -> Vec<Ipv6Addr> {
         .collect()
 }
 
-/// One log line, without any address: the facts hold none.
+fn local_ipv4() -> Vec<Ipv4Addr> {
+    netdev::get_interfaces()
+        .into_iter()
+        .flat_map(|interface| interface.ipv4)
+        .map(|net| net.addr())
+        .collect()
+}
+
+/// Iroh asks the router for the media port as the endpoint opens: give it
+/// this long before the first look.
+const ROUTER_FIRST_LOOK: Duration = Duration::from_secs(5);
+/// While UPnP answers but does not list the port, iroh may still be asking.
+const ROUTER_SOON: Duration = Duration::from_secs(30);
+const ROUTER_SOON_LOOKS: u32 = 4;
+/// Routers rarely change; another network is noticed at once anyway.
+const ROUTER_RECHECK: Duration = Duration::from_secs(10 * 60);
+/// A router that answers discovery but not its questions.
+const ROUTER_ASK_LIMIT: Duration = Duration::from_secs(20);
+const UPNP_SEARCH: Duration = Duration::from_secs(3);
+/// Mappings read before giving up on finding the media port's.
+const MAPPINGS_READ: u32 = 128;
+
+/// Asks the router what it says about itself, again and again, for as long
+/// as anyone holds `router`'s receiver.
+async fn follow_router(
+    port: Option<u16>,
+    router: latest::Sender<Option<Router>>,
+    recheck: Arc<Notify>,
+) {
+    let mut wait = ROUTER_FIRST_LOOK;
+    let mut soon_left = ROUTER_SOON_LOOKS;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = recheck.notified() => soon_left = ROUTER_SOON_LOOKS,
+            () = router.closed() => return,
+        }
+        wait = ROUTER_RECHECK;
+        let Ok(answer) = tokio::time::timeout(ROUTER_ASK_LIMIT, ask_router(port)).await else {
+            continue;
+        };
+        if answer.upnp && !answer.media_port_open && soon_left > 0 {
+            soon_left -= 1;
+            wait = ROUTER_SOON;
+        }
+        router.send_if_modified(|known| {
+            let changed = known.as_ref() != Some(&answer);
+            *known = Some(answer);
+            changed
+        });
+    }
+}
+
+/// The router's UPnP answers: its Internet address and whether it forwards
+/// the media port to this machine. Only reads; a router that does not
+/// answer discovery reads as one without UPnP.
+async fn ask_router(port: Option<u16>) -> Router {
+    let Some(gateway) = find_router().await else {
+        return Router::default();
+    };
+    let wan_v4 = match gateway.get_external_ip().await {
+        Ok(IpAddr::V4(addr)) if !addr.is_unspecified() => Some(addr),
+        _ => None,
+    };
+    let mut media_port_open = false;
+    if let Some(port) = port {
+        let local = local_ipv4();
+        for index in 0..MAPPINGS_READ {
+            let Ok(entry) = gateway.get_generic_port_mapping_entry(index).await else {
+                break;
+            };
+            if forwards_media_port(&entry, port, &local) {
+                media_port_open = true;
+                break;
+            }
+        }
+    }
+    Router {
+        upnp: true,
+        wan_v4,
+        media_port_open,
+    }
+}
+
+/// UPnP discovery is a multicast, which Windows sends out of one adapter
+/// only: with a VPN adapter that has a gateway (Radmin VPN, Hamachi,
+/// ZeroTier) or a WSL/Hyper-V one, that can be the wrong one and the router
+/// never hears it. Discovery runs from every adapter with an IPv4 gateway
+/// at once, and from the system's choice, and the first router that answers
+/// is the one.
+async fn find_router() -> Option<igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>> {
+    let mut sources: Vec<Ipv4Addr> = netdev::get_interfaces()
+        .into_iter()
+        .filter(|interface| {
+            interface
+                .gateway
+                .as_ref()
+                .is_some_and(|gateway| !gateway.ipv4.is_empty())
+        })
+        .flat_map(|interface| interface.ipv4)
+        .map(|net| net.addr())
+        .filter(|addr| !addr.is_loopback() && !addr.is_link_local())
+        .collect();
+    sources.push(Ipv4Addr::UNSPECIFIED);
+    sources.dedup();
+    let searches = sources.into_iter().map(|source| {
+        let mut options = igd_next::SearchOptions::default();
+        options.bind_addr = (source, 0).into();
+        options.timeout = Some(UPNP_SEARCH);
+        options.gateway_ip_version = igd_next::GatewayIpVersion::V4;
+        Box::pin(igd_next::aio::tokio::search_gateway(options))
+    });
+    futures_util::future::select_ok(searches)
+        .await
+        .ok()
+        .map(|(gateway, _)| gateway)
+}
+
+/// A UPnP mapping that sends UDP for the media port to this machine.
+fn forwards_media_port(entry: &PortMappingEntry, port: u16, local: &[Ipv4Addr]) -> bool {
+    entry.enabled
+        && entry.protocol == PortMappingProtocol::UDP
+        && entry.internal_port == port
+        && entry
+            .internal_client
+            .parse()
+            .is_ok_and(|client: Ipv4Addr| local.contains(&client))
+}
+
+/// One log line, without any address: the router's and the public one stay
+/// out of it.
 fn describe(facts: &NetFacts) -> String {
     let yes_no = |b: bool| if b { "sim" } else { "não" };
     let tips: Vec<_> = advice(facts).into_iter().map(advice_label).collect();
     format!(
-        "Conexão direta · UDP IPv4={} · UDP IPv6={} · IPv6={} · NAT={} · porta UDP={} · conselhos={}",
+        "Conexão direta · UDP IPv4={} · UDP IPv6={} · IPv6={} · NAT={} · porta UDP={} · \
+         porta aberta={} · na frente do roteador={} · conselhos={}",
         yes_no(facts.udp_v4),
         yes_no(facts.udp_v6),
         ipv6_label(facts.ipv6()),
@@ -108,6 +265,8 @@ fn describe(facts: &NetFacts) -> String {
         facts
             .port_v4
             .map_or_else(|| "—".to_owned(), |p| p.to_string()),
+        port_label(facts.port_mapping()),
+        upstream_label(facts.upstream()),
         if tips.is_empty() {
             "nenhum".to_owned()
         } else {
@@ -132,11 +291,32 @@ pub fn nat_label(nat: NatKind) -> &'static str {
     }
 }
 
+pub fn port_label(mapping: PortMapping) -> &'static str {
+    match mapping {
+        PortMapping::Open => "sim, pelo roteador (UPnP)",
+        PortMapping::Refused => "não, o UPnP do roteador não abriu",
+        PortMapping::Off => "não, roteador sem UPnP",
+        PortMapping::Unknown => "não verificado",
+    }
+}
+
+pub fn upstream_label(upstream: Upstream) -> &'static str {
+    match upstream {
+        Upstream::Public => "nada (IP público no roteador)",
+        Upstream::Cgnat => "CGNAT da operadora",
+        Upstream::DoubleNat => "outro roteador (NAT duplo)",
+        Upstream::Unknown => "não verificado",
+    }
+}
+
 fn advice_label(advice: Advice) -> String {
     match advice {
         Advice::UdpBlocked => "UDP bloqueado".to_owned(),
         Advice::TurnOnRouterIpv6 => "ativar IPv6 no roteador".to_owned(),
         Advice::AskForIpv6 => "pedir IPv6".to_owned(),
+        Advice::AskForPublicIpv4 => "pedir IP público à operadora".to_owned(),
+        Advice::BridgeModem => "modem em modo bridge".to_owned(),
+        Advice::TurnOnUpnp(port) => format!("ativar UPnP ou encaminhar porta UDP {port}"),
         Advice::ForwardPort(port) => format!("encaminhar porta UDP {port}"),
     }
 }
@@ -155,10 +335,27 @@ pub fn advice_text(advice: Advice) -> String {
         Advice::AskForIpv6 => "Este PC não tem IPv6. Ative o IPv6 no roteador ou peça à \
              operadora: com IPv6 dos dois lados a conexão com amigos é quase sempre direta."
             .to_owned(),
+        Advice::AskForPublicIpv4 => "Sua operadora põe você atrás de CGNAT: o endereço de \
+             Internet é dividido com outros clientes e nenhuma porta aberta no roteador chega \
+             até este PC, então amigos atrás de roteadores fechados só conectam com você pelo \
+             relay. Peça à operadora um IP público (muitas dão sob pedido) ou IPv6."
+            .to_owned(),
+        Advice::BridgeModem => "Há dois roteadores em sequência (o modem da operadora e o \
+             seu), e uma porta aberta no seu roteador não passa pelo modem. Coloque o modem da \
+             operadora em modo bridge, para que só um roteador fique entre este PC e a \
+             Internet."
+            .to_owned(),
+        Advice::TurnOnUpnp(port) => format!(
+            "O roteador não responde ao UPnP, então o Janjinha não consegue abrir a porta \
+             sozinho, e amigos atrás de roteadores fechados só conectam com você pelo relay. \
+             Ative o UPnP nas configurações do roteador, ou encaminhe a porta UDP {port} para \
+             este PC (um encaminhamento feito à mão não aparece nesta verificação)."
+        ),
         Advice::ForwardPort(port) => format!(
-            "Seu roteador usa uma porta diferente para cada destino, o que impede a conexão \
-             direta com amigos atrás de roteadores parecidos. Encaminhe a porta UDP {port} \
-             para este PC nas configurações do roteador."
+            "O roteador não abriu a porta de mídia para amigos (ele usa uma porta diferente \
+             para cada destino, ou o UPnP dele recusou o pedido). Encaminhe a porta UDP {port} \
+             para este PC nas configurações do roteador: com ela aberta, amigos atrás de \
+             qualquer roteador conectam direto com você."
         ),
     }
 }
@@ -230,6 +427,13 @@ pub struct Verdict {
     pub udp: bool,
     pub ipv6: Ipv6Access,
     pub nat: NatKind,
+    /// Whether friends reach the member's media port unasked; `None` until
+    /// its router answered, and from versions before 0.22.18.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<PortMapping>,
+    /// What stands in front of the member's router, when its router said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<Upstream>,
 }
 
 /// The route to one friend's media endpoint.
@@ -279,6 +483,8 @@ pub fn report(
             udp: facts.udp_v4 || facts.udp_v6,
             ipv6: facts.ipv6(),
             nat: facts.nat(),
+            port: Some(facts.port_mapping()).filter(|port| *port != PortMapping::Unknown),
+            upstream: Some(facts.upstream()).filter(|up| *up != Upstream::Unknown),
         }),
         paths,
         forwarding,
@@ -514,11 +720,27 @@ pub fn verdict_text(verdict: &Verdict) -> String {
     if !verdict.udp {
         return "UDP bloqueado".to_owned();
     }
-    format!(
+    let mut text = format!(
         "IPv6 {} · NAT {}",
         ipv6_label(verdict.ipv6),
         nat_label(verdict.nat)
-    )
+    );
+    let port = match verdict.port {
+        Some(PortMapping::Open) => Some("porta aberta (UPnP)"),
+        Some(PortMapping::Refused) => Some("UPnP não abriu a porta"),
+        Some(PortMapping::Off) => Some("sem UPnP"),
+        Some(PortMapping::Unknown) | None => None,
+    };
+    let upstream = match verdict.upstream {
+        Some(Upstream::Cgnat) => Some("CGNAT"),
+        Some(Upstream::DoubleNat) => Some("NAT duplo"),
+        Some(Upstream::Public | Upstream::Unknown) | None => None,
+    };
+    for part in [port, upstream].into_iter().flatten() {
+        text.push_str(" · ");
+        text.push_str(part);
+    }
+    text
 }
 
 /// The room's route map as one log line: each member's verdict and every
@@ -855,7 +1077,13 @@ mod tests {
     fn reports_from_newer_versions_still_read() -> serde_json::Result<()> {
         let friend = SecretKey::generate().public();
         let json = serde_json::json!({
-            "verdict": { "udp": true, "ipv6": "carrier_grade", "nat": "symmetric" },
+            "verdict": {
+                "udp": true,
+                "ipv6": "carrier_grade",
+                "nat": "symmetric",
+                "port": "punched",
+                "upstream": "satellite",
+            },
             "paths": [{ "to": friend, "route": "via_friend", "rtt_ms": 40 }],
             "goodput_kbps": 5_000,
         });
@@ -863,8 +1091,97 @@ mod tests {
         let verdict = report.verdict.unwrap();
         assert_eq!(verdict.ipv6, Ipv6Access::None);
         assert_eq!(verdict.nat, NatKind::Unknown);
+        assert_eq!(verdict.port, Some(PortMapping::Unknown));
+        assert_eq!(verdict.upstream, Some(Upstream::Unknown));
         assert_eq!(report.paths[0].route, Route::Unknown);
         Ok(())
+    }
+
+    #[test]
+    fn the_verdict_tells_friends_about_the_port_and_the_providers_nat() -> serde_json::Result<()>
+    {
+        let closed = NetFacts {
+            udp_v4: true,
+            mapping_varies_v4: Some(false),
+            public_v4: Some(Ipv4Addr::new(203, 0, 113, 7)),
+            router: Some(Router::default()),
+            ..Default::default()
+        };
+        let verdict = report(None, Some(&closed), None).verdict.unwrap();
+        assert_eq!(verdict.port, Some(PortMapping::Off));
+        // A router without UPnP does not say what is in front of it.
+        assert_eq!(verdict.upstream, None);
+
+        let cgnat = NetFacts {
+            router: Some(Router {
+                upnp: true,
+                wan_v4: Some(Ipv4Addr::new(100, 72, 1, 2)),
+                media_port_open: true,
+            }),
+            ..closed.clone()
+        };
+        let verdict = report(None, Some(&cgnat), None).verdict.unwrap();
+        assert_eq!(
+            (verdict.port, verdict.upstream),
+            (Some(PortMapping::Open), Some(Upstream::Cgnat))
+        );
+        let json = serde_json::to_string(&verdict)?;
+        assert!(json.contains(r#""upstream":"cgnat""#), "{json}");
+        assert!(!json.contains("100.72") && !json.contains("203.0"), "{json}");
+
+        // Before the router answers neither goes out, and older versions
+        // send neither.
+        let unasked = NetFacts {
+            router: None,
+            ..closed
+        };
+        let json = serde_json::to_string(&report(None, Some(&unasked), None).verdict)?;
+        assert!(!json.contains("port") && !json.contains("upstream"), "{json}");
+        let old: Verdict = serde_json::from_str(r#"{"udp":true,"ipv6":"none","nat":"easy"}"#)?;
+        assert_eq!((old.port, old.upstream), (None, None));
+        Ok(())
+    }
+
+    fn mapping(client: &str, port: u16, protocol: PortMappingProtocol) -> PortMappingEntry {
+        PortMappingEntry {
+            remote_host: String::new(),
+            external_port: port,
+            protocol,
+            internal_port: port,
+            internal_client: client.into(),
+            enabled: true,
+            port_mapping_description: "iroh-portmap".into(),
+            lease_duration: 7_200,
+        }
+    }
+
+    #[test]
+    fn only_an_enabled_udp_mapping_of_the_media_port_to_this_machine_counts() {
+        let here = [Ipv4Addr::new(192, 168, 0, 20)];
+        let udp = PortMappingProtocol::UDP;
+        assert!(forwards_media_port(
+            &mapping("192.168.0.20", 58_812, udp),
+            58_812,
+            &here
+        ));
+        for other in [
+            mapping("192.168.0.21", 58_812, udp),
+            mapping("192.168.0.20", 58_813, udp),
+            mapping("192.168.0.20", 58_812, PortMappingProtocol::TCP),
+            mapping("janjinha-pc", 58_812, udp),
+            PortMappingEntry {
+                enabled: false,
+                ..mapping("192.168.0.20", 58_812, udp)
+            },
+        ] {
+            assert!(
+                !forwards_media_port(&other, 58_812, &here),
+                "{} {} {:?}",
+                other.internal_client,
+                other.internal_port,
+                other.protocol
+            );
+        }
     }
 
     #[test]
@@ -896,6 +1213,8 @@ mod tests {
                         udp: true,
                         ipv6: Ipv6Access::Native,
                         nat: NatKind::Easy,
+                        port: Some(PortMapping::Open),
+                        upstream: Some(Upstream::Public),
                     }),
                     paths: vec![path(caio, Route::Direct, 12)],
                     forwarding: None,
@@ -910,6 +1229,8 @@ mod tests {
                         udp: true,
                         ipv6: Ipv6Access::None,
                         nat: NatKind::Hard,
+                        port: Some(PortMapping::Off),
+                        upstream: Some(Upstream::Cgnat),
                     }),
                     paths: vec![
                         path(bia, Route::Direct, 14),
@@ -931,16 +1252,16 @@ mod tests {
         assert_eq!(
             route_map(&members, true).as_deref(),
             Some(
-                "Mapa de rotas · Bia: IPv6 nativo · NAT comum · \
-                 Caio: IPv6 nenhum · NAT porta muda por destino · \
+                "Mapa de rotas · Bia: IPv6 nativo · NAT comum · porta aberta (UPnP) · \
+                 Caio: IPv6 nenhum · NAT porta muda por destino · sem UPnP · CGNAT · \
                  Bia→Caio direto · 12 ms · Caio→Gabi relay · 3.1 s"
             )
         );
         assert_eq!(
             route_map(&members, false).as_deref(),
             Some(
-                "Mapa de rotas · Bia: IPv6 nativo · NAT comum · \
-                 Caio: IPv6 nenhum · NAT porta muda por destino · \
+                "Mapa de rotas · Bia: IPv6 nativo · NAT comum · porta aberta (UPnP) · \
+                 Caio: IPv6 nenhum · NAT porta muda por destino · sem UPnP · CGNAT · \
                  Bia→Caio direto · Caio→Gabi relay"
             )
         );
@@ -953,10 +1274,12 @@ mod tests {
         report.udp_v4 = true;
         report.mapping_varies_by_dest_ipv4 = Some(true);
         report.global_v4 = Some("203.0.113.7:40123".parse().unwrap());
-        let facts = gather(&report, Some(51_000));
+        let facts = gather(&report, Some(51_000), Some(Router::default()));
         assert!(facts.udp_v4 && !facts.udp_v6);
         assert_eq!(facts.nat(), NatKind::Hard);
         assert_eq!(facts.port_v4, Some(51_000));
+        assert_eq!(facts.public_v4, Some(Ipv4Addr::new(203, 0, 113, 7)));
+        assert_eq!(facts.port_mapping(), PortMapping::Off);
     }
 
     /// Probes this machine's real network through iroh's relays:
@@ -971,7 +1294,12 @@ mod tests {
             tokio::time::timeout(std::time::Duration::from_secs(20), reports.initialized())
                 .await
                 .expect("no network report in 20 s");
-        let facts = gather(&report, media.ports().ipv4);
+        // Iroh asks the router for the media port with its first report.
+        tokio::time::sleep(ROUTER_FIRST_LOOK).await;
+        let router = tokio::time::timeout(ROUTER_ASK_LIMIT, ask_router(media.ports().ipv4))
+            .await
+            .ok();
+        let facts = gather(&report, media.ports().ipv4, router);
         println!("{}", describe(&facts));
         for tip in advice(&facts) {
             println!("- {}", advice_text(tip));
@@ -988,10 +1316,36 @@ mod tests {
                 0x2001, 0, 0x4136, 0xe378, 0x8000, 0x63bf, 0x3fff, 0xfdd2,
             )],
             port_v4: Some(51_000),
+            public_v4: Some(Ipv4Addr::new(203, 0, 113, 7)),
+            router: None,
         };
         let line = describe(&facts);
         assert!(line.contains("IPv6=só túnel"), "{line}");
+        assert!(line.contains("porta aberta=não verificado"), "{line}");
         assert!(line.contains("encaminhar porta UDP 51000"), "{line}");
         assert!(!line.contains("2001:0:4136"), "{line}");
+        assert!(!line.contains("203.0.113"), "{line}");
+    }
+
+    #[test]
+    fn the_log_line_names_the_providers_nat_and_not_the_routers_address() {
+        let facts = NetFacts {
+            udp_v4: true,
+            mapping_varies_v4: Some(false),
+            port_v4: Some(51_000),
+            public_v4: Some(Ipv4Addr::new(203, 0, 113, 7)),
+            router: Some(Router {
+                upnp: true,
+                wan_v4: Some(Ipv4Addr::new(100, 72, 1, 2)),
+                media_port_open: true,
+            }),
+            ..Default::default()
+        };
+        let line = describe(&facts);
+        assert!(line.contains("porta aberta=sim, pelo roteador (UPnP)"), "{line}");
+        assert!(line.contains("na frente do roteador=CGNAT da operadora"), "{line}");
+        assert!(line.contains("pedir IP público à operadora"), "{line}");
+        assert!(!line.contains("encaminhar"), "{line}");
+        assert!(!line.contains("100.72") && !line.contains("203.0.113"), "{line}");
     }
 }
