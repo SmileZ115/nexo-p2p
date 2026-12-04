@@ -1,5 +1,14 @@
 # Changelog
 
+## Janjinha 0.22.17
+
+- **A atualização automática volta a funcionar.** A release 0.22.16 saiu com os arquivos da 0.22.14 (a tag foi criada no commit errado): o Janjinha baixava, instalava, reabria na 0.22.14 e oferecia a mesma atualização de novo, para sempre (e quem estava na 0.22.15 voltava para a 0.22.14). A 0.22.17 traz tudo o que a 0.22.16 deveria trazer (sondas de rota para o repasse por amigos).
+  - O Janjinha só oferece uma release cujo instalador é da mesma versão da tag; uma release com arquivos de outra versão é ignorada e registrada em `[atualização]`, sem banner.
+  - O build de release para quando a tag não é `v` + a versão do `Cargo.toml`.
+- **O instalador fecha o Janjinha antes de copiar os arquivos (Windows):** a atualização abre o instalador 2 s depois de pedir para o Janjinha fechar. Se ele ainda estava fechando, o instalador silencioso pulava os arquivos em uso e terminava como se tivesse dado certo, e o Janjinha reabria na versão antiga. Agora o instalador espera até 20 s o Janjinha fechar, depois o encerra (na instalação manual, pergunta antes); um arquivo que continua em uso faz a instalação falhar, em vez de ser pulado.
+
+Pacotes para **Windows x64** e **Linux x86_64**, código-fonte e somas SHA-256 nos anexos.
+
 ## Janjinha 0.22.16
 
 - **O repasse por amigos agora acha quem pode repassar mesmo entre espectadores que não se assistem (`janjinha-core::probe`, `src/network.rs`, `src/moq.rs`):** numa chamada a três, um espectador ficou os 13 min no relay (250 ms, caindo para 1–25 fps) enquanto o outro assistia direto a 6 ms, e os dois tinham caminho direto entre si (5 ms numa sessão anterior). O repasse não aconteceu (`nenhum amigo pode repassar`) porque a sala só conhecia a rota de quem tem conexão de mídia, e os dois espectadores não assistiam um ao outro. Agora cada app mantém uma conexão ociosa ("sonda de rota") com cada membro da sala: o iroh faz o hole punching nela como em qualquer conexão e continua tentando o caminho direto enquanto ela está aberta, e a rota entra no mapa da sala e no plano de repasse.
